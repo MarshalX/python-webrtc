@@ -100,6 +100,9 @@ jobs:
             .wrtc-cache/archives
             .wrtc-cache/openh264-*
           key: libwebrtc-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.ci-src/cmake/libwebrtc.cmake', '.ci-src/cmake/libcxx/*.sha256', '.ci-src/cmake/openh264.*') }}
+      # the flood test needs the library's 8 MB receive buffers
+      - if: runner.os == 'Linux'
+        run: sudo sysctl -w net.core.rmem_max=8388608
       - uses: pypa/cibuildwheel@v4.2.1
         env:
           CIBW_BUILD: ${{ matrix.python }}-*

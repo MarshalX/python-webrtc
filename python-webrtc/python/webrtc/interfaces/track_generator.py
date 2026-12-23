@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import wrtc
+from webrtc.base import leave_to_parent
 from webrtc.enums import AudioSampleFormat, MediaType
 from webrtc.exceptions import NotSupportedError
 from webrtc.interfaces.media_stream_track import MediaStreamTrack
@@ -20,6 +22,7 @@ from webrtc.models.audio_data import AudioData, AudioDataCopyToOptions
 from webrtc.models.dictionary import Dictionary
 from webrtc.models.video_frame import VideoFrame
 from webrtc.streams import WritableStream
+from webrtc.utils import lifetime
 
 if TYPE_CHECKING:
     from webrtc.enums import MediaTypeValue
@@ -29,14 +32,27 @@ _S16_BYTES_PER_SAMPLE = 2
 _MAX_INT32 = 2**31 - 1
 
 
+#: no wrapper holds their native objects
+_sinks: weakref.WeakSet[_TrackSink] = weakref.WeakSet()
+
+
+def _disown_inherited() -> None:
+    for sink in _sinks:
+        sink.native = leave_to_parent(sink.native)
+
+
+lifetime.in_forked_child(_disown_inherited)
+
+
 class _TrackSink:
     """The underlying sink of a generator's writable stream: sends each chunk on the track, closing it."""
 
     def __init__(self, native: wrtc.TrackGenerator) -> None:
-        self._native = native
+        self.native = native
+        _sinks.add(self)
 
     def write(self, chunk: object, _controller: WritableStreamDefaultController) -> None:
-        if self._native.kind == 'video':
+        if self.native.kind == 'video':
             self._write_video(chunk)
         else:
             self._write_audio(chunk)
@@ -51,7 +67,7 @@ class _TrackSink:
         # read before taking the resource closes the frame
         timestamp = frame.timestamp
         rotation = frame.rotation
-        self._native.writeVideo(frame._take_resource(), timestamp, rotation)
+        self.native.writeVideo(frame._take_resource(), timestamp, rotation)
 
     def _write_audio(self, data: object) -> None:
         if not isinstance(data, AudioData):
@@ -76,16 +92,16 @@ class _TrackSink:
         # clamped, since the native check rejects rates this large as unsupported too
         rate = min(int(audio.sample_rate), _MAX_INT32)
         try:
-            self._native.writeAudio(samples, rate, audio.number_of_channels, audio.number_of_frames)
+            self.native.writeAudio(samples, rate, audio.number_of_channels, audio.number_of_frames)
         except ValueError as e:
             raise NotSupportedError(str(e)) from None
 
     def close(self) -> None:
         # ends the tracks of the generator
-        self._native.close()
+        self.native.close()
 
     def abort(self, _reason: object) -> None:
-        self._native.close()
+        self.native.close()
 
 
 class VideoTrackGenerator:
@@ -107,8 +123,8 @@ class VideoTrackGenerator:
     """
 
     def __init__(self) -> None:
-        self._native = wrtc.TrackGenerator('video')
-        self._writable = WritableStream(_TrackSink(self._native))
+        self._sink = _TrackSink(wrtc.TrackGenerator('video'))
+        self._writable = WritableStream(self._sink)
 
     @property
     def track(self) -> MediaStreamTrack:
@@ -116,7 +132,7 @@ class VideoTrackGenerator:
 
         See :mdn:`VideoTrackGenerator/track`.
         """
-        return MediaStreamTrack._wrap(self._native.track)
+        return MediaStreamTrack._wrap(self._sink.native.track)
 
     @property
     def writable(self) -> WritableStream:
@@ -134,11 +150,11 @@ class VideoTrackGenerator:
 
         See :mdn:`VideoTrackGenerator/muted`.
         """
-        return self._native.muted
+        return self._sink.native.muted
 
     @muted.setter
     def muted(self, value: bool) -> None:
-        self._native.muted = bool(value)
+        self._sink.native.muted = bool(value)
 
 
 @dataclass
@@ -173,7 +189,7 @@ class MediaStreamTrackGenerator(MediaStreamTrack):
         TypeError: If the kind isn't audio or video.
     """
 
-    __slots__ = ('_generator', '_writable')
+    __slots__ = ('_writable',)
 
     def __init__(self, kind: MediaType | MediaTypeValue | MediaStreamTrackGeneratorInit) -> None:
         if isinstance(kind, MediaStreamTrackGeneratorInit):
@@ -181,10 +197,10 @@ class MediaStreamTrackGenerator(MediaStreamTrack):
         if kind not in {'audio', 'video'}:
             msg = f"The kind must be 'audio' or 'video', not {kind!r}"
             raise TypeError(msg)
-        self._generator = wrtc.TrackGenerator(MediaType(kind).value)
-        super().__init__(self._generator.track)
+        native = wrtc.TrackGenerator(MediaType(kind).value)
+        super().__init__(native.track)
         _ = self._attach()
-        self._writable = WritableStream(_TrackSink(self._generator))
+        self._writable = WritableStream(_TrackSink(native))
 
     @property
     def writable(self) -> WritableStream:

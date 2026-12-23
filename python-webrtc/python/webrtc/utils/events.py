@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     import wrtc
 
 import webrtc
+from webrtc.utils import lifetime
 from webrtc.utils.loops import LoopState, check_bound, checking_roots, record_mismatch, states_elsewhere
 
 #: A handler, which is a function or a coroutine function called with the :obj:`webrtc.Event` of an event
@@ -52,6 +53,19 @@ class HandlerDecorator(Protocol[_E_contra]):
 
 def _report(loop: asyncio.AbstractEventLoop, exception: BaseException, *, message: str, event: object) -> None:
     loop.call_exception_handler({'message': message, 'exception': exception, 'event': event})
+
+
+@contextlib.contextmanager
+def activity_changes() -> Generator[None, None, None]:
+    """Wraps changes of activity and the updates of their roots: root checks on other threads wait until it's over."""
+    states = states_elsewhere()
+    for state in states:
+        state.changing(1)
+    try:
+        yield
+    finally:
+        for state in states:
+            state.changing(-1)
 
 
 def call_handler(loop: asyncio.AbstractEventLoop, handler: Callable[[_E], object], event: _E, *, message: str) -> None:
@@ -86,7 +100,17 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 
 # guards lazy creation of an object's handler table
-_handlers_lock = threading.Lock()
+# reentrant: a collection under it may run a finalizer that uses handlers
+_handlers_lock = threading.RLock()
+
+
+def _renew_handlers_lock() -> None:
+    # a thread of the parent may have held it
+    global _handlers_lock  # ruff: ignore[global-statement]
+    _handlers_lock = threading.RLock()
+
+
+lifetime.in_forked_child(_renew_handlers_lock)
 
 
 class _Registration(NamedTuple):
@@ -372,16 +396,18 @@ class EventTarget(Generic[_N_contra]):
         """Wraps a call that changes the object's activity, then updates its root."""
         # read before the call: the native object may drop its binding
         loop = self._loop()
-        # root checks on other threads wait until the call is over
-        states = states_elsewhere()
-        for state in states:
-            state.changing(1)
-        try:
-            yield
-        finally:
-            self._update(loop)
-            for state in states:
-                state.changing(-1)
+        with activity_changes():
+            try:
+                yield
+            finally:
+                self._update(loop)
+
+    def _unbound(self, mailbox_id: int | None) -> None:
+        """Updates the root on the loop a native call unbound the object from, by its mailbox's id."""
+        # not the loop read before the call: another thread may have bound it meanwhile
+        state = LoopState.find(mailbox_id)
+        if state is not None:
+            state.update(self)
 
     def _released(self, loop: asyncio.AbstractEventLoop) -> None:
         """Drops a released loop's handlers and binds the object to a loop with handlers left."""
@@ -433,10 +459,12 @@ class EventTarget(Generic[_N_contra]):
         """The handler table, created on first use."""
         handlers = self._handlers
         if handlers is None:
+            # ahead: a finalizer run by its allocation may create the table too
+            created = _Handlers()
             with _handlers_lock:
+                if self._handlers is None:
+                    self._handlers = created
                 handlers = self._handlers
-                if handlers is None:
-                    handlers = self._handlers = _Handlers()
         return handlers
 
     def _dispatch(self, name: str, *args: object) -> None:

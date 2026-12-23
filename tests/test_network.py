@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 import webrtc
+import wrtc
 from tests.helpers import (
+    UdpRelay,
     connect,
     exchange_ice_candidates,
     exchange_offer_answer,
@@ -26,9 +28,11 @@ from tests.helpers import (
     wait_for_ice_gathering_complete,
     wait_until,
 )
-from tests.timing import seconds
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from typing import Callable
+
     from tests.helpers import CreatePC
 
 posix_only = pytest.mark.skipif(sys.platform == 'win32', reason='counts the descriptors in /dev/fd')
@@ -54,6 +58,56 @@ async def test_connections_set_up_at_once_open_as_many_sockets_as_one_at_a_time(
     at_once = open_descriptors() - before
 
     assert at_once <= 10 * one
+
+
+def _exchanging(first: webrtc.RTCDataChannel, second: webrtc.RTCDataChannel) -> Callable[[str], Awaitable[None]]:
+    """A function that sends a message both ways and waits for it to arrive."""
+    received: dict[webrtc.RTCDataChannel, object] = {}
+
+    async def exchange(message: str) -> None:
+        first.send(message)
+        second.send(message)
+        await wait_until(lambda: received == {first: message, second: message}, message)
+
+    for channel in (first, second):
+        channel.on('message', lambda event, channel=channel: received.update({channel: event.data}))
+    return exchange
+
+
+@pytest.mark.asyncio
+async def test_a_connection_outlasts_refused_packets(create_pc: CreatePC) -> None:
+    """The sockets are read again after the system told them the remote port was closed."""
+    caller, callee = create_pc(), create_pc()
+    sending = caller.create_data_channel('outage')
+    announced = wait_for_event(callee, 'datachannel')
+    made = wrtc._testing.sibling_sockets()
+    relay = UdpRelay()
+    await relay.connect(caller, callee)
+    event = await announced
+    assert isinstance(event, webrtc.RTCDataChannelEvent)
+    await wait_until(lambda: sending.ready_state == webrtc.RTCDataChannelState.open, 'the channel to open')
+    exchange = _exchanging(sending, event.channel)
+
+    # one after another: a flow both ways gets connected sockets, which the system tells of refused packets
+    for number in range(100):
+        await exchange(f'message {number}')
+    if sys.platform != 'win32':
+        assert wrtc._testing.sibling_sockets() > made
+
+    outage = asyncio.create_task(relay.reopen(1))
+    await asyncio.sleep(0.3)
+
+    try:
+        # refused, and sent again until they arrive
+        await exchange('sent during the outage')
+        await outage
+        await exchange('sent after it')
+        # the same path: an outage this short fails nothing
+        assert caller.connection_state != webrtc.RTCPeerConnectionState.failed
+    finally:
+        caller.close()
+        callee.close()
+        relay.close()
 
 
 def _tcp_candidates(sdp: str) -> list[str]:
@@ -155,12 +209,15 @@ async def test_idle_connections_leave_the_process_idle(create_pc: CreatePC) -> N
     """The network thread sleeps while nothing happens, rather than waking for sockets that are always ready."""
     for _ in range(5):
         await _connected_pair(create_pc)
-    await asyncio.sleep(1)
 
-    started = time.process_time()
-    await asyncio.sleep(1)
+    # the idlest second: collections and other work left over from before count too, a busy thread is busy in each
+    used: list[float] = []
+    while len(used) < 10 and min(used, default=1.0) >= 0.5:
+        started = time.process_time()
+        await asyncio.sleep(1)
+        used.append(time.process_time() - started)
 
-    assert time.process_time() - started < seconds(0.5)
+    assert min(used) < 0.5
 
 
 @pytest.mark.asyncio
@@ -173,6 +230,26 @@ async def test_connections_set_up_and_closed_repeatedly(create_pc: CreatePC) -> 
             callee.close()
 
 
+async def _gathering_time(pc: webrtc.RTCPeerConnection) -> float:
+    pc.create_data_channel('gather')
+
+    started = time.perf_counter()
+    # not polled: a poll's interval would hide a wait
+    complete = wait_for_event(
+        pc,
+        'icegatheringstatechange',
+        predicate=lambda _: pc.ice_gathering_state == webrtc.RTCIceGatheringState.complete,
+    )
+    await pc.set_local_description()
+    await complete
+    return time.perf_counter() - started
+
+
+async def _fastest_gathering(create_pc: CreatePC, configuration: webrtc.RTCConfiguration) -> float:
+    """Seconds of the fastest of a few: a busy machine delays some, a wait of the library's delays them all."""
+    return min([await _gathering_time(create_pc(configuration)) for _ in range(10)])
+
+
 @pytest.mark.asyncio
 async def test_gathering_runs_its_phases_without_waiting_between_them(
     create_pc: CreatePC, pytestconfig: pytest.Config
@@ -180,15 +257,8 @@ async def test_gathering_runs_its_phases_without_waiting_between_them(
     """A description sent without trickle doesn't wait for the empty relay and TCP phases."""
     if pytestconfig.getoption('--gc-on-emit'):
         pytest.skip('a wall-clock limit, and --gc-on-emit collects garbage on every event')
-    pc = create_pc()
-    pc.create_data_channel('gather')
-
-    started = time.perf_counter()
-    await pc.set_local_description()
-    await wait_for_ice_gathering_complete(pc)
-
     # libwebrtc's default waits 50 ms between its three phases
-    assert time.perf_counter() - started < seconds(0.1)
+    assert await _fastest_gathering(create_pc, webrtc.RTCConfiguration()) < 0.1
 
 
 @pytest.mark.asyncio
@@ -198,18 +268,5 @@ async def test_a_candidate_pool_runs_its_phases_without_waiting_between_them(
     """The pool, gathered as the connection is created, doesn't wait before its first phase either."""
     if pytestconfig.getoption('--gc-on-emit'):
         pytest.skip('a wall-clock limit, and --gc-on-emit collects garbage on every event')
-    pc = create_pc(webrtc.RTCConfiguration(ice_candidate_pool_size=1))
-    pc.create_data_channel('gather')
-
-    started = time.perf_counter()
-    # not polled: a poll's interval would hide the wait
-    complete = wait_for_event(
-        pc,
-        'icegatheringstatechange',
-        predicate=lambda _: pc.ice_gathering_state == webrtc.RTCIceGatheringState.complete,
-    )
-    await pc.set_local_description()
-    await complete
-
     # libwebrtc's default waits 50 ms before the pool's first phase
-    assert time.perf_counter() - started < seconds(0.04)
+    assert await _fastest_gathering(create_pc, webrtc.RTCConfiguration(ice_candidate_pool_size=1)) < 0.04

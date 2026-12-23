@@ -228,8 +228,8 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
             (state,) = cast('tuple[RTCDataChannelState]', args)
             self._native_obj._surfaceState(state)
         elif name == '_sent':
-            (size,) = cast('tuple[int]', args)
-            if self._native_obj._decreaseBufferedAmount(size):
+            (sent,) = cast('tuple[wrtc._SentBytes]', args)
+            if self._native_obj._decreaseBufferedAmount(sent):
                 # in the same task as the decrease, before anything that arrived meanwhile
                 self._dispatch('bufferedamountlow')
 

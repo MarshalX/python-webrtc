@@ -101,6 +101,13 @@ def pytest_configure(config: pytest.Config) -> None:
         _collect_on_emit()
 
 
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Keeps the modules out of forced collections: slower than media arrives, they'd never catch up with it."""
+    if session.config.getoption('--gc-on-emit'):
+        _ = gc.collect()
+        gc.freeze()
+
+
 def _collect_on_emit() -> None:
     """Collects before every record a loop drains, and on every Dispatcher wake."""
     # gc can run on any thread with the GIL, Dispatcher wakes included: releases must block neither

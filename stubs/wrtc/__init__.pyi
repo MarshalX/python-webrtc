@@ -375,7 +375,7 @@ class MediaStreamTrack(Binding):
         ...
     def clone(self) -> MediaStreamTrack:
         ...
-    def stop(self) -> None:
+    def stop(self) -> int | None:
         ...
     @property
     def _nativeId(self) -> str:
@@ -446,7 +446,7 @@ class RTCIceTransport(Binding):
         ...
     def start(self, usernameFragment: str, password: str, role: webrtc.enums.RTCIceRole) -> None:
         ...
-    def stop(self) -> None:
+    def stop(self) -> int | None:
         ...
     @property
     def _standalone(self) -> bool:
@@ -524,9 +524,10 @@ class RTCRtpSender:
     @property
     def transform(self) -> _RtpTransform | None:
         ...
-    @transform.setter
-    def transform(self, value: _RtpTransform | None) -> None:
-        ...
+    def _setTransform(self, transform: _RtpTransform | None) -> _RtpTransform | None:
+        """
+        Sets the transform and returns the one it replaced.
+        """
     @staticmethod
     def getCapabilities(kind: str) -> RtpCapabilities | None:
         ...
@@ -567,9 +568,10 @@ class RTCRtpReceiver:
     @property
     def transform(self) -> _RtpTransform | None:
         ...
-    @transform.setter
-    def transform(self, value: _RtpTransform | None) -> None:
-        ...
+    def _setTransform(self, transform: _RtpTransform | None) -> _RtpTransform | None:
+        """
+        Sets the transform and returns the one it replaced.
+        """
     @staticmethod
     def getCapabilities(kind: str) -> RtpCapabilities | None:
         ...
@@ -632,12 +634,14 @@ class RTCRtpTransceiver:
     @property
     def stopping(self) -> bool:
         ...
+class _SentBytes:
+    pass
 class RTCDataChannel(Binding):
     @property
     def _id(self) -> int:
         ...
     binaryType: str
-    def _decreaseBufferedAmount(self, sent: typing.SupportsInt | typing.SupportsIndex) -> bool:
+    def _decreaseBufferedAmount(self, sent: _SentBytes) -> bool:
         ...
     def _surfaceState(self, state: webrtc.enums.RTCDataChannelState) -> None:
         ...

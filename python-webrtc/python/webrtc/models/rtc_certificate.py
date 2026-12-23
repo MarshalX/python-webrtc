@@ -190,6 +190,7 @@ class RTCCertificate(WebRTCObject[wrtc.RTCCertificate]):
     __slots__ = ()
 
     _class = wrtc.RTCCertificate
+    _plain_data = True
     # a value, compared by its native object
     _canonical: ClassVar[bool] = False
 

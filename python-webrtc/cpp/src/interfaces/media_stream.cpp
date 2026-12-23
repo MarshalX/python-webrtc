@@ -7,6 +7,9 @@
 
 #include "media_stream.h"
 
+#include <algorithm>
+#include <utility>
+
 #include <rtc_base/crypto_random.h>
 
 #include "../utils/gil.h"
@@ -17,9 +20,7 @@ namespace python_webrtc {
   MediaStream::MediaStream(std::shared_ptr<PeerConnectionFactory> factory,
                            webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream)
       : _factory(std::move(factory)), _stream(std::move(stream)) {
-    for (const auto &track : tracks()) {
-      _known.insert(track.get());
-    }
+    BlockingCallOn(_factory->signalingThread(), [this]() { _known = TracksOnSignalingThread(); });
     _factory->signalingThread()->PostTask(Guard([this]() { _stream->RegisterObserver(this); }));
   }
 
@@ -28,34 +29,29 @@ namespace python_webrtc {
   }
 
   void MediaStream::OnChanged() {
-    std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>> added;
-    std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>> removed;
-    {
-      const std::scoped_lock lock(_tracksMutex);
-      std::set<webrtc::MediaStreamTrackInterface *> current;
-      for (const auto &track : tracks()) {
-        current.insert(track.get());
-        if (!_known.contains(track.get())) {
-          added.push_back(track);
-        }
+    const Tracks previous = std::exchange(_known, TracksOnSignalingThread());
+    for (const auto &track : previous) {
+      if (std::ranges::find(_known, track) == _known.end()) {
+        Emit("removetrack", MediaStreamTrack::registry().GetOrCreate(_factory, track));
       }
-      for (auto *track : _known) {
-        if (!current.contains(track)) {
-          removed.emplace_back(track);
-        }
+    }
+    for (const auto &track : _known) {
+      if (std::ranges::find(previous, track) == previous.end()) {
+        Emit("addtrack", MediaStreamTrack::registry().GetOrCreate(_factory, track));
       }
-      _known = std::move(current);
-    }
-    for (const auto &track : removed) {
-      Emit("removetrack", MediaStreamTrack::registry().GetOrCreate(_factory, track));
-    }
-    for (const auto &track : added) {
-      Emit("addtrack", MediaStreamTrack::registry().GetOrCreate(_factory, track));
     }
   }
 
-  std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>> MediaStream::tracks() {
-    auto tracks = std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>>();
+  MediaStream::Tracks MediaStream::tracks() {
+    return BlockingCallOn(_factory->signalingThread(), [this]() {
+      auto tracks = TracksOnSignalingThread();
+      tracks.insert(tracks.end(), _sharingId.begin(), _sharingId.end());
+      return tracks;
+    });
+  }
+
+  MediaStream::Tracks MediaStream::TracksOnSignalingThread() {
+    Tracks tracks;
     for (const auto &track : _stream->GetAudioTracks()) {
       tracks.emplace_back(track);
     }
@@ -118,33 +114,38 @@ namespace python_webrtc {
   }
 
   void MediaStream::AddTrack(const std::shared_ptr<MediaStreamTrack> &mediaStreamTrack) {
-    auto track = mediaStreamTrack->track();
-    {
-      // changes made by Python fire no events
-      const std::scoped_lock lock(_tracksMutex);
-      _known.insert(track.get());
-    }
-
-    if (track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {
-      _stream->AddTrack(static_cast<webrtc::scoped_refptr<webrtc::AudioTrackInterface>>(*mediaStreamTrack));
-    } else {
-      _stream->AddTrack(static_cast<webrtc::scoped_refptr<webrtc::VideoTrackInterface>>(*mediaStreamTrack));
-    }
+    BlockingCallOn(_factory->signalingThread(), [&]() {
+      const auto track = mediaStreamTrack->track();
+      if (std::ranges::find(_known, track) != _known.end() ||
+          std::ranges::find(_sharingId, track) != _sharingId.end()) {
+        return;
+      }
+      // known before the change, which then fires no event, as one made by Python doesn't
+      _known.push_back(track);
+      const bool audio = track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind;
+      const bool added =
+          audio ? _stream->AddTrack(static_cast<webrtc::scoped_refptr<webrtc::AudioTrackInterface>>(*mediaStreamTrack))
+                : _stream->AddTrack(static_cast<webrtc::scoped_refptr<webrtc::VideoTrackInterface>>(*mediaStreamTrack));
+      if (!added) {
+        std::erase(_known, track);
+        _sharingId.push_back(track);
+      }
+    });
   }
 
   void MediaStream::RemoveTrack(MediaStreamTrack &mediaStreamTrack) {
-    auto track = mediaStreamTrack.track();
-    {
-      // changes made by Python fire no events
-      const std::scoped_lock lock(_tracksMutex);
-      _known.erase(track.get());
-    }
-
-    if (track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {
-      _stream->RemoveTrack(static_cast<webrtc::scoped_refptr<webrtc::AudioTrackInterface>>(mediaStreamTrack));
-    } else {
-      _stream->RemoveTrack(static_cast<webrtc::scoped_refptr<webrtc::VideoTrackInterface>>(mediaStreamTrack));
-    }
+    BlockingCallOn(_factory->signalingThread(), [&]() {
+      const auto track = mediaStreamTrack.track();
+      // libwebrtc removes by id, so only a track it holds is passed on
+      if (std::erase(_sharingId, track) > 0 || std::erase(_known, track) == 0) {
+        return;
+      }
+      if (track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {
+        _stream->RemoveTrack(static_cast<webrtc::scoped_refptr<webrtc::AudioTrackInterface>>(mediaStreamTrack));
+      } else {
+        _stream->RemoveTrack(static_cast<webrtc::scoped_refptr<webrtc::VideoTrackInterface>>(mediaStreamTrack));
+      }
+    });
   }
 
   std::shared_ptr<MediaStream> MediaStream::Create(const std::vector<std::shared_ptr<MediaStreamTrack>> &tracks) {

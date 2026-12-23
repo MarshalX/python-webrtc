@@ -141,7 +141,8 @@ async def test_refused_tcp_connects_neither_spin_nor_leak(create_pc: CreatePC) -
     await asyncio.sleep(1)
 
     assert time.process_time() - started < seconds(0.5)
-    assert open_descriptors() <= descriptors
+    # an attempt under way holds a socket for a moment; a leaked one never closes
+    await wait_until(lambda: open_descriptors() <= descriptors, 'the refused sockets to close')
 
 
 async def _selected_pair(pc: webrtc.RTCPeerConnection) -> webrtc.RTCIceCandidatePairStats:
@@ -160,7 +161,9 @@ def _skip_unless_a_flood_fits(pytestconfig: pytest.Config) -> None:
     if pytestconfig.getoption('--gc-on-emit'):
         pytest.skip('a flood of events, and --gc-on-emit collects garbage on every event')
     # the library's floor: below it the kernel overflows here and SCTP stalls on recovery
-    if wrtc._testing.udp_receive_buffer() < 8 << 20:
+    # Linux reports twice the size it grants
+    reported_per_granted = 2 if sys.platform == 'linux' else 1
+    if wrtc._testing.udp_receive_buffer() < reported_per_granted * (8 << 20):
         pytest.skip('the system caps the UDP receive buffer below 8 MB (on Linux, net.core.rmem_max)')
 
 

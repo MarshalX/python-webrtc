@@ -153,6 +153,10 @@ class SmallWebRTCRequestHandler:
         self._host = host
         self._connection_mode = connection_mode
         self._connections: dict[str, SmallWebRTCConnection] = {}
+        # the ones whose first offer is being answered
+        self._starting: set[SmallWebRTCConnection] = set()
+        # how often close() ran: an offer from before it doesn't start over
+        self._closes = 0
 
     def update_ice_servers(self, ice_servers: list[IceServer] | None = None) -> None:
         """Sets the STUN and TURN servers of new connections.
@@ -204,7 +208,8 @@ class SmallWebRTCRequestHandler:
 
     async def close(self) -> None:
         """Disconnects every connection."""
-        connections = list(self._connections.values())
+        self._closes += 1
+        connections = {*self._connections.values(), *self._starting}
         self._connections.clear()
         await asyncio.gather(*(connection.disconnect() for connection in connections))
 
@@ -213,9 +218,9 @@ class SmallWebRTCRequestHandler:
         request: SmallWebRTCRequest,
         webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
     ) -> dict[str, str]:
-        pc_id = request.pc_id
-        self._check_single_connection(pc_id)
+        self._check_single_connection(request.pc_id)
 
+        pc_id = request.pc_id
         connection = self._connections.get(pc_id) if _given(pc_id) else None
         if connection is not None:
             connection = await self._renegotiate(connection, request, webrtc_connection_callback)
@@ -248,13 +253,14 @@ class SmallWebRTCRequestHandler:
         """Returns the connection that answered, a new one after a late restart."""
         logger.info('Renegotiating connection {}', connection.pc_id)
         restart_pc = bool(request.restart_pc)
+        closes = self._closes
         try:
             await connection.renegotiate(sdp=request.sdp, type=request.type, restart_pc=restart_pc)
         except webrtc.InvalidStateError:
             if not connection.closed:
                 raise
             # it closed while an earlier offer was answered: a restart starts over, another offer has no connection
-            if not restart_pc:
+            if not restart_pc or closes != self._closes:
                 raise HTTPException(status_code=404, detail='Peer connection not found') from None
             return await self._new_connection(request, webrtc_connection_callback)
         return connection
@@ -264,14 +270,34 @@ class SmallWebRTCRequestHandler:
         request: SmallWebRTCRequest,
         webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
     ) -> SmallWebRTCConnection:
+        self._check_single_start()
         connection = SmallWebRTCConnection(
             ice_servers=self._ice_servers, port_range=self._port_range, tcp_listen=self._tcp_listen
         )
-        await connection.initialize(sdp=request.sdp, type=request.type)
+        self._starting.add(connection)
+        try:
+            await self._start(connection, request, webrtc_connection_callback)
+        finally:
+            self._starting.discard(connection)
+        return connection
+
+    async def _start(
+        self,
+        connection: SmallWebRTCConnection,
+        request: SmallWebRTCRequest,
+        webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
+    ) -> None:
+        try:
+            await connection.initialize(sdp=request.sdp, type=request.type)
+        except BaseException:
+            await connection.disconnect()
+            raise
 
         def forget(closed: SmallWebRTCConnection) -> None:
             logger.info('Connection {} closed', closed.pc_id)
-            _ = self._connections.pop(closed.pc_id, None)
+            # a failed restart closes it with a new id, kept under the earlier one
+            for pc_id in [pc_id for pc_id, kept in self._connections.items() if kept is closed]:
+                del self._connections[pc_id]
 
         connection.add_event_handler('closed', forget)
 
@@ -279,10 +305,26 @@ class SmallWebRTCRequestHandler:
             await webrtc_connection_callback(connection)
         except Exception as error:  # ruff: ignore[blind-except]
             logger.error('The connection callback failed for {}: {}', connection.pc_id, error)
-        return connection
+        except BaseException:
+            # canceled: the client gets no answer
+            await connection.disconnect()
+            raise
+
+    def _check_single_start(self) -> None:
+        """Refuses a second connection, also to late restarts of the same closed one."""
+        if self._connection_mode != ConnectionMode.SINGLE:
+            return
+        # a closed one's callback may still run
+        connections = (*self._starting, *self._connections.values())
+        if any(not connection.closed for connection in connections):
+            logger.warning('Another offer is being answered, refusing this one')
+            raise HTTPException(status_code=400, detail='Cannot create new connection with existing connection active')
 
     def _check_single_connection(self, pc_id: str | None) -> None:
-        if self._connection_mode != ConnectionMode.SINGLE or len(self._connections) == 0:
+        if self._connection_mode != ConnectionMode.SINGLE:
+            return
+        if len(self._connections) == 0:
+            # a new connection checks the ones being started
             return
 
         current = next(iter(self._connections.values()))

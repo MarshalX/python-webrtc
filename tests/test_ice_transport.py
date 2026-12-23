@@ -16,6 +16,7 @@ import asyncio
 import ipaddress
 import re
 import socket
+import sys
 import time
 from typing import cast
 
@@ -25,8 +26,10 @@ import webrtc
 import wrtc
 from tests.helpers import (
     connect,
+    delivered,
     exchange_answer,
     exchange_offer,
+    open_descriptors,
     wait_for_event,
     wait_for_ice_gathering_complete,
     wait_until,
@@ -605,3 +608,25 @@ async def test_transport_bundled_away_keeps_its_parameters(
 
     assert video.sender.transport is audio.sender.transport
     assert transport.ice_transport.get_local_parameters() == parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == 'win32', reason='counts the descriptors in /dev/fd')
+async def test_stop_closes_the_sockets() -> None:
+    """A stopped transport the application still holds keeps no socket."""
+    # keeps the engine, and the descriptors of its threads
+    kept = webrtc.RTCIceTransport()
+    # the loop's wake descriptor
+    await delivered()
+    transport = webrtc.RTCIceTransport()
+    before = open_descriptors()
+    transport.gather()
+    await wait_until(
+        lambda: transport.gathering_state == webrtc.RTCIceGathererState.complete, 'the candidates to be gathered'
+    )
+    assert open_descriptors() > before
+
+    transport.stop()
+
+    await wait_until(lambda: open_descriptors() <= before, 'the sockets to close')
+    kept.stop()

@@ -25,12 +25,15 @@ import pytest
 
 import webrtc
 import wrtc
-from tests.helpers import connect, exit_code_within
+from tests.helpers import connect, exit_code_within, wait_for_event, wait_until
 from tests.isolation import isolated
 from tests.timing import seconds
+from webrtc import streams
+from webrtc.interfaces import rtc_peer_connection
+from webrtc.utils import events, lifetime, loops
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Iterator
 
 # kept alive until the interpreter finalizes
 _kept: list[object] = []
@@ -128,3 +131,233 @@ def test_forked_child_leaves_the_objects_of_its_parent_alone() -> None:
         sys.exit(0 if _forked_child_works() else 1)
 
     assert exit_code_within(pid, 30) == 0
+
+
+forks = pytest.mark.skipif(not hasattr(os, 'fork'), reason='no fork')
+needs_threads_in_the_child = pytest.mark.skipif(
+    wrtc._thread_sanitized, reason='a thread started after a fork ends the child under ThreadSanitizer'
+)
+
+
+def _raises_in_a_child(call: Callable[[], object]) -> bool:
+    try:
+        call()
+    except RuntimeError as error:
+        return 'fork' in str(error)
+    return False
+
+
+async def _check_in_a_child(check: Callable[[], bool]) -> None:
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            status = 0 if check() else 2
+        finally:
+            os._exit(status)
+
+    assert await asyncio.to_thread(exit_code_within, pid, 30) == 0
+
+
+async def _fork_during_a_call(child: Callable[[webrtc.RTCPeerConnection, webrtc.RTCDataChannel], bool]) -> None:
+    """Forks while media and messages flow, and has the parent go on."""
+    stream = await webrtc.media_devices.get_user_media(webrtc.MediaStreamConstraints(audio=True, video=True))
+    caller, callee = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    for track in stream.get_tracks():
+        caller.add_track(track, stream)
+    channel = caller.create_data_channel('fork')
+    announced = wait_for_event(callee, 'datachannel')
+    await connect(caller, callee)
+    event = await announced
+    assert isinstance(event, webrtc.RTCDataChannelEvent)
+    await wait_until(lambda: channel.ready_state == webrtc.RTCDataChannelState.open, 'the channel to open')
+
+    await _check_in_a_child(lambda: child(caller, channel))
+    message = wait_for_event(event.channel, 'message')
+    channel.send('still here')
+    await message
+    assert len(await caller.get_stats()) > 0
+    for track in stream.get_tracks():
+        track.stop()
+    caller.close()
+    callee.close()
+
+
+def _uses_inherited(
+    generator: webrtc.VideoTrackGenerator, pc: webrtc.RTCPeerConnection, channel: webrtc.RTCDataChannel
+) -> bool:
+    calls: tuple[Callable[[], object], ...] = (
+        pc.close,
+        pc.get_senders,
+        lambda: pc.create_data_channel('child'),
+        lambda: channel.send('child'),
+        lambda: setattr(channel, 'binary_type', 'blob'),
+        lambda: generator.track,
+        lambda: setattr(generator, 'muted', True),
+    )
+    raised = all(_raises_in_a_child(call) for call in calls)
+    gc.collect()
+    return raised
+
+
+def _uses_inherited_transforms(
+    transformer: webrtc.RTCRtpScriptTransformer, encryptor: webrtc.RTCRtpSFrameEncryptor
+) -> bool:
+    calls: tuple[Callable[[], object], ...] = (
+        lambda: transformer.generate_key_frame().send(None),
+        lambda: encryptor.set_encryption_key(bytes(16), 1).send(None),
+    )
+    return all(_raises_in_a_child(call) for call in calls)
+
+
+async def _fork_with_transforms() -> None:
+    transform = webrtc.RTCRtpScriptTransform(lambda _event: None)
+    assert transform._transformer is not None
+    options = webrtc.RTCRtpSFrameEncryptorOptions('AES_128_GCM_SHA256_128')
+    encryptor = webrtc.RTCRtpSFrameEncryptor(options)
+
+    transformer = transform._transformer
+    await _check_in_a_child(lambda: _uses_inherited_transforms(transformer, encryptor))
+
+
+def _next_state(pc: webrtc.RTCPeerConnection) -> asyncio.Future[None]:
+    changed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    pc.on('connectionstatechange', lambda _: changed.set_result(None))
+    return changed
+
+
+async def _fork_with_calls_pending() -> None:
+    """Forks while coroutines only the library refers to wait: a handler, a native call and one for an event."""
+    pc = webrtc.RTCPeerConnection()
+    entered: list[str] = []
+    ended: list[str] = []
+
+    async def wait(name: str, awaitable: Awaitable[object]) -> None:
+        entered.append(name)
+        try:
+            _ = await awaitable
+        finally:
+            ended.append(name)
+
+    async def on_negotiation(_event: webrtc.Event) -> None:
+        await wait('handler', asyncio.get_running_loop().create_future())
+
+    pc.on('negotiationneeded', on_negotiation)
+    sender = pc.add_transceiver('audio').sender
+    await wait_until(lambda: entered == ['handler'], 'the handler to start')
+    # not kept, like the task of a handler
+    _ = asyncio.get_running_loop().create_task(wait('call', sender.set_parameters(sender.get_parameters())))
+    await asyncio.sleep(0)
+    # only the handler of another event refers to it
+    _ = asyncio.get_running_loop().create_task(wait('waiter', _next_state(pc)))
+    # nor does this frame
+    del _
+    await asyncio.sleep(0)
+    assert (entered, ended) == (['handler', 'call', 'waiter'], [])
+
+    def none_ended() -> bool:
+        gc.collect()
+        return len(ended) == 0
+
+    await _check_in_a_child(none_ended)
+    await wait_until(lambda: ended == ['call'], 'the call of the parent to end')
+    pc.close()
+
+
+def _starts_over(_pc: webrtc.RTCPeerConnection, _channel: webrtc.RTCDataChannel) -> bool:
+    gc.collect()
+    # twice: the second one uses threads that went idle
+    return _forked_child_works() and _forked_child_works()
+
+
+@forks
+@isolated(timeout=seconds(60))
+def test_forked_child_cant_use_the_objects_of_its_parent() -> None:
+    """They raise rather than wait for the parent's threads, and the parent's call goes on."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    asyncio.run(_fork_during_a_call(functools.partial(_uses_inherited, webrtc.VideoTrackGenerator())))
+
+
+@forks
+@isolated(timeout=seconds(60))
+def test_forked_child_cant_use_the_transforms_of_its_parent() -> None:
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    asyncio.run(_fork_with_transforms())
+
+
+@forks
+@isolated(timeout=seconds(60))
+def test_forked_child_leaves_pending_calls_to_its_parent() -> None:
+    """A coroutine waiting in the parent doesn't run its cleanup in the child."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    asyncio.run(_fork_with_calls_pending())
+
+
+@forks
+@needs_threads_in_the_child
+@pytest.mark.parametrize('_attempt', range(3))
+@isolated(timeout=seconds(90))
+def test_forked_child_of_a_call_starts_over(_attempt: int) -> None:
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    asyncio.run(_fork_during_a_call(_starts_over))
+
+
+@forks
+@needs_threads_in_the_child
+@isolated(timeout=seconds(60))
+def test_fork_while_another_thread_holds_the_locks() -> None:
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    locks = (
+        loops._states_lock,
+        loops._counts_lock,
+        lifetime._lock,
+        events._handlers_lock,
+        streams._home_lock,
+        rtc_peer_connection._chains_lock,
+    )
+    held, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with contextlib.ExitStack() as stack:
+            for lock in locks:
+                stack.enter_context(lock)
+            held.set()
+            assert done.wait(seconds(30))
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    # a collection of the parent would wait for them
+    gc.disable()
+    assert held.wait(seconds(10))
+    pid = os.fork()
+    if pid == 0:
+        gc.collect()
+        os._exit(0 if _forked_child_works() else 1)
+
+    done.set()
+    thread.join()
+    assert exit_code_within(pid, 30) == 0
+
+
+@forks
+@isolated(timeout=seconds(60))
+def test_forked_child_exits_leaving_the_loop_of_its_parent_alone() -> None:
+    """The exit of a child doesn't stop the parent's loop from being woken."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+
+    async def created() -> webrtc.RTCPeerConnection:
+        pc = webrtc.RTCPeerConnection()
+        _ = await pc.get_stats()
+        return pc
+
+    loop = asyncio.new_event_loop()
+    pc = loop.run_until_complete(created())
+    pid = os.fork()
+    if pid == 0:
+        loops._exit()
+        os._exit(0)
+
+    assert exit_code_within(pid, 30) == 0
+    assert len(loop.run_until_complete(asyncio.wait_for(pc.get_stats(), seconds(10)))) > 0
+    pc.close()
+    loop.close()

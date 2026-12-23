@@ -9,7 +9,9 @@
 #include "parking.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -22,9 +24,11 @@
 #include <sys/socket.h>
 #endif
 
-#ifdef __APPLE__
-#include <array>
+#ifdef __linux__
+#include <linux/sock_diag.h>
+#endif
 
+#ifdef __APPLE__
 #include <rtc_base/time_utils.h>
 
 #include <sys/event.h>
@@ -40,6 +44,25 @@ namespace python_webrtc {
       const int value = share ? 1 : 0;
       (void)setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &value, sizeof value);
       (void)setsockopt(descriptor, SOL_SOCKET, SO_REUSEPORT, &value, sizeof value);
+    }
+#endif
+
+#ifdef __linux__
+    // what a UDP socket has queued, at least: with the kernel's overhead (FIONREAD tells only the next datagram's size)
+    int QueuedBytes(int descriptor) {
+      std::array<uint32_t, SK_MEMINFO_VARS> memory{};
+      socklen_t size = sizeof memory;
+      if (getsockopt(descriptor, SOL_SOCKET, SO_MEMINFO, memory.data(), &size) != 0) {
+        // unknown: it's read until it's empty
+        return std::numeric_limits<int>::max();
+      }
+      return static_cast<int>(memory[SK_MEMINFO_RMEM_ALLOC]);
+    }
+#elif !defined(_WIN32)
+    int QueuedBytes(int descriptor) {
+      int queued = 0;
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): FIONREAD is only an ioctl
+      return ioctl(descriptor, FIONREAD, &queued) == 0 ? queued : 0;
     }
 #endif
 
@@ -229,11 +252,12 @@ namespace python_webrtc {
 #ifndef __clang_analyzer__
         _sibling->SubscribeReadEvent(this, [this](webrtc::Socket *) { DrainSibling(); });
         _sibling->SubscribeWriteEvent(this, [this](webrtc::Socket *) { NotifyWriteEvent(this); });
+#ifdef __linux__
+        _sibling->SubscribeCloseEvent(this, [this](webrtc::Socket *, int) { OnSiblingError(); });
+#endif
 #endif
         // what the original already queued is read before the sibling, or SCTP takes the reordering for loss
-        int queued = 0;
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): FIONREAD is only an ioctl
-        _backlog = ioctl(descriptor, FIONREAD, &queued) == 0 ? queued : 0;
+        _backlog = QueuedBytes(descriptor);
         return sent;
 #else
         (void)data;
@@ -269,6 +293,7 @@ namespace python_webrtc {
         }
         _sibling->UnsubscribeReadEvent(this);
         _sibling->UnsubscribeWriteEvent(this);
+        _sibling->UnsubscribeCloseEvent(this);
         _siblingRemote.Clear();
         return std::move(_sibling);
       }
@@ -286,6 +311,16 @@ namespace python_webrtc {
       void DropSibling() {
         if (_sibling) {
           (void)DetachSibling();
+        }
+      }
+
+      // Linux reports an ICMP error of the destination to a connected socket, and libwebrtc then stops watching it as
+      // closed: a read has it watched again. A write it waited for isn't told anymore
+      void OnSiblingError() {
+        const auto alive = _alive;
+        DrainSibling();
+        if (*alive) {
+          NotifyWriteEvent(this);
         }
       }
 

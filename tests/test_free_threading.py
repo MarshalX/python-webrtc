@@ -35,7 +35,7 @@ CONNECTIONS = 20
 ROUNDS = 300
 #: longer is a deadlock
 TIMEOUT = seconds(60)
-#: each collection stops every thread; back to back they'd starve the others
+#: the shortest pause between collections, which stop every thread
 COLLECT_INTERVAL = 0.01
 
 
@@ -46,8 +46,12 @@ def collecting() -> Generator[None, None, None]:
 
     def collect() -> None:
         while not stop.is_set():
+            started = time.monotonic()
             gc.collect()
-            time.sleep(COLLECT_INTERVAL)
+            took = time.monotonic() - started
+
+            # a large heap takes longer: the others get at least half of the time
+            time.sleep(max(COLLECT_INTERVAL, took))
 
     thread = threading.Thread(target=collect, daemon=True)
     thread.start()

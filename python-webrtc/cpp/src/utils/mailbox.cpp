@@ -215,8 +215,15 @@ namespace python_webrtc {
           args = record.args();
           converted = true;
         });
-        if (!converted) {
+        if (!converted && record.name != nullptr) {
           continue;
+        }
+        if (!converted) {
+          // its caller waits for an outcome
+          record.failed = true;
+          const RTCCallbackException error(webrtc::RTCErrorType::INTERNAL_ERROR,
+                                           "The result of the operation couldn't be converted");
+          args = pybind11::make_tuple(error.ToPython());
         }
       }
       const pybind11::object name =

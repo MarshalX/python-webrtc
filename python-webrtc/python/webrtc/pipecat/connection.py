@@ -289,11 +289,9 @@ class SmallWebRTCConnection(BaseObject):
                     raise webrtc.InvalidStateError(msg)
                 logger.debug('Renegotiating {}', self._pc_id)
                 if restart_pc:
-                    await self._call_event_handler('disconnected')
-                    self._close_peer_connection()
-                    self._initialize()
-
-                await self._create_answer(sdp, type)
+                    await self._restart(sdp, type)
+                else:
+                    await self._create_answer(sdp, type)
                 # after an ICE restart, the next ping may wait for an SCTP retransmit
                 if self._last_ping is not None:
                     self._last_ping = time.monotonic()
@@ -301,6 +299,17 @@ class SmallWebRTCConnection(BaseObject):
                 self._renegotiation_end = self._spawn(self._end_renegotiation())
         finally:
             self._watch_for_pings_stopped()
+
+    async def _restart(self, sdp: str, type: str) -> None:
+        await self._call_event_handler('disconnected')
+        self._close_peer_connection()
+        self._initialize()
+        try:
+            await self._create_answer(sdp, type)
+        except BaseException:
+            # nothing is left of the replaced one
+            await self._close()
+            raise
 
     async def disconnect(self) -> None:
         """Tells the client the bot left, and closes the connection."""
@@ -611,6 +620,8 @@ class SmallWebRTCConnection(BaseObject):
             self._handle_signalling_message(signalling)
         elif self.is_connected():
             self._emit('app-message', message)
+        elif len(self._pending_app_messages) >= MAX_MESSAGE_QUEUE_SIZE:
+            logger.warning('{} app messages wait for the bot already, dropping one', MAX_MESSAGE_QUEUE_SIZE)
         else:
             logger.debug('The bot is not connected, holding an app message')
             self._pending_app_messages.append(message)

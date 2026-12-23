@@ -16,7 +16,7 @@ import pytest
 
 import webrtc
 import wrtc
-from tests.helpers import connect
+from tests.helpers import connect, wait_until
 from tests.isolation import isolated
 
 WIDTH, HEIGHT = 16, 16
@@ -156,3 +156,37 @@ def test_generator_rejects_audio_libwebrtc_cannot_send() -> None:
         return {(rate, channels): await _sends_audio(rate, channels) for rate, channels in rejected + sent}
 
     assert asyncio.run(send_each()) == {**dict.fromkeys(rejected, False), **dict.fromkeys(sent, True)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('rate', 'channels'), [(48000, 3), (48000, 5), (48000, 16), (384000, 2)])
+async def test_audio_no_encoder_takes_as_is_is_sent(rate: int, channels: int) -> None:
+    """Channel layouts and rates the encoders don't take are converted, not dropped silently."""
+    generator = webrtc.MediaStreamTrackGenerator('audio')
+    caller, callee = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    sender = caller.add_track(generator)
+    await connect(caller, callee)
+    writer = generator.writable.get_writer()
+    frames = rate // 100
+
+    async def sent() -> bool:
+        init = webrtc.AudioDataInit(
+            format='s16',
+            sample_rate=rate,
+            number_of_frames=frames,
+            number_of_channels=channels,
+            timestamp=0,
+            data=bytes(frames * channels * 2),
+        )
+        await writer.write(webrtc.AudioData(init))
+        report = await sender.get_stats()
+        return any(
+            isinstance(s, webrtc.RTCOutboundRtpStreamStats) and s.packets_sent is not None and s.packets_sent > 0
+            for s in report.values()
+        )
+
+    await wait_until(sent, 'a packet to be sent')
+
+    generator.stop()
+    caller.close()
+    callee.close()

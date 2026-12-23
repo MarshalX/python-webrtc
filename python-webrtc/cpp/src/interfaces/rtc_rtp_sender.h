@@ -90,7 +90,7 @@ namespace python_webrtc {
 
     std::shared_ptr<RtpTransform> GetTransform() { return _transform.Get(); }
 
-    void SetTransform(const std::shared_ptr<RtpTransform> &transform);
+    std::shared_ptr<RtpTransform> SetTransform(const std::shared_ptr<RtpTransform> &transform);
 
     void ReleaseTransform() { _transform.Release(); }
 

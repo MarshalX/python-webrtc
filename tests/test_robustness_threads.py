@@ -76,7 +76,7 @@ async def _release_while_the_signaling_thread_waits(kind: str) -> None:
     channel = await _open_channel(caller, callee)
     released: object
     if kind == 'video generator':
-        released = webrtc.VideoTrackGenerator()._native
+        released = webrtc.VideoTrackGenerator()._sink.native
     elif kind == 'audio generator':
         released = webrtc.MediaStreamTrackGenerator('audio')
     else:

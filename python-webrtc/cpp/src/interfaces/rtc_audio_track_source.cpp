@@ -8,13 +8,47 @@
 #include "rtc_audio_track_source.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <rtc_base/time_utils.h>
 
+#include "../media/local_audio_sink.h"
+
 namespace python_webrtc {
+
+  namespace {
+
+    // beyond these libwebrtc drops the audio a sender gets
+    constexpr int kMaxEncodableRate = 192000;
+    constexpr int kResampledRate = 48000;
+    constexpr int kChunksPerSecond = 100;
+
+    bool IsEncodableRate(int sampleRate) {
+      return sampleRate <= kMaxEncodableRate;
+    }
+
+    bool IsEncodableLayout(size_t channels) {
+      constexpr std::array<size_t, 5> layouts{1, 2, 4, 6, 8};
+      return std::ranges::find(layouts, channels) != layouts.end();
+    }
+
+    // as the Web Audio API mixes a layout it has no speakers for
+    std::vector<int16_t> FirstChannels(const std::vector<int16_t> &samples, size_t channels, size_t kept) {
+      std::vector<int16_t> mixed;
+      mixed.reserve(samples.size() / channels * kept);
+      for (size_t frame = 0; frame < samples.size(); frame += channels) {
+        const auto first = samples.begin() + static_cast<std::ptrdiff_t>(frame);
+        mixed.insert(mixed.end(), first, first + static_cast<std::ptrdiff_t>(kept));
+      }
+      return mixed;
+    }
+
+  } // namespace
 
   webrtc::MediaSourceInterface::SourceState RTCAudioTrackSource::state() const {
     return _ended ? webrtc::MediaSourceInterface::SourceState::kEnded
@@ -46,8 +80,33 @@ namespace python_webrtc {
   void RTCAudioTrackSource::PushSamples(const void *samples, int bitsPerSample, int sampleRate, size_t channels,
                                         size_t frames, int64_t captureTimeMs) {
     const std::scoped_lock lock(_sinkMutex);
+    const bool encodable = IsEncodableRate(sampleRate) && IsEncodableLayout(channels);
+    std::vector<int16_t> encoded;
+    int encodedRate = sampleRate;
+    size_t encodedChannels = channels;
+    size_t encodedFrames = frames;
     for (auto *sink : _sinks) {
-      sink->OnData(samples, bitsPerSample, sampleRate, channels, frames, captureTimeMs);
+      if (encodable || LocalAudioSink::Is(*sink)) {
+        sink->OnData(samples, bitsPerSample, sampleRate, channels, frames, captureTimeMs);
+        continue;
+      }
+      if (encoded.empty()) {
+        encoded.assign(static_cast<const int16_t *>(samples),
+                       static_cast<const int16_t *>(samples) + (frames * channels));
+        if (!IsEncodableLayout(channels)) {
+          encodedChannels = 2;
+          encoded = FirstChannels(encoded, channels, encodedChannels);
+        }
+        if (!IsEncodableRate(sampleRate)) {
+          encodedRate = kResampledRate;
+          encodedFrames = static_cast<size_t>(encodedRate / kChunksPerSecond);
+          std::vector<int16_t> resampled(encodedFrames * encodedChannels);
+          _resampler.Resample(webrtc::InterleavedView<const int16_t>(encoded.data(), frames, encodedChannels),
+                              webrtc::InterleavedView<int16_t>(resampled.data(), encodedFrames, encodedChannels));
+          encoded = std::move(resampled);
+        }
+      }
+      sink->OnData(encoded.data(), bitsPerSample, encodedRate, encodedChannels, encodedFrames, captureTimeMs);
     }
   }
 

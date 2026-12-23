@@ -29,6 +29,7 @@ from webrtc.models.dictionary import Dictionary
 from webrtc.models.events import KeyFrameRequestEvent, RTCTransformEvent
 from webrtc.models.rtc_encoded_frame import RTCEncodedAudioFrame, RTCEncodedVideoFrame
 from webrtc.streams import QueuingStrategy, ReadableStream, WritableStream, _handled
+from webrtc.utils import lifetime
 from webrtc.utils.events import UniformEventTarget, call_handler
 
 if TYPE_CHECKING:
@@ -384,6 +385,14 @@ class RTCRtpScriptTransform(WebRTCObject[wrtc.RTCRtpScriptTransform]):
     def _init_native(self, native_obj: wrtc.RTCRtpScriptTransform | None) -> None:
         super()._init_native(native_obj)
         self._transformer = None
+
+    @override
+    def _disown(self) -> None:
+        super()._disown()
+        if self._transformer is not None:
+            # a thread of the parent may have held their lock
+            lifetime.inherited.append(self._transformer._handlers)
+            self._transformer._handlers = None
 
     @override
     def _target(self) -> RTCRtpScriptTransformer | None:

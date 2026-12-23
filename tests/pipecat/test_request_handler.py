@@ -9,14 +9,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 
+import webrtc
 from tests.helpers import wait_until
 from tests.pipecat._client import BrowserClient, wire_candidate
 from webrtc.pipecat.request_handler import (
@@ -310,3 +312,130 @@ async def test_close_tells_every_client() -> None:
             await wait_until(lambda client=client: len(client.messages) == 1, 'the bot leaving')
             assert client.messages == [{'type': 'signalling', 'message': {'type': 'peerLeft'}}]
         assert all(connection.pc.connection_state == 'closed' for connection in bot.connections)
+
+
+@pytest.mark.asyncio
+async def test_one_connection_mode_refuses_an_offer_while_the_first_is_answered() -> None:
+    client = BrowserClient()
+    other = BrowserClient()
+    handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+    async with serving(handler, client, other) as (bot, http):
+        responses = await asyncio.gather(post_offer(http, client), post_offer(http, other))
+
+        assert sorted(response.status_code for response in responses) == [200, 400]
+        assert len(bot.connections) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_connection_mode_admits_a_client_while_the_bot_of_a_closed_one_starts() -> None:
+    handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+    first, second = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    started, finish = asyncio.Event(), asyncio.Event()
+    connections: list[SmallWebRTCConnection] = []
+
+    async def start_bot(connection: SmallWebRTCConnection) -> None:
+        connections.append(connection)
+        if len(connections) == 1:
+            await connection.disconnect()
+            started.set()
+            await finish.wait()
+
+    async def offer(pc: webrtc.RTCPeerConnection) -> dict[str, str] | None:
+        _ = pc.create_data_channel('offer')
+        await pc.set_local_description()
+        assert pc.local_description is not None
+        request = SmallWebRTCRequest(sdp=pc.local_description.sdp, type='offer')
+        return await handler.handle_web_request(request, start_bot)
+
+    answering = asyncio.create_task(offer(first))
+    await started.wait()
+    try:
+        assert await offer(second) is not None
+    finally:
+        finish.set()
+        _ = await asyncio.gather(answering, return_exceptions=True)
+        for connection in connections:
+            await connection.disconnect()
+        first.close()
+        second.close()
+
+
+async def _offer_of(pc: webrtc.RTCPeerConnection, pc_id: str | None = None) -> SmallWebRTCRequest:
+    """An offer of a client, a restart if it names a connection."""
+    _ = pc.create_data_channel('offer')
+    await pc.set_local_description()
+    assert pc.local_description is not None
+    return SmallWebRTCRequest(sdp=pc.local_description.sdp, type='offer', pc_id=pc_id, restart_pc=pc_id is not None)
+
+
+def _waiters(lock: asyncio.Lock) -> int:
+    waiters = lock._waiters
+    return len(waiters) if waiters is not None else 0
+
+
+@pytest.mark.parametrize('by_the_handler', [False, True])
+@pytest.mark.asyncio
+async def test_late_restarts_of_a_closed_connection(*, by_the_handler: bool) -> None:
+    """Restarts that waited for a connection as it closed start over, one of them, or none if the handler closed."""
+    client = BrowserClient()
+    handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+    pcs = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    async with serving(handler, client) as (bot, http):
+        pc_id = await connect(http, client)
+        connection = bot.connections[0]
+        requests = [await _offer_of(pc, pc_id) for pc in pcs]
+
+        _ = await connection._negotiation.acquire()
+        restarts = [asyncio.create_task(handler.handle_web_request(request, bot.started)) for request in requests]
+        # both wait for the lock
+        await wait_until(lambda: _waiters(connection._negotiation) == len(restarts), 'the restarts to wait')
+        await (handler.close() if by_the_handler else connection.disconnect())
+        connection._negotiation.release()
+        results = await asyncio.gather(*restarts, return_exceptions=True)
+        for pc in pcs:
+            pc.close()
+
+        started = 0 if by_the_handler else 1
+        assert sum(isinstance(result, HTTPException) for result in results) == len(restarts) - started
+        assert len(bot.connections) == 1 + started
+
+
+@pytest.mark.parametrize('ended_by', ['close', 'cancel'])
+@pytest.mark.asyncio
+async def test_a_connection_whose_bot_starts_is_disconnected(ended_by: str) -> None:
+    """By the handler's close(), or as the request is canceled, which answers nobody."""
+    handler = SmallWebRTCRequestHandler()
+    client = webrtc.RTCPeerConnection()
+    connections: list[SmallWebRTCConnection] = []
+
+    async def start_bot(connection: SmallWebRTCConnection) -> None:
+        connections.append(connection)
+        await asyncio.Event().wait()
+
+    answering = asyncio.create_task(handler.handle_web_request(await _offer_of(client), start_bot))
+    await wait_until(lambda: len(connections) > 0, 'the bot to start')
+    if ended_by == 'close':
+        await handler.close()
+        assert connections[0].closed
+
+    _ = answering.cancel()
+    _ = await asyncio.gather(answering, return_exceptions=True)
+    client.close()
+
+    assert connections[0].closed
+
+
+@pytest.mark.asyncio
+async def test_one_connection_mode_admits_a_client_after_a_failed_restart() -> None:
+    client = BrowserClient()
+    other = BrowserClient()
+    handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+    async with serving(handler, client, other) as (bot, http):
+        pc_id = await connect(http, client)
+
+        broken = {'sdp': 'not an SDP', 'type': 'offer', 'pc_id': pc_id, 'restart_pc': True}
+        with pytest.raises(webrtc.RTCException):
+            _ = await http.post(ROUTE, json=broken)
+        assert bot.connections[0].closed
+
+        assert (await post_offer(http, other)).status_code == 200

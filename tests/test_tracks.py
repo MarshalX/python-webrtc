@@ -340,3 +340,25 @@ def test_stream_is_active_until_all_its_tracks_end(
     active.append(stream.active)
     assert active == [True, True, False]
     assert stream.get_track_by_id(audio.id) == audio
+
+
+@pytest.mark.asyncio
+async def test_a_stream_keeps_two_tracks_with_one_native_id(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
+    """A track and the one received from it share a native id, and a stream takes and keeps both."""
+    local = webrtc.VideoTrackGenerator().track
+    caller.add_track(local, webrtc.MediaStream())
+    await exchange_offer(caller, callee)
+    remote = callee.get_receivers()[0].track
+    stream = webrtc.MediaStream([local])
+
+    stream.add_track(remote)
+    assert set(stream.get_tracks()) == {local, remote}
+
+    stream.remove_track(local)
+    assert stream.get_tracks() == [remote]
+
+    stream.add_track(local)
+    stream.remove_track(remote)
+    assert stream.get_tracks() == [local]

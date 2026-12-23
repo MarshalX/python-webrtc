@@ -94,11 +94,11 @@ namespace python_webrtc {
                       nogil_fn(&MediaStreamTrack::SetContentHint));
   }
 
-  void MediaStreamTrack::Stop() {
+  std::optional<uint64_t> MediaStreamTrack::Stop() {
     _stopped = true;
     _surfacedEnded.Reset();
     BlockingCallOn(_factory->signalingThread(), [this]() { StopOnSignalingThread(); });
-    Unbind();
+    return Unbind();
   }
 
   void MediaStreamTrack::StopOnSignalingThread() {

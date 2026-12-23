@@ -10,9 +10,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import math
 import re
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, cast
 
 import pytest
@@ -34,6 +37,7 @@ from tests.helpers import (
 )
 from tests.timing import seconds
 from webrtc.utils import loops
+from webrtc.utils.loops import LoopState
 
 #: The most a channel queues to send, in bytes
 SEND_QUEUE_LIMIT = 16 * 1024 * 1024
@@ -870,3 +874,76 @@ async def test_max_message_size_of_the_negotiated_descriptions(
 
     assert caller.sctp is not None
     assert caller.sctp.max_message_size == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', ['a"b', 'back\\slash', 'line\nbreak', '\x01', 'привет'])
+async def test_stats_of_a_label_json_escapes(caller: webrtc.RTCPeerConnection, label: str) -> None:
+    caller.create_data_channel(label, webrtc.RTCDataChannelInit(protocol=label))
+
+    report = await caller.get_stats()
+
+    channels = cast('list[webrtc.RTCDataChannelStats]', stats_of_type(report, 'data-channel'))
+    assert [(stats.label, stats.protocol) for stats in channels] == [(label, label)]
+
+
+@pytest.mark.asyncio
+async def test_closed_by_the_datachannel_handler_after_a_send(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
+    """A message sent before libwebrtc opens the channel arrives though the handler closes the channel next."""
+    await open_pair(caller, callee)
+    # answered on the signaling thread, so it's past the announcement of the first channel
+    await callee.get_stats()
+    closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    received: list[object] = []
+
+    def answer(event: webrtc.RTCDataChannelEvent) -> None:
+        event.channel.send('goodbye')
+        event.channel.close()
+        closed.set_result(None)
+
+    callee.on('datachannel', answer)
+
+    with ThreadPoolExecutor(1) as executor:
+        wrtc._testing.park('connection.datachannel')
+        try:
+            # off the loop: creating it waits for the parked signaling thread too
+            creating = executor.submit(caller.create_data_channel, 'short')
+            await asyncio.wait_for(closed, seconds(10))
+        finally:
+            wrtc._testing.release('connection.datachannel')
+        # blocks the loop, which would deliver the message before there's a handler
+        channel = creating.result()
+        channel.on('message', lambda event: received.append(event.data))
+
+    await wait_until(lambda: channel.ready_state == webrtc.RTCDataChannelState.closed, 'the channel to close')
+    assert received == ['goodbye']
+
+
+@pytest.mark.parametrize('taken', [False, True], ids=['queued', 'taken'])
+def test_buffered_amount_drops_after_its_loop_closes(*, taken: bool) -> None:
+    """A sent message whose event the loop never handles isn't counted forever."""
+    caller, callee = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    loop = asyncio.new_event_loop()
+    channel, _ = loop.run_until_complete(open_pair(caller, callee))
+    state = LoopState.of(loop)
+
+    channel.send('last')
+    # the loop doesn't run, so the event stays in its mailbox
+    deadline = time.monotonic() + seconds(5)
+    while len(state.mailbox) == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(state.mailbox) > 0
+    assert channel.buffered_amount == len('last')
+    if taken:
+        # as a busy loop does ahead of handling it
+        assert state._take() is not None
+    loop.close()
+
+    del state
+    gc.collect()
+    assert channel.buffered_amount == 0
+
+    caller.close()
+    callee.close()

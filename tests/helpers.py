@@ -609,6 +609,24 @@ class UdpRelay:
         self._sockets.append(socket)
         return socket
 
+    async def reopen(self, outage: float) -> None:
+        """Closes the sockets and opens them on the same ports later: meanwhile the system refuses the packets."""
+        addresses: list[tuple[str, int]] = []
+        for socket in self._sockets:
+            assert socket.transport is not None
+            addresses.append(socket.transport.get_extra_info('sockname'))
+
+        self.paused = True
+        # what is on its way through the relay leaves first
+        await asyncio.sleep(self.delay + 0.05)
+        self.close()
+        await asyncio.sleep(outage)
+
+        loop = asyncio.get_running_loop()
+        for socket, address in zip(self._sockets, addresses):
+            _ = await loop.create_datagram_endpoint(lambda socket=socket: socket, local_addr=address)
+        self.paused = False
+
     def close(self) -> None:
         for socket in self._sockets:
             if socket.transport is not None:

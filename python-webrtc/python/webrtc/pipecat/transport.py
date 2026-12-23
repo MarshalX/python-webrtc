@@ -182,6 +182,9 @@ class _Client:
             return
 
         async with self._connecting:
+            # as below, while an earlier one was handled
+            if self._closing or connection.closed or pc is not connection.pc:
+                return
             logger.debug('The client of {} connected', connection.pc_id)
             self._pc = pc
             # the client announces the new connection's tracks again

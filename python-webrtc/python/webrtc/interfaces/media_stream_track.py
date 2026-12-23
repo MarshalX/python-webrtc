@@ -596,7 +596,7 @@ class MediaStreamTrack(
         See :mdn:`MediaStreamTrack/stop`.
         """
         with self._changing():
-            self._native_obj.stop()
+            self._unbound(self._native_obj.stop())
 
     #: Alias for :attr:`ready_state`
     readyState = ready_state

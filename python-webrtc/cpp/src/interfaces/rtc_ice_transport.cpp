@@ -55,7 +55,9 @@ namespace python_webrtc {
         : env(webrtc::CreateEnvironment(factory.fieldTrials().CreateCopy())),
           allocator(CreateStandalonePortAllocator(env, factory)) {}
 
-    ~StandaloneIce() {
+    ~StandaloneIce() { Stop(); }
+
+    void Stop() {
       if (transport) {
         transport->Clear();
       }
@@ -554,7 +556,7 @@ namespace python_webrtc {
       webrtc::ServerAddresses stunServers;
       std::vector<webrtc::RelayServerConfig> turnServers;
       error = webrtc::ParseIceServersOrError(servers, &stunServers, &turnServers);
-      if (!error.ok() || !_standalone) {
+      if (!error.ok() || !_standalone || _transport->internal() == nullptr) {
         return;
       }
       _standalone->allocator->SetConfiguration(stunServers, turnServers, 0, webrtc::NO_PRUNE);
@@ -586,6 +588,10 @@ namespace python_webrtc {
     }
     BlockingCallOn(_factory->workerThread(), [&]() {
       auto *internal = _transport->internal();
+      if (internal == nullptr) {
+        // stopped meanwhile
+        return;
+      }
       if (changed) {
         // the candidates were for the previous remote agent
         internal->RemoveAllRemoteCandidates();
@@ -608,8 +614,11 @@ namespace python_webrtc {
                          "Failed to parse the ICE candidate: " + error.description);
     }
     AddRemoteCandidate(init);
-    BlockingCallOn(_factory->workerThread(),
-                   [&]() { _transport->internal()->AddRemoteCandidate(parsed->candidate()); });
+    BlockingCallOn(_factory->workerThread(), [&]() {
+      if (auto *internal = _transport->internal()) {
+        internal->AddRemoteCandidate(parsed->candidate());
+      }
+    });
     SurfaceCurrent();
   }
 
@@ -618,17 +627,24 @@ namespace python_webrtc {
     return _stopped;
   }
 
-  void RTCIceTransport::StopStandalone() {
+  std::optional<uint64_t> RTCIceTransport::StopStandalone() {
     {
       const std::scoped_lock lock(_mutex);
       _stopped = true;
       _state = webrtc::IceTransportState::kClosed;
     }
-    BlockingCallOn(_factory->workerThread(), [&]() { _transport->internal()->RemoveAllRemoteCandidates(); });
-    Unbind();
+    BlockingCallOn(_factory->workerThread(), [this]() {
+      if (_standalone) {
+        // its connections and sockets, with the agent
+        _subscribed = nullptr;
+        _standalone->Stop();
+      }
+    });
+    const auto unbound = Unbind();
     _surfacedState.Reset();
     _surfacedGatheringState.Reset();
     _surfacedPair.Reset();
+    return unbound;
   }
 
   void RTCIceTransport::SurfaceCurrent() {

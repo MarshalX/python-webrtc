@@ -454,3 +454,45 @@ def test_forked_child_restarts_the_dispatcher_and_the_parent_goes_on() -> None:
 
     assert [record[3] for record in _records(mailbox)] == [(1,), (2,)]
     assert wrtc._testing.alive_counts()['Counted'] == 0
+
+
+def test_unconvertible_result_fails_its_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A result Python can't get doesn't leave its caller waiting."""
+    unraisable: list[object] = []
+    monkeypatch.setattr(sys, 'unraisablehook', unraisable.append)
+    mailbox = wrtc.Mailbox()
+
+    wrtc._testing.complete_unconvertible(mailbox, 7)
+
+    record = mailbox.take()
+    assert record is not None
+    name, token, failed, args = record
+    assert (name, token, failed) == (None, 7, True)
+    assert args is not None
+    assert isinstance(args[0], webrtc.OperationError)
+
+
+def _uses_the_dispatcher_repeatedly() -> None:
+    # kept: destroying one wakes the Dispatcher too, which hides a lost wake
+    mailboxes = [wrtc.Mailbox() for _ in range(4)]
+    for number, mailbox in enumerate(mailboxes):
+        wrtc._testing.post(mailbox, 'event', number)
+        wrtc._testing.dispatcher_idle()
+        # lets it wait again
+        time.sleep(0.1)
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='no fork')
+@pytest.mark.skipif(wrtc._thread_sanitized, reason='a thread started after a fork ends the child under ThreadSanitizer')
+@isolated(timeout=seconds(60))
+def test_forked_child_uses_its_dispatcher_repeatedly() -> None:
+    """The parent's idle Dispatcher doesn't count as a waiter in the child."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    _uses_the_dispatcher_repeatedly()
+    pid = os.fork()
+    if pid == 0:
+        _uses_the_dispatcher_repeatedly()
+        os._exit(0)
+
+    assert exit_code_within(pid, 30) == 0
+    _uses_the_dispatcher_repeatedly()

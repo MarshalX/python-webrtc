@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 import pytest
 
 import webrtc
-from tests.helpers import QUIET_PERIOD, generate_answer, wait_for_event
+from tests.helpers import QUIET_PERIOD, called, generate_answer, wait_for_event, wait_until
 from tests.isolation import isolated
 from tests.timing import seconds
 from webrtc.utils.loops import LoopState
@@ -455,3 +455,67 @@ def test_operations_of_another_loop_meet_the_actual_state(idle_events: IdleEvent
             await pc.set_remote_description(answer)
 
     other.run_until_complete(behind_local_offer())
+
+
+@pytest.mark.parametrize('ends_on_a_loop', [True, False])
+def test_deferred_negotiationneeded_of_an_operation_of_another_loop(
+    idle_events: IdleEvents, *, ends_on_a_loop: bool
+) -> None:
+    """An event held back by an operation fires on the connection's loop, wherever the operation ends."""
+    pc, events, other = idle_events
+    fired: list[asyncio.AbstractEventLoop] = []
+
+    events.run_until_complete(
+        called(lambda: pc.on('negotiationneeded', lambda _: fired.append(asyncio.get_running_loop())))
+    )
+    operation = pc._operation()
+    other.run_until_complete(operation.__aenter__())  # ruff: ignore[unnecessary-dunder-call]
+    pc.add_transceiver(webrtc.MediaType.audio)
+    # its event is delivered, and held back
+    events.run_until_complete(wait_until(lambda: pc._deferred_negotiation_id is not None, 'the event to be held back'))
+    assert fired == []
+
+    if ends_on_a_loop:
+        other.run_until_complete(called(operation._end))
+    else:
+        operation._end()
+    events.run_until_complete(wait_until(lambda: len(fired) > 0, 'negotiationneeded'))
+
+    assert fired == [events]
+
+
+async def _glare(mode: str) -> None:
+    """Both sides offer, one rolls back, and its sender's source changes before it answers."""
+    caller, callee = webrtc.RTCPeerConnection(), webrtc.RTCPeerConnection()
+    first, second, third = (webrtc.VideoTrackGenerator() for _ in range(3))
+    sender = caller.add_track(first.track)
+    if mode == 'transform':
+        sender.transform = webrtc.RTCRtpSFrameEncryptor(webrtc.RTCRtpSFrameEncryptorOptions('AES_128_GCM_SHA256_128'))
+    callee.add_track(second.track)
+    await caller.set_local_description()
+    await callee.set_local_description()
+
+    if mode == 'explicit':
+        await caller.set_local_description(webrtc.RTCSessionDescriptionInit(type=webrtc.RTCSdpType.rollback))
+    offer = callee.local_description
+    assert offer is not None
+    await caller.set_remote_description(offer)
+    if mode == 'hint':
+        first.track.content_hint = 'detail'
+    else:
+        await sender.replace_track(third.track)
+    await caller.set_local_description()
+    answer = caller.local_description
+    assert answer is not None
+    await callee.set_remote_description(answer)
+
+    assert caller.signaling_state == callee.signaling_state == webrtc.RTCSignalingState.stable
+    caller.close()
+    callee.close()
+
+
+@pytest.mark.parametrize('mode', ['implicit', 'explicit', 'hint', 'transform'])
+@isolated(timeout=seconds(30))
+def test_source_changes_after_a_rollback(mode: str) -> None:
+    """A rolled back sender forgets its streams, so changing its source doesn't abort the process."""
+    asyncio.run(_glare(mode))
