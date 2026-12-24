@@ -583,16 +583,25 @@ namespace python_webrtc {
     init.id = id.value_or(-1);
     init.priority = webrtc::PriorityValue(priority);
 
-    auto result = pc->CreateDataChannelOrError(label, &init);
-    if (!result.ok()) {
-      auto error = result.MoveError();
+    std::shared_ptr<RTCDataChannel> channel;
+    // wrapped in the task that creates it: libwebrtc drops what the remote peer sends if it also closes the channel
+    // before the wrapper observes it
+    auto error = BlockingCallOn(_factory->signalingThread(), [&]() {
+      auto result = pc->CreateDataChannelOrError(label, &init);
+      if (!result.ok()) {
+        return result.MoveError();
+      }
+      channel = Wrap(_channels, result.MoveValue());
+      return webrtc::RTCError::OK();
+    });
+    if (!error.ok()) {
       // an id in use, no id left, or too many channels: the arguments were checked by Python already
       throw RTCException(error.type() == webrtc::RTCErrorType::INVALID_STATE
                              ? error.type()
                              : webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
                          error.message());
     }
-    return Wrap(_channels, result.MoveValue());
+    return channel;
   }
 
   std::optional<std::shared_ptr<RTCSctpTransport>> RTCPeerConnection::GetSctp() {
