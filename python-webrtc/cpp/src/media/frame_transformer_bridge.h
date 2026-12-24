@@ -118,9 +118,10 @@ namespace python_webrtc {
 
     std::shared_ptr<RtpTransform> Get();
 
-    // calls libwebrtc: without the GIL
-    void Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
-             const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install);
+    // Returns the transform it replaced, which a Get() before it may miss. Calls libwebrtc: without the GIL
+    std::shared_ptr<RtpTransform>
+    Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
+        const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install);
 
     void Release();
 

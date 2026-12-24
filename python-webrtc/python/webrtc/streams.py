@@ -31,6 +31,7 @@ from typing_extensions import Concatenate, ParamSpec, TypeVar
 from webrtc.enums import ReadableStreamReaderMode
 from webrtc.exceptions import InvalidRangeError, InvalidStateError
 from webrtc.models.dictionary import Dictionary
+from webrtc.utils import lifetime
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
@@ -85,7 +86,17 @@ class _Homed(Protocol):
     _home: weakref.ref[asyncio.AbstractEventLoop] | None
 
 
-_home_lock = threading.Lock()
+# reentrant: a collection under it may run a finalizer that uses a stream
+_home_lock = threading.RLock()
+
+
+def _renew_home_lock() -> None:
+    # a thread of the parent may have held it
+    global _home_lock  # ruff: ignore[global-statement]
+    _home_lock = threading.RLock()
+
+
+lifetime.in_forked_child(_renew_home_lock)
 
 
 def _check_loop(stream: _Homed) -> None:

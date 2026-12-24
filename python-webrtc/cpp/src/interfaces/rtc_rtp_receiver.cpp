@@ -58,7 +58,9 @@ namespace python_webrtc {
         .def("getParameters", &RTCRtpReceiver::GetParameters, nogil())
         .def("getStats", &RTCRtpReceiver::GetStats, nogil(), pybind11::arg("mailbox"), pybind11::arg("token"))
         .def_static("getCapabilities", &RTCRtpReceiver::GetCapabilities, nogil(), pybind11::arg("kind"))
-        .def_property("transform", nogil_fn(&RTCRtpReceiver::GetTransform), nogil_fn(&RTCRtpReceiver::SetTransform))
+        .def_property_readonly("transform", nogil_fn(&RTCRtpReceiver::GetTransform))
+        .def("_setTransform", &RTCRtpReceiver::SetTransform, nogil(), pybind11::arg("transform").none(true),
+             "Sets the transform and returns the one it replaced.")
         .def("_getSources", &RTCRtpReceiver::GetSources, nogil());
   }
 
@@ -171,8 +173,8 @@ namespace python_webrtc {
     return source;
   }
 
-  void RTCRtpReceiver::SetTransform(const std::shared_ptr<RtpTransform> &transform) {
-    _transform.Set(
+  std::shared_ptr<RtpTransform> RTCRtpReceiver::SetTransform(const std::shared_ptr<RtpTransform> &transform) {
+    return _transform.Set(
         transform, [this]() { return TransformSource(); },
         [this](const webrtc::scoped_refptr<FrameTransformerBridge> &bridge) {
           _receiver->SetFrameTransformer(bridge);

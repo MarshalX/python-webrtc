@@ -18,6 +18,8 @@
 #include <api/stats/rtcstats_objects.h>
 
 #include "../../utils/mailbox.h"
+#include "../../utils/text.h"
+#include "stats_json.h"
 
 namespace python_webrtc {
 
@@ -47,7 +49,7 @@ namespace python_webrtc {
       if (completed) {
         delivered = completed;
       }
-      _completion.SucceedWith([delivered]() { return delivered->ToJson(); });
+      _completion.SucceedWith([delivered]() { return DecodeUtf8(StatsToJson(*delivered)); });
     }
 
   private:

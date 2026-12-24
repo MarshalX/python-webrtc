@@ -152,7 +152,8 @@ namespace python_webrtc {
                                       const std::optional<std::string> &usernameFragment);
 
     // closes it, without an event
-    void StopStandalone();
+    // returns the id of the mailbox it was bound to
+    std::optional<uint64_t> StopStandalone();
 
     // the state and the gathering state show their current values, as the methods of a transport of its own
     // change them synchronously

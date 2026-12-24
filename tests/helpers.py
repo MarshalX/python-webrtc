@@ -288,7 +288,7 @@ def register_stack_dump() -> None:
 
 
 # tasks adding candidates, kept until done (the loop only keeps a weak reference to a task)
-_adding_candidates: set[asyncio.Future[None]] = set()
+_adding_candidates: set[asyncio.Task[None]] = set()
 
 
 def release_stranded_candidates() -> bool:
@@ -301,6 +301,9 @@ def release_stranded_candidates() -> bool:
     """
     stranded = {task for task in _adding_candidates if task.get_loop().is_closed()}
     _adding_candidates.difference_update(stranded)
+    for task in stranded:
+        # one that never started would warn, and pytest keeps the coroutine of a warning, with its connection
+        task.get_coro().close()
     return bool(stranded)
 
 
@@ -313,7 +316,8 @@ async def _add_ice_candidate(pc: webrtc.RTCPeerConnection, candidate: webrtc.RTC
             raise
 
 
-def _start_adding(pc: webrtc.RTCPeerConnection, candidate: webrtc.RTCIceCandidate) -> None:
+def start_adding(pc: webrtc.RTCPeerConnection, candidate: webrtc.RTCIceCandidate) -> None:
+    """Adds a candidate in a task."""
     task = asyncio.ensure_future(_add_ice_candidate(pc, candidate))
     _adding_candidates.add(task)
     task.add_done_callback(_adding_candidates.discard)
@@ -336,12 +340,12 @@ def _trickle(
         if other.remote_description is None:
             held.append(event.candidate)
         else:
-            _start_adding(other, event.candidate)
+            start_adding(other, event.candidate)
 
     def on_signaling_state(_event: webrtc.Event) -> None:
         if other.remote_description is not None:
             for candidate in held:
-                _start_adding(other, candidate)
+                start_adding(other, candidate)
             held.clear()
 
     pc.on('icecandidate', on_candidate)
@@ -608,6 +612,24 @@ class UdpRelay:
         socket.peer = (address, cast('int', candidate.port))
         self._sockets.append(socket)
         return socket
+
+    async def reopen(self, outage: float) -> None:
+        """Closes the sockets and opens them on the same ports later: meanwhile the system refuses the packets."""
+        addresses: list[tuple[str, int]] = []
+        for socket in self._sockets:
+            assert socket.transport is not None
+            addresses.append(socket.transport.get_extra_info('sockname'))
+
+        self.paused = True
+        # what is on its way through the relay leaves first
+        await asyncio.sleep(self.delay + 0.05)
+        self.close()
+        await asyncio.sleep(outage)
+
+        loop = asyncio.get_running_loop()
+        for socket, address in zip(self._sockets, addresses):
+            _ = await loop.create_datagram_endpoint(lambda socket=socket: socket, local_addr=address)
+        self.paused = False
 
     def close(self) -> None:
         for socket in self._sockets:

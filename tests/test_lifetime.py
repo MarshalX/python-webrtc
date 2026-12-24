@@ -35,15 +35,21 @@ from tests.helpers import (
     delivered,
     exchange_offer_answer,
     settled_alive,
+    start_adding,
     wait_for_event,
     wait_until,
 )
 from tests.isolation import isolated
 from tests.timing import seconds
+from webrtc.interfaces import rtc_rtp_sender
 from webrtc.utils import events, lifetime, loops
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+
+    from typing_extensions import Never
+
+    from webrtc.utils.events import EventTarget
 
 _T = TypeVar('_T')
 
@@ -729,6 +735,8 @@ def _collect_on_dispatcher_wakes() -> None:
         return ref
 
     ref = asyncio.run(main())
+    # the last wake may still collect
+    wrtc._testing.dispatcher_idle()
     wrtc._set_wake(loops._wake)
 
     assert ref() is None
@@ -775,6 +783,8 @@ def test_generators_are_collected_once_stopped_or_their_loop_closes(*, stopped: 
         return refs
 
     refs = asyncio.run(scenario())
+    # it may be the one releasing the closed loop
+    wrtc._testing.dispatcher_idle()
     collect()
 
     assert [ref for ref in refs if ref() is not None] == []
@@ -1321,3 +1331,211 @@ def test_close_unroots_a_connection_bound_while_it_closes(monkeypatch: pytest.Mo
         assert pc not in loops.LoopState.of(asyncio.get_running_loop()).active
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('create', [lambda: webrtc.MediaStreamTrackGenerator('audio'), webrtc.RTCIceTransport])
+def test_stop_unroots_an_object_bound_while_it_stops(
+    create: Callable[[], webrtc.MediaStreamTrack | webrtc.RTCIceTransport], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As close() of a connection above, for the objects with a stop()."""
+    target = create()
+
+    async def scenario() -> None:
+        loop_read = events.states_elsewhere
+
+        def bind_meanwhile() -> list[loops.LoopState]:
+            monkeypatch.setattr(events, 'states_elsewhere', loop_read)
+            if isinstance(target, webrtc.MediaStreamTrack):
+                target.on('ended', lambda _: None)
+            else:
+                target.on('statechange', lambda _: None)
+            return loop_read()
+
+        monkeypatch.setattr(events, 'states_elsewhere', bind_meanwhile)
+        target.stop()
+        await delivered()
+
+        assert target not in loops.LoopState.of(asyncio.get_running_loop()).active
+
+    asyncio.run(scenario())
+
+
+def _script_transform() -> tuple[webrtc.RTCRtpScriptTransform, webrtc.RTCRtpScriptTransformer]:
+    transform = webrtc.RTCRtpScriptTransform(lambda _event: None)
+    transformer = transform._transformer
+    assert transformer is not None
+    transformer.on('keyframerequest', lambda _: None)
+    return transform, transformer
+
+
+def _decryptor() -> tuple[webrtc.RTCRtpSFrameDecryptor, webrtc.RTCRtpSFrameDecryptor]:
+    decryptor = webrtc.RTCRtpSFrameDecryptor(webrtc.SFrameTransformOptions('AES_128_GCM_SHA256_128'))
+    decryptor.on('error', lambda _: None)
+    return decryptor, decryptor
+
+
+@pytest.mark.parametrize('create', [_script_transform, _decryptor])
+@pytest.mark.asyncio
+async def test_a_transform_set_while_another_is_being_set_is_unrooted(
+    pc: webrtc.RTCPeerConnection,
+    create: Callable[[], tuple[webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameDecryptor, EventTarget[Never]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one another thread set in between is replaced too, so its loop lets go of it."""
+    receiver = pc.add_transceiver('video').receiver
+    between, between_target = create()
+    last, last_target = create()
+    native_of = rtc_rtp_sender._native_transform
+
+    def set_another_first(
+        transform: webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameDecryptor,
+        sframe: type[webrtc.RTCRtpSFrameDecryptor],
+    ) -> object:
+        monkeypatch.undo()
+        receiver.transform = between
+        return native_of(transform, sframe)
+
+    monkeypatch.setattr(rtc_rtp_sender, '_native_transform', set_another_first)
+    receiver.transform = last
+    await delivered()
+
+    active = loops.LoopState.of(asyncio.get_running_loop()).active
+    assert receiver.transform is last
+    assert last_target in active
+    assert between_target not in active
+
+
+@pytest.mark.asyncio
+async def test_an_object_rooted_as_its_connection_closes_is_unrooted(
+    pc: webrtc.RTCPeerConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close after an object's activity is read, but before its root is stored, doesn't leave the root."""
+    decryptor, _ = _decryptor()
+    receiver = pc.add_transceiver('video').receiver
+    activity = webrtc.RTCRtpSFrameDecryptor._activity
+
+    def close_after(self: webrtc.RTCRtpSFrameDecryptor) -> str | None:
+        reason = activity(self)
+        if reason is not None:
+            monkeypatch.undo()
+            # as another thread would
+            pc.close()
+        return reason
+
+    monkeypatch.setattr(webrtc.RTCRtpSFrameDecryptor, '_activity', close_after)
+    receiver.transform = decryptor
+    await delivered()
+
+    assert pc.signaling_state == webrtc.RTCSignalingState.closed
+    assert decryptor not in loops.LoopState.of(asyncio.get_running_loop()).active
+
+
+def _connection_of_no_loop() -> tuple[webrtc.RTCPeerConnection, webrtc.RTCRtpReceiver]:
+    connection = webrtc.RTCPeerConnection()
+    return connection, connection.add_transceiver('video').receiver
+
+
+@pytest.mark.asyncio
+async def test_a_transform_of_an_unbound_connection_is_unrooted_by_its_close() -> None:
+    """Closing a connection no loop holds yet drops the roots of its objects."""
+    loop = asyncio.get_running_loop()
+    connection, receiver = await loop.run_in_executor(None, _connection_of_no_loop)
+    decryptor, _ = _decryptor()
+    active = loops.LoopState.of(loop).active
+
+    receiver.transform = decryptor
+    assert decryptor in active
+
+    connection.close()
+    assert decryptor not in active
+
+
+def _channel_with_a_handler() -> tuple[webrtc.RTCPeerConnection, webrtc.RTCDataChannel]:
+    connection = webrtc.RTCPeerConnection()
+    channel = connection.create_data_channel('chat')
+    channel.on('message', print)
+    return connection, channel
+
+
+@pytest.mark.asyncio
+async def test_a_channel_outliving_the_loop_of_its_connection_is_unrooted_by_its_close() -> None:
+    """Closing a connection whose loop is gone drops the roots of its objects on other loops."""
+    loop = asyncio.get_running_loop()
+    first = asyncio.new_event_loop()
+    connection, channel = await loop.run_in_executor(None, first.run_until_complete, called(_channel_with_a_handler))
+    # another function: one is registered once
+    channel.on('message', lambda _: None)
+    active = loops.LoopState.of(loop).active
+
+    first.close()
+    # finds the closed loop, which moves the channel to this one
+    assert channel._loop() is loop
+    assert channel in active
+
+    connection.close()
+    assert channel not in active
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_coming_as_the_loop_closes_keeps_no_connection(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
+    """The task adding a candidate, which never starts, is dropped by the leak check that follows the test."""
+    caller.create_data_channel('chat')
+    gathered = wait_for_event(caller, 'icecandidate')
+    await exchange_offer_answer(caller, callee)
+    event = await gathered
+    assert isinstance(event, webrtc.RTCPeerConnectionIceEvent)
+    assert event.candidate is not None
+    candidate = event.candidate
+    # its native object would outlive the test
+    assert callee.sctp is not None
+
+    loop = asyncio.get_running_loop()
+    close = loop.close
+
+    def add_and_close() -> None:
+        asyncio.set_event_loop(loop)
+        start_adding(callee, candidate)
+        asyncio.set_event_loop(None)
+        close()
+
+    vars(loop)['close'] = add_and_close
+
+
+class _WrapsWhenCollected:
+    """Garbage whose finalizer takes the locks a collection may interrupt."""
+
+    def __init__(self, native: wrtc.MediaStreamTrack, wrapped: list[webrtc.MediaStreamTrack]) -> None:
+        self._native = native
+        self._wrapped = wrapped
+        self._cycle = self
+
+    def __del__(self) -> None:
+        self._wrapped.append(webrtc.MediaStreamTrack._wrap(self._native))
+
+
+def _collect_while_wrapping() -> None:
+    native = wrtc.TrackGenerator('audio').track
+    create = webrtc.MediaStreamTrack._init_native
+
+    def collect_first(self: webrtc.MediaStreamTrack, native_obj: wrtc.MediaStreamTrack | None) -> None:
+        # as an allocation under the lock would
+        monkeypatch.undo()
+        _WrapsWhenCollected(native, wrapped)
+        gc.collect()
+        create(self, native_obj)
+
+    wrapped: list[webrtc.MediaStreamTrack] = []
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(webrtc.MediaStreamTrack, '_init_native', collect_first)
+    wrapper = webrtc.MediaStreamTrack._wrap(native)
+
+    assert wrapped == [wrapper]
+    assert webrtc.MediaStreamTrack._wrap(native) is wrapper
+
+
+@isolated(timeout=seconds(30))
+def test_a_finalizer_wraps_the_object_being_wrapped() -> None:
+    """A collection as a wrapper is made neither deadlocks nor makes a second wrapper."""
+    _collect_while_wrapping()

@@ -9,9 +9,7 @@
 #define PYTHON_WEBRTC_INTERFACES_MEDIA_STREAM_H_
 
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -67,7 +65,12 @@ namespace python_webrtc {
     void RemoveTrack(MediaStreamTrack &mediaStreamTrack);
 
   private:
-    std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>> tracks();
+    using Tracks = std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>>;
+
+    // on the signaling thread
+    Tracks TracksOnSignalingThread();
+
+    Tracks tracks();
 
     // wrappers of the current tracks of the stream; the stream owns them, so their state outlives Python references
     std::vector<std::shared_ptr<MediaStreamTrack>> SyncTracks();
@@ -75,9 +78,12 @@ namespace python_webrtc {
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::MediaStreamInterface> _stream;
 
-    std::mutex _tracksMutex;
-    // the tracks the stream had when last notified, or as Python changed them, guarded by _tracksMutex
-    std::set<webrtc::MediaStreamTrackInterface *> _known;
+    // the rest is only used on the signaling thread
+    // libwebrtc's tracks when last notified, or as Python changed them; held, as it may drop one unnoticed
+    Tracks _known;
+    // tracks libwebrtc's stream refuses: it has another one with their libwebrtc id, which a track and what
+    // its receivers get share
+    Tracks _sharingId;
   };
 
 } // namespace python_webrtc

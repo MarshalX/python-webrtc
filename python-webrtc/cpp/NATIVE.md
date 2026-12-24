@@ -61,6 +61,8 @@ constructors.
   Before 3.14, a detached thread that would take the GIL back waits for the process to end instead (`gil_release`).
 - After a fork, the child restarts the thread, leaks the parent's queued work, never destroys pre-fork objects
   (`Destroy` takes a generation) and remakes the registries (`ForkLocal`), which a parent thread may have held locked.
+  Python starts over too: the module locks are renewed, the parent's loop states are left alone, and its connections,
+  tracks and other objects that need threads raise `RuntimeError` (`webrtc.base`), as their threads don't exist.
 - `Mailbox` (`utils/mailbox.h`): one event loop's record queue. Native threads post events, completions and markers
   under its leaf mutex; a post into an empty mailbox wakes the loop. The loop takes records in order and converts
   them there. Closing drops queued and later records.
@@ -71,7 +73,8 @@ constructors.
   forked child, a parked `dispatcher.wake` and `LoopState.watches_pipe = False` (tests) wake through the Dispatcher.
 - A method that completes later (`createOffer`, `getStats`...) takes `(mailbox, token)` from `loops.call_native`
   and wraps them in a `Completion` first thing. It's settled once with `Succeed(...)` or `Fail`; destroyed unsettled
-  (e.g. a callback libwebrtc drops), it fails with `InvalidStateError`. At exit, `loops._exit` cancels calls in
+  (e.g. a callback libwebrtc drops), it fails with `InvalidStateError`; a result that can't be converted to Python
+  fails it too. At exit, `loops._exit` cancels calls in
   flight before the Dispatcher stops.
 - Classes with events derive from `Emitter<T>`: `Emit(name, args...)` copies native args into a record for the
   object's `Binding`, or does nothing while unbound. Python binds an object when it wraps it on a running loop; the
@@ -89,7 +92,7 @@ constructors.
 - Task queues (`utils/task_queue_factory.h`): libwebrtc's default ones, deletable from their own task, as a transform
   delegate's last reference does. Later tasks don't run; the Dispatcher joins the thread.
 - libwebrtc announces a remote data channel (`OnDataChannel`) before opening it. Sends in between are held until it
-  opens, or dropped if it closes.
+  opens, and a `close()` meanwhile waits for them; they're dropped if the remote side or the connection closes it.
 
 ## Ownership
 
@@ -127,7 +130,10 @@ Python garbage.
   Python goes through `_changing()` (a spent `once` handler too), so roots checks on other loops wait for it. An
   unbind updates roots after unbinding, on the loop of the mailbox the unbind itself found (`Unbind()` returns its
   id), as a loop read before it may be stale. `LoopState.update` re-reads the binding after storing a root
-  (`_recheck`): whichever runs last sees the other.
+  (`_recheck`), and whether its connection closed: whichever runs last sees the other.
+  A connection's `close()` updates its objects on every loop (`update_children`), as it may be bound to none.
+- A call that replaces an object returns the one it replaced (`_setTransform()`), whose root is then updated. One read
+  before the call may be stale: another thread may have replaced it meanwhile.
 - An object is kept for the events still owed to it, not for the state it shows (an announced data channel reads
   open before its open event).
 - A `Surfaced` value is pinned before its live value moves, under the writer's lock. A `Surfaced` lock is a leaf.

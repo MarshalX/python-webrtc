@@ -473,13 +473,23 @@ async def test_set_parameters_with_default_options(pc: webrtc.RTCPeerConnection)
 
 @pytest.mark.asyncio
 async def test_set_parameters_after_rollback(pc: webrtc.RTCPeerConnection) -> None:
-    """A sender rolled back out of its offer has no media channel: setting parameters rejects, not hangs."""
-    sender = pc.add_transceiver(webrtc.MediaType.video).sender
+    """A sender rolled back out of its offer has its encodings again, which can be changed as before the offer."""
+    sender = add_simulcast_sender(pc)
+    before = sender.get_parameters()
+    before.encodings[0].max_bitrate = 123_000
+    await sender.set_parameters(before)
+    rids = [encoding.rid for encoding in before.encodings]
+
     await pc.set_local_description()
     await pc.set_local_description(webrtc.RTCSessionDescriptionInit('rollback'))
 
-    with pytest.raises(webrtc.InvalidStateError):
-        await asyncio.wait_for(sender.set_parameters(sender.get_parameters()), seconds(5))
+    parameters = sender.get_parameters()
+    assert [encoding.rid for encoding in parameters.encodings] == rids
+    assert parameters.encodings[0].max_bitrate == 123_000
+    await asyncio.wait_for(sender.set_parameters(parameters), seconds(5))
+    await pc.set_local_description()
+    assert pc.local_description is not None
+    assert 'a=simulcast:send' in pc.local_description.sdp
 
 
 @pytest.mark.asyncio

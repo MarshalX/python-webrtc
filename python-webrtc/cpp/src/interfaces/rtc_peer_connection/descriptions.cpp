@@ -14,6 +14,8 @@
 
 #include <api/rtp_parameters.h>
 #include <media/base/media_constants.h>
+#include <pc/rtp_sender.h>
+#include <pc/rtp_sender_proxy.h>
 #include <pc/session_description.h>
 
 #include "../../media/sframe_transform.h"
@@ -28,6 +30,32 @@ namespace python_webrtc {
 
   // the snapshots Python didn't apply (like while it has no loop) aren't going to be
   static constexpr size_t kMaxPendingSnapshots = 32;
+
+  namespace {
+    bool isNegotiated(webrtc::PeerConnectionInterface &pc, const std::string &mid) {
+      const auto has = [&mid](const webrtc::SessionDescriptionInterface *description) {
+        return description != nullptr && description->description()->GetContentByName(mid) != nullptr;
+      };
+      return has(pc.current_local_description()) || has(pc.current_remote_description());
+    }
+
+    // Rolls a local offer back. That deletes the channels of the media sections it takes back, but their senders would
+    // keep the SSRC they sent with. The next remote offer gives them a new channel, which has no such stream until the
+    // answer: a track set in between would abort the process. Reset before, as the rollback restores the encodings.
+    void rollBack(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
+                  webrtc::scoped_refptr<webrtc::SetLocalDescriptionObserverInterface> observer) {
+      for (const auto &transceiver : pc->GetTransceivers()) {
+        const auto mid = transceiver->mid();
+        if (mid && !isNegotiated(*pc, *mid)) {
+          using Sender = webrtc::RtpSenderProxyWithInternal<webrtc::RtpSenderInternal>;
+          const auto sender = transceiver->sender();
+          static_cast<Sender *>(sender.get())->internal()->SetSsrc(0);
+        }
+      }
+      pc->SetLocalDescription(webrtc::CreateSessionDescription(webrtc::SdpType::kRollback, ""), std::move(observer));
+    }
+
+  } // namespace
 
   class RTCPeerConnection::HeldOperationEvents {
   public:
@@ -399,9 +427,14 @@ namespace python_webrtc {
       return;
     }
     _deferSignaling = init && init->type != webrtc::SdpType::kRollback;
-    pc->SetLocalDescription(std::move(description),
-                            webrtc::make_ref_counted<SetLocalDescriptionObserver>(DescriptionCompletion(
-                                std::make_shared<Completion>(std::move(completion)), pc, DescriptionKind::kLocal)));
+    auto complete =
+        DescriptionCompletion(std::make_shared<Completion>(std::move(completion)), pc, DescriptionKind::kLocal);
+    auto observer = webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete));
+    if (state == SignalingState::kHaveLocalOffer && init && init->type == webrtc::SdpType::kRollback) {
+      rollBack(pc, std::move(observer));
+      return;
+    }
+    pc->SetLocalDescription(std::move(description), std::move(observer));
   }
 
   void RTCPeerConnection::SetImplicitAnswer(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
@@ -508,7 +541,7 @@ namespace python_webrtc {
               apply(pc);
             }
           });
-      pc->SetLocalDescription(webrtc::CreateSessionDescription(webrtc::SdpType::kRollback, ""), rollbackObserver);
+      rollBack(pc, rollbackObserver);
       return;
     }
 

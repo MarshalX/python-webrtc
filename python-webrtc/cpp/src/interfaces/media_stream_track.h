@@ -59,7 +59,8 @@ namespace python_webrtc {
 
     static Registry<MediaStreamTrack, webrtc::MediaStreamTrackInterface> &registry();
 
-    void Stop();
+    // returns the id of the mailbox it was bound to
+    std::optional<uint64_t> Stop();
 
     // ObserverInterface
     void OnChanged() override;

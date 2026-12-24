@@ -262,7 +262,7 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         """
         self._check_standalone('stop')
         with self._changing():
-            self._native_obj.stop()
+            self._unbound(self._native_obj.stop())
 
     def get_selected_candidate_pair(self) -> webrtc.RTCIceCandidatePair | None:
         """Returns the local and the remote candidate the transport sends and receives with.

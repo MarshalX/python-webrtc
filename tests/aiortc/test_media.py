@@ -17,6 +17,7 @@ import threading
 from typing import TYPE_CHECKING, cast
 
 import av
+import av.filter
 import pytest
 from typing_extensions import ParamSpec, TypeVar, override
 
@@ -295,20 +296,20 @@ async def test_queue_drains_the_frames_nobody_read() -> None:
     caller, callee, track = await received_alone(VideoStreamTrack())
     try:
         first = await recv_video(track)
-        await asyncio.sleep(0.5)
         queue = track._queue
-        queued = queue.qsize()
+        assert isinstance(queue, asyncio.Queue)
+        # however slow the decoder is
+        await wait_until(lambda: queue.qsize() >= 5, 'frames to queue')
 
+        queued: list[Frame] = []
         while not queue.empty():
-            _ = queue.get_nowait()
+            queued.append(queue.get_nowait())
             queue.task_done()
         latest = await recv_video(track)
 
-        assert isinstance(queue, asyncio.Queue)
-        assert queued >= 5
         assert first.pts is not None
         assert latest.pts is not None
-        assert latest.pts - first.pts > 0.3 * 90000
+        assert all(frame.pts is not None and first.pts < frame.pts < latest.pts for frame in queued)
     finally:
         await close(caller, callee)
 
@@ -864,3 +865,38 @@ def test_track_added_before_a_loop_runs() -> None:
             await close(caller, callee)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('format', ['yuv420p', 'rgba'])
+def test_a_flipped_frame_is_sent_bottom_up(format: str) -> None:
+    """A flipping filter only makes the line sizes of its frame negative."""
+    graph = av.filter.Graph()
+    source = graph.add_buffer(
+        width=16, height=16, format=av.VideoFormat(format), time_base=fractions.Fraction(1, 90000)
+    )
+    flip, sink = graph.add('vflip'), graph.add('buffersink')
+    source.link_to(flip)
+    flip.link_to(sink)
+    graph.configure()
+    # rows get lighter downwards
+    frame = av.VideoFrame(16, 16, 'gray')
+    [plane] = frame.planes
+    plane.update(bytes(16 * row for row in range(16) for _ in range(plane.line_size)))
+    frame = frame.reformat(format=format)
+    frame.pts, frame.time_base = 0, fractions.Fraction(1, 90000)
+    source.push(frame)
+    flipped = sink.pull()
+    assert isinstance(flipped, av.VideoFrame)
+    assert any(plane.line_size < 0 for plane in flipped.planes)
+
+    with rtcrtpsender._native_video_frame(flipped) as native:
+        luma = bytes(asyncio.run(_i420(native)))[: 16 * 16 : 16]
+
+    assert list(luma) == sorted(luma, reverse=True)
+
+
+async def _i420(frame: webrtc.VideoFrame) -> bytearray:
+    options = webrtc.VideoFrameCopyToOptions(format='I420')
+    destination = bytearray(frame.allocation_size(options))
+    await frame.copy_to(destination, options)
+    return destination

@@ -117,6 +117,23 @@ namespace python_webrtc {
 
     void Close();
 
+    // bytes libwebrtc sent: Python takes them as it handles the event, else bufferedAmount drops by them when the event
+    // is dropped
+    class SentBytes {
+    public:
+      SentBytes(std::weak_ptr<RTCDataChannel> channel, uint64_t size);
+      ~SentBytes();
+
+      SentBytes(const SentBytes &) = delete;
+      SentBytes &operator=(const SentBytes &) = delete;
+
+      uint64_t Deliver();
+
+    private:
+      const std::weak_ptr<RTCDataChannel> _channel;
+      std::atomic<uint64_t> _size;
+    };
+
   private:
     void SendNow(webrtc::DataBuffer buffer);
     void SendOutgoing();
@@ -146,6 +163,8 @@ namespace python_webrtc {
     std::mutex _closeMutex;
     bool _closeRequested = false;
     bool _openDelivered = false;
+    // closed while messages were held
+    bool _closeOnceOpen = false;
 
     LockedFunction<std::optional<double>()> _maxMessageSizeGetter;
     LockedFunction<void()> _closedCallback;

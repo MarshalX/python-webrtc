@@ -32,6 +32,7 @@ import urllib.request
 from pathlib import Path
 
 import wrtc
+from webrtc.utils import lifetime
 
 __all__ = ['LICENSE', 'NOTICE', 'VERSION', 'disable', 'install', 'isEnabled', 'is_enabled']
 
@@ -77,6 +78,15 @@ _GLIBC = (2, 34)
 
 # one download and unpack at a time, from any event loop
 _lock = threading.Lock()
+
+
+def _renew_lock() -> None:
+    # a thread of the parent may have held it
+    global _lock  # ruff: ignore[global-statement]
+    _lock = threading.Lock()
+
+
+lifetime.in_forked_child(_renew_lock)
 
 
 def _platform() -> tuple[str, str]:

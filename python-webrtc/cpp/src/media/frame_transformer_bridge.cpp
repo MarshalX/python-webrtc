@@ -103,12 +103,13 @@ namespace python_webrtc {
     return _transform;
   }
 
-  void TransformSlot::Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
-                          const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install) {
+  std::shared_ptr<RtpTransform>
+  TransformSlot::Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
+                     const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install) {
     const std::scoped_lock setLock(_setMutex);
     if (transform && transform == Get()) {
       // browsers allow setting the same transform again
-      return;
+      return nullptr;
     }
     if (transform && !transform->TakeOwnership()) {
       throw RTCException(webrtc::RTCErrorType::INVALID_STATE,
@@ -139,6 +140,7 @@ namespace python_webrtc {
     if (installing) {
       install(bridge);
     }
+    return previous;
   }
 
   void TransformSlot::Release() {

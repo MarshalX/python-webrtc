@@ -15,6 +15,7 @@
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "../utils/parking.h"
+#include "../utils/text.h"
 
 namespace python_webrtc {
 
@@ -60,13 +61,14 @@ namespace python_webrtc {
   }
 
   void RTCDataChannel::Init(pybind11::module &m) {
+    const pybind11::class_<SentBytes, std::shared_ptr<SentBytes>> sentBytes(m, "_SentBytes");
     DefineBinding(pybind11::class_<RTCDataChannel, Binding, std::shared_ptr<RTCDataChannel>>(m, "RTCDataChannel"))
         .def_property_readonly("_id", &RTCDataChannel::Id)
-        .def_property_readonly("label", nogil_fn(&RTCDataChannel::GetLabel))
+        .def_property_readonly("label", [](RTCDataChannel &self) { return DecodeUtf8(self.GetLabel()); })
         .def_property_readonly("ordered", nogil_fn(&RTCDataChannel::GetOrdered))
         .def_property_readonly("maxPacketLifeTime", nogil_fn(&RTCDataChannel::GetMaxPacketLifeTime))
         .def_property_readonly("maxRetransmits", nogil_fn(&RTCDataChannel::GetMaxRetransmits))
-        .def_property_readonly("protocol", nogil_fn(&RTCDataChannel::GetProtocol))
+        .def_property_readonly("protocol", [](RTCDataChannel &self) { return DecodeUtf8(self.GetProtocol()); })
         .def_property_readonly("negotiated", nogil_fn(&RTCDataChannel::GetNegotiated))
         .def_property_readonly("id", nogil_fn(&RTCDataChannel::GetId))
         .def_property_readonly("priority", nogil_fn(&RTCDataChannel::GetPriority))
@@ -87,7 +89,10 @@ namespace python_webrtc {
         .def("close", &RTCDataChannel::Close, nogil())
         .def("_surfaceState", &RTCDataChannel::SurfaceState, nogil(), pybind11::arg("state"))
         .def_property_readonly("_openDelivered", nogil_fn(&RTCDataChannel::GetOpenDelivered))
-        .def("_decreaseBufferedAmount", &RTCDataChannel::DecreaseBufferedAmount, nogil(), pybind11::arg("sent"));
+        .def(
+            "_decreaseBufferedAmount",
+            [](RTCDataChannel &self, SentBytes &sent) { return self.DecreaseBufferedAmount(sent.Deliver()); }, nogil(),
+            pybind11::arg("sent"));
   }
 
   Registry<RTCDataChannel, webrtc::DataChannelInterface> &RTCDataChannel::registry() {
@@ -152,15 +157,29 @@ namespace python_webrtc {
       if (binary) {
         return pybind11::bytes(bytes, data.size());
       }
-      // the upper layers verify UTF-8, as libwebrtc doesn't
-      return pybind11::reinterpret_steal<pybind11::object>(
-          PyUnicode_DecodeUTF8(bytes, static_cast<Py_ssize_t>(data.size()), "replace"));
+      return DecodeUtf8(std::string_view(bytes, data.size()));
     });
   }
 
   void RTCDataChannel::OnBufferedAmountChange(uint64_t sentDataSize) {
-    // an internal event: Python decreases bufferedAmount when it's delivered
-    Emit("_sent", sentDataSize);
+    // an internal event: Python decreases bufferedAmount as it handles it; with no loop to do so (unbound, or closed
+    // first), the amount drops as the record goes
+    Emit("_sent", std::make_shared<SentBytes>(weak_from_this(), sentDataSize));
+  }
+
+  RTCDataChannel::SentBytes::SentBytes(std::weak_ptr<RTCDataChannel> channel, uint64_t size)
+      : _channel(std::move(channel)), _size(size) {}
+
+  RTCDataChannel::SentBytes::~SentBytes() {
+    if (_size > 0) {
+      if (auto channel = _channel.lock()) {
+        channel->DecreaseBufferedAmount(_size);
+      }
+    }
+  }
+
+  uint64_t RTCDataChannel::SentBytes::Deliver() {
+    return _size.exchange(0);
   }
 
   void RTCDataChannel::OnAnnounced() {
@@ -235,7 +254,13 @@ namespace python_webrtc {
   }
 
   RTCDataChannel::DataState RTCDataChannel::GetReadyState() {
-    return _surfacedState.ShownOr(IsBound(), [this]() { return _channel->state(); });
+    auto state = _surfacedState.ShownOr(IsBound(), [this]() { return _channel->state(); });
+    const std::scoped_lock lock(_closeMutex);
+    // closed locally, though libwebrtc may not be told yet
+    if (_closeRequested && (state == DataState::kConnecting || state == DataState::kOpen)) {
+      return DataState::kClosing;
+    }
+    return state;
   }
 
   void RTCDataChannel::SurfaceState(DataState state) {
@@ -364,6 +389,10 @@ namespace python_webrtc {
         DecreaseBufferedAmount(buffer.size());
       }
     }
+    if (std::exchange(_closeOnceOpen, false) && state == DataState::kOpen) {
+      // after the task that sends them
+      _factory->workerThread()->PostTask([channel = _channel]() { channel->Close(); });
+    }
   }
 
   void RTCDataChannel::Close() {
@@ -377,6 +406,11 @@ namespace python_webrtc {
       }
       _closeRequested = true;
       _surfacedState.Surface(DataState::kClosing);
+      if (!_held.empty()) {
+        // once libwebrtc opens the channel and they're queued on it: closing sends what's queued first
+        _closeOnceOpen = true;
+        return;
+      }
     }
     _channel->Close();
   }

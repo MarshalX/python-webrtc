@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import threading
 from typing import TYPE_CHECKING, Callable, ClassVar, Literal, NamedTuple, TypeVar, Union, cast, overload
@@ -43,7 +44,7 @@ from webrtc.models.rtc_stats import RTCStatsReport
 from webrtc.models.rtp_parameters import RTCRtpCodec
 from webrtc.utils import lifetime
 from webrtc.utils.events import AnyHandler, EventTarget, HandlerDecorator
-from webrtc.utils.loops import LoopState, call_native, call_native_batched
+from webrtc.utils.loops import call_native, call_native_batched, update_children
 from webrtc.utils.operations import Operation, OperationsChain, later
 from webrtc.utils.strings import usv_string
 
@@ -54,7 +55,18 @@ if TYPE_CHECKING:
     from webrtc.models.rtc_certificate import AlgorithmIdentifier
 
 # guards lazy creation of a connection's operations chain
-_chains_lock = threading.Lock()
+# guards the lazy chain and the deferred negotiationneeded of a connection
+# reentrant: a collection under it may run a finalizer that uses a connection
+_chains_lock = threading.RLock()
+
+
+def _renew_chains_lock() -> None:
+    # a thread of the parent may have held it
+    global _chains_lock  # ruff: ignore[global-statement]
+    _chains_lock = threading.RLock()
+
+
+lifetime.in_forked_child(_renew_chains_lock)
 
 #: A description in the form the methods that set one accept
 _Description = Union[RTCSessionDescription, RTCSessionDescriptionInit]
@@ -290,9 +302,11 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
     def _operation(self) -> Operation:
         """Chains an operation, like setting a description, after the running ones (see :obj:`OperationsChain`)."""
         if self._chain is None:
+            # ahead: a finalizer run by its allocation may create the chain too
+            created = OperationsChain(self._chain_emptied, self._is_closed, self._changing)
             with _chains_lock:
                 if self._chain is None:
-                    self._chain = OperationsChain(self._chain_emptied, self._is_closed, self._changing)
+                    self._chain = created
         # bound before it's pending: only its loop roots it
         _ = self._attach()
         return self._chain.operation()
@@ -301,16 +315,33 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         return self.signaling_state == RTCSignalingState.closed
 
     def _chain_emptied(self) -> None:
-        # no loop when a collected operation ends
-        try:
-            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if self._deferred_negotiation_id is not None and loop is not None:
-            event_id, self._deferred_negotiation_id = self._deferred_negotiation_id, None
-            _ = loop.call_soon(self._dispatch, 'negotiationneeded', event_id)
+        self._dispatch_deferred_negotiation()
         self._update()
+
+    def _dispatch_deferred_negotiation(self) -> None:
+        state = self._state()
+        if state is None:
+            return
+        event_id = self._take_deferred_negotiation()
+        if event_id is None:
+            return
+
+        dispatch = functools.partial(self._dispatch, 'negotiationneeded', event_id)
+        try:
+            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if state.loop is running:
+            _ = state.loop.call_soon(dispatch)
+        else:
+            # the operation ended on another loop, or on none (collected)
+            state.post(dispatch)
+
+    def _take_deferred_negotiation(self) -> int | None:
+        # the operations end on any thread
+        with _chains_lock:
+            event_id, self._deferred_negotiation_id = self._deferred_negotiation_id, None
+        return event_id
 
     @override
     def _activity(self) -> str | None:
@@ -415,8 +446,11 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
     def _negotiation_needed_event(self, event_id: int) -> webrtc.Event | None:
         # not while operations are chained, but once they're done, if it's still needed
         if self._chain is not None and self._chain.busy:
-            self._deferred_negotiation_id = event_id
-            return None
+            with _chains_lock:
+                self._deferred_negotiation_id = event_id
+            # they may have ended meanwhile, on another loop, without seeing it
+            if self._chain.busy or self._take_deferred_negotiation() is None:
+                return None
         if not self._native_obj._shouldFireNegotiationNeededEvent(event_id):
             return None
         return Event('negotiationneeded')
@@ -868,10 +902,8 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         No events follow except remote tracks' ``ended``. See :mdn:`RTCPeerConnection/close`.
         """
         with self._changing():
-            unbound = self._native_obj.close()
-            state = LoopState.find(unbound)
-            if state is not None:
-                state.update(self)
+            self._unbound(self._native_obj.close())
+            update_children(self)
 
     async def __aenter__(self) -> Self:
         return self

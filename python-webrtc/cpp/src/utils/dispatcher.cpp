@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -56,6 +57,10 @@ namespace python_webrtc {
       _wakes.clear();
       _started = _running = _entering = false;
       _threads = 0;
+      // they count the parent's waiting thread, which never leaves: not destroyed either, that would wait for it
+      new (&_posted) std::condition_variable;
+      new (&_idle) std::condition_variable;
+      new (&_left) std::condition_variable;
     }
     return lock;
   }

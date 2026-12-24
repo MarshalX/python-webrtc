@@ -53,6 +53,9 @@ def _microseconds(frame: Frame) -> int:
 
 
 def _native_video_frame(frame: av.VideoFrame) -> webrtc.VideoFrame:
+    if any(plane.line_size < 0 for plane in frame.planes):
+        # bottom-up rows, as flipping filters leave them: copied in order
+        frame = frame.reformat(format='rgb24')
     format = _CORE_PIXEL_FORMATS.get(frame.format.name)
     if format is None:
         frame = frame.reformat(format='yuv420p')

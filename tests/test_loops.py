@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import sys
 import threading
@@ -28,7 +29,7 @@ from tests.isolation import isolated
 from tests.timing import seconds
 from webrtc.utils import loops
 from webrtc.utils.events import EventTarget
-from webrtc.utils.loops import LoopState, checking_roots
+from webrtc.utils.loops import LoopState, checking_roots, update_children
 
 TIMEOUT = seconds(5)
 
@@ -516,8 +517,8 @@ def test_a_record_posted_as_a_drain_finishes_wakes_the_loop(monkeypatch: pytest.
         finish = state._finish
         last, posted = state.start(None)
 
-        def finish_then_post(*, more: bool) -> None:
-            finish(more=more)
+        def finish_then_post(*, more: bool, deferred: int) -> None:
+            finish(more=more, deferred=deferred)
             if not more and not posted.done():
                 # into the empty mailbox, once the drain no longer looks at it
                 _in_thread(lambda: wrtc._testing.complete(state.mailbox, last, 3))
@@ -933,7 +934,7 @@ def test_released_state_roots_nothing() -> None:
     assert state.active == {}
 
 
-def test_unrooted_connection_re_evaluates_its_children_on_other_loops() -> None:
+def test_children_of_a_connection_are_re_evaluated_on_every_loop() -> None:
     first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
     try:
         connection = _Active(LoopState.of(first))
@@ -942,7 +943,7 @@ def test_unrooted_connection_re_evaluates_its_children_on_other_loops() -> None:
         assert LoopState.of(second).active == {child: 'has handlers'}
 
         connection.reason = child.reason = None
-        LoopState.of(first).update(connection)
+        update_children(connection)
 
         assert LoopState.of(second).active == {}
     finally:
@@ -1044,3 +1045,53 @@ async def test_an_event_handled_while_neither_rooted_nor_active_is_a_mismatch() 
     target._deliver(state, 'ping', ())
     await asyncio.sleep(0)
     assert calls == ['ping']
+
+
+def test_an_interrupted_drain_runs_again() -> None:
+    """Ctrl-C as the loop starts to deliver doesn't stop its later deliveries."""
+    loop = asyncio.new_event_loop()
+
+    async def stats() -> webrtc.RTCStatsReport:
+        return await asyncio.wait_for(pc.get_stats(), seconds(5))
+
+    defers = LoopState._defers
+
+    def interrupted(state: LoopState, deferred: int, *, resumed: bool) -> bool:
+        if sys._getframe(1).f_code.co_name != 'drain':
+            return defers(state, deferred, resumed=resumed)
+        patch.undo()
+        raise KeyboardInterrupt
+
+    patch = pytest.MonkeyPatch()
+    pc = loop.run_until_complete(called(webrtc.RTCPeerConnection))
+    try:
+        assert len(loop.run_until_complete(stats())) > 0
+        patch.setattr(LoopState, '_defers', interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(stats())
+
+        assert len(loop.run_until_complete(stats())) > 0
+    finally:
+        pc.close()
+        loop.close()
+
+
+def test_a_loop_that_cant_watch_another_fd_still_delivers() -> None:
+    """The Dispatcher wakes a loop whose selector is full."""
+    loop = asyncio.new_event_loop()
+
+    def full(_fd: int, _callback: object) -> None:
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+    async def stats() -> webrtc.RTCStatsReport:
+        pc = webrtc.RTCPeerConnection()
+        try:
+            _ = await asyncio.wait_for(pc.get_stats(), seconds(5))
+            return await asyncio.wait_for(pc.get_stats(), seconds(5))
+        finally:
+            pc.close()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, 'add_reader', full)
+        assert len(loop.run_until_complete(stats())) > 0
+    loop.close()

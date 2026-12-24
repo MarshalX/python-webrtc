@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import gc
 import importlib
 import os
+import signal
 import sys
 import threading
+import warnings
 from typing import TYPE_CHECKING, Callable
 
 import pytest
@@ -24,6 +27,9 @@ from tests.timing import seconds
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
+
+# kept alive until the interpreter finalizes
+_kept: list[object] = []
 
 
 async def _settles(operation: Callable[[], Awaitable[object]]) -> bool:
@@ -95,3 +101,68 @@ def test_activity_changed_at_exit_after_a_state_released_there() -> None:
     assert 'webrtc' not in sys.modules
     atexit.register(_change_activity_while_a_thread_is_parked_in_a_release)
     importlib.import_module('webrtc')
+
+
+@isolated(timeout=seconds(30))
+def test_a_collection_at_exit_doesnt_park_its_thread() -> None:
+    """A daemon thread that collects under a lock at exit lets go of it, as logging.shutdown() needs."""
+    exiting, collected = threading.Event(), threading.Event()
+
+    def collect_at_exit() -> None:
+        exiting.wait()
+        gc.collect()
+        collected.set()
+
+    def finish() -> None:
+        exiting.set()
+        if not collected.wait(seconds(10)):
+            # an error of an exit handler doesn't change the exit code
+            os._exit(1)
+
+    assert 'webrtc' not in sys.modules
+    # it runs after the library's own ones
+    atexit.register(finish)
+    loops = importlib.import_module('webrtc.utils.loops')
+    # a closed loop's state, which a collection releases
+    loop = asyncio.new_event_loop()
+    state: object = loops.LoopState.of(loop)
+    _kept.append(state)
+    loop.close()
+
+    threading.Thread(target=collect_at_exit, daemon=True).start()
+
+
+def _collect_in_the_child() -> None:
+    # ends a child that hangs
+    _ = signal.alarm(20)
+    gc.collect()
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='no fork')
+@isolated(timeout=seconds(60))
+def test_forked_child_collects_before_it_let_go_of_its_parent() -> None:
+    """A collection right after the fork doesn't wait for a lock a thread of the parent held."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    assert 'webrtc' not in sys.modules
+    # it runs before the library's own hooks
+    os.register_at_fork(after_in_child=_collect_in_the_child)
+    loops = importlib.import_module('webrtc.utils.loops')
+    locked, forked = threading.Event(), threading.Event()
+
+    def hold_the_lock() -> None:
+        with loops._states_lock:
+            locked.set()
+            forked.wait()
+
+    # a collection of the parent would wait for the lock
+    gc.disable()
+    thread = threading.Thread(target=hold_the_lock)
+    thread.start()
+    locked.wait()
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    forked.set()
+    thread.join()
+
+    assert os.waitpid(pid, 0)[1] == 0

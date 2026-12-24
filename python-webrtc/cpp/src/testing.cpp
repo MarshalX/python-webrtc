@@ -332,6 +332,14 @@ namespace python_webrtc {
         },
         nogil(), pybind11::arg("mailbox"), "Posts a record whose args don't convert to Python.");
     testing.def(
+        "complete_unconvertible",
+        [](std::shared_ptr<Mailbox> mailbox, uint64_t token) {
+          Completion completion(std::move(mailbox), token);
+          completion.SucceedWith([]() { return Unconvertible{}; });
+        },
+        nogil(), pybind11::arg("mailbox"), pybind11::arg("token"),
+        "Settles a completion of the token with a value that doesn't convert to Python.");
+    testing.def(
         "complete",
         // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): mirrors complete(mailbox, token, value)
         [](std::shared_ptr<Mailbox> mailbox, uint64_t token, int64_t value) {

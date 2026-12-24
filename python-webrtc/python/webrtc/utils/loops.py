@@ -15,6 +15,7 @@ import collections
 import contextlib
 import functools
 import gc
+import logging
 import os
 import sys
 import threading
@@ -89,6 +90,9 @@ def _acquired(lock: threading.RLock) -> Generator[bool, None, None]:
     finally:
         lock.release()
 
+
+#: the process the states belong to
+_owner = os.getpid()
 
 #: states of loops without a ``__dict__``, e.g. uvloop
 _held_states: dict[int, LoopState] = {}
@@ -186,10 +190,11 @@ class LoopState:
         self._wake_fd: int | None = None
         # _watch ran: the fd is tried once
         self._watched = False
+        # closing the mailbox stops queued records pinning their sources
+        self._closing = weakref.finalize(self, self.mailbox.close)
+        # last: a fork disowns every state here
         with _states_lock:
             _states[self.mailbox.id] = self
-        # closing the mailbox stops queued records pinning their sources
-        _ = weakref.finalize(self, self.mailbox.close)
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -347,11 +352,19 @@ class LoopState:
                 return
             try:
                 loop.add_reader(fd, _Wake(self))
-            except NotImplementedError:
+            except BaseException as error:
                 # this drain's finish takes what a post wrote to the fd meanwhile
                 self.mailbox.disableWake()
+                if not isinstance(error, Exception):
+                    raise
+                failure = error
+            else:
+                self._wake_fd = fd
                 return
-            self._wake_fd = fd
+
+        # a loop without readers, or one that can't take another (like at the limit of epoll's watches)
+        if not isinstance(failure, NotImplementedError):
+            logging.getLogger(__name__).warning('Waking an event loop without its reader: %r', failure)
 
     def _unwatch(self) -> None:
         """Stops watching the wake fd, before the mailbox closes it."""
@@ -379,20 +392,21 @@ class LoopState:
 
     def drain(self, deferred: int = 0) -> None:
         """Runs the mailbox records in order on the loop."""
-        if not self._watched:
-            self._watch()
-
-        if self._defers(deferred, resumed=self._resumed):
-            _ = self._live_loop.call_soon(_Drain(self, deferred + 1))
-            return
-
         more = True
+        next_deferred = 0
+        # a KeyboardInterrupt leaves the next drain scheduled too
         try:
-            more = self._run_batch()
-        finally:
-            self._finish(more=more)
+            if not self._watched:
+                self._watch()
 
-    def _finish(self, *, more: bool) -> None:
+            if self._defers(deferred, resumed=self._resumed):
+                next_deferred = deferred + 1
+            else:
+                more = self._run_batch()
+        finally:
+            self._finish(more=more, deferred=next_deferred)
+
+    def _finish(self, *, more: bool, deferred: int) -> None:
         """Schedules another drain if anything is left."""
         with self._lock:
             if not more:
@@ -400,7 +414,7 @@ class LoopState:
                 more = self._held is not None or len(self.mailbox) > 0
             self._scheduled = more
         if more:
-            _ = self._live_loop.call_soon(_Drain(self))
+            _ = self._live_loop.call_soon(_Drain(self, deferred))
 
     def _run_batch(self) -> bool:
         """Runs items until one must wait; returns whether any are left."""
@@ -565,18 +579,18 @@ class LoopState:
                 self.generation += 1
 
         self._recheck(reasons)
-        _, target_reason = reasons[0]
-        if target_reason is None:
-            # children may be rooted on other loops
-            for other in _states_elsewhere(self._loop_ref()):
-                other._update_children(target)
 
     def _recheck(self, reasons: list[tuple[EventTarget[Never], str | None]]) -> None:
-        """Updates again the objects just rooted here but unbound meanwhile."""
-        # an unbind sweeps the roots after it; a root stored after that sweep is caught here
+        """Updates again the objects just rooted here but unbound, or whose connection closed, meanwhile."""
+        # both sweep the roots after it; a root stored after that sweep is caught here
         for target, reason in reasons:
-            if reason is not None and target._state() is not self:
+            if reason is not None and (target._state() is not self or self._ended(target)):
                 self.update(target)
+
+    @staticmethod
+    def _ended(target: EventTarget[Never]) -> bool:
+        """Whether an object of a connection, whose close ends its activity, isn't active anymore."""
+        return target._connection is not None and target._activity() is None
 
     def _store(self, target: EventTarget[Never], reason: str | None, started: int) -> bool:
         """Stores a root for a pass unless a later pass did; returns False once released."""
@@ -701,6 +715,23 @@ class LoopState:
         if loop is not None and not sys.is_finalizing():
             _let_go(loop, list(detached.pending.values()), detached.targets)
 
+    def _disown(self) -> None:
+        """Leaves what it holds to the parent process, in the child of a fork."""
+        # a thread of the parent may have held the lock
+        self._lock = threading.RLock()
+        loop = self._loop_ref()
+        if loop is not None:
+            with contextlib.suppress(TypeError):
+                _ = vars(loop).pop(_ATTRIBUTE, None)
+
+        # not unwatched: the parent's selector may be shared
+        self._wake_fd = None
+        _ = self._closing.detach()
+        lifetime.inherited.extend((self.mailbox, self._held, self._recent))
+        lifetime.inherited.extend((list(self.tasks), dict(self.active), dict(self._markers), dict(self.batches)))
+        self.mailbox = wrtc.Mailbox()
+        lifetime.inherited.append(self._detach())
+
     def _detach(self) -> _Detached | None:
         """Marks the state released and takes what it holds, under the lock; None if it already was."""
         with _acquired(self._lock) as acquired:
@@ -794,6 +825,12 @@ def _states_elsewhere(loop: asyncio.AbstractEventLoop | None) -> list[LoopState]
     return [state for state in states if state._loop_ref() is not loop and not state._released]
 
 
+def update_children(parent: EventTarget[Never]) -> None:
+    """Re-evaluates a connection's rooted children on every loop: one it isn't bound to may hold them."""
+    for state in _states_elsewhere(None):
+        state._update_children(parent)
+
+
 def states_elsewhere() -> list[LoopState]:
     """Returns the states of loops other than the running one."""
     return _states_elsewhere(_current_loop())
@@ -822,8 +859,11 @@ def _sweep() -> None:
 
 
 def _on_collection(phase: str, _info: dict[str, int]) -> None:
-    # not at finalization: a parked daemon thread may hold the lock
-    if phase == 'start' and not sys.is_finalizing():
+    # at exit, a daemon thread parks in the native calls of a release, with the locks it held as it allocated
+    if phase != 'start' or LoopState.exiting or sys.is_finalizing():
+        return
+    # not in a forked child until its states are disowned: a thread of the parent may have held their locks
+    if os.getpid() == _owner:
         _sweep()
 
 
@@ -882,6 +922,25 @@ async def call_native_batched(
     return await asyncio.shield(batch)
 
 
+def _renew_locks() -> None:
+    # a thread of the parent may have held them
+    global _states_lock, _counts_lock  # ruff: ignore[global-statement]
+    _states_lock = threading.RLock()
+    _counts_lock = threading.Lock()
+
+
+def disown_states() -> None:
+    """Leaves the states to the parent process, in the child of a fork."""
+    global _owner  # ruff: ignore[global-statement]
+    states = list(_states.values())
+    _states.clear()
+    _held_states.clear()
+    for state in states:
+        state._disown()
+    _owner = os.getpid()
+
+
+lifetime.in_forked_child(_renew_locks)
 gc.callbacks.append(_on_collection)
 wrtc._set_wake(_wake)
 # atexit is LIFO: runs before the Dispatcher's handler, registered at wrtc import

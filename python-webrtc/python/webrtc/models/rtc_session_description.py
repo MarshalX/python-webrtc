@@ -41,6 +41,7 @@ class RTCSessionDescription(WebRTCObject[wrtc.RTCSessionDescription]):
     __slots__ = ()
 
     _class = wrtc.RTCSessionDescription
+    _plain_data = True
     # a value: the setters replace the native object
     _canonical: ClassVar[bool] = False
 

@@ -166,7 +166,8 @@ class _Race:
         if choice == 0:
             part.transform = None
         elif choice == 1:
-            if len(self.spare) > 0:
+            # two threads take from it
+            with contextlib.suppress(IndexError):
                 part.transform = self.spare.pop()
         elif isinstance(part, webrtc.RTCRtpSender):
             part.transform = _encryptor()

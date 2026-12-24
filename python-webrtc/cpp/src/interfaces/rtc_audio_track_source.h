@@ -16,6 +16,7 @@
 
 #include <api/media_stream_interface.h>
 #include <api/notifier.h>
+#include <common_audio/resampler/include/push_resampler.h>
 
 #include "../media/source_control.h"
 #include "../utils/paced_thread.h"
@@ -50,6 +51,8 @@ namespace python_webrtc {
     // guards the sinks (the sender, processors), removed (and maybe destroyed) on other threads than the one pushing
     std::mutex _sinkMutex;
     std::vector<webrtc::AudioTrackSinkInterface *> _sinks;
+    // for senders; under _sinkMutex
+    webrtc::PushResampler<int16_t> _resampler;
     std::atomic<bool> _ended{false};
     std::shared_ptr<SourceControl> _control;
 

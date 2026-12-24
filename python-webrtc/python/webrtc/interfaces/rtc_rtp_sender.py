@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 from typing import TYPE_CHECKING, Union, cast
 
@@ -22,7 +21,7 @@ from webrtc.exceptions import InvalidStateError
 from webrtc.models.rtc_stats import RTCStatsReport
 from webrtc.models.rtp_parameters import RTCRtpCapabilities, RTCRtpSendParameters
 from webrtc.utils import lifetime
-from webrtc.utils.events import EventTarget
+from webrtc.utils.events import EventTarget, activity_changes
 from webrtc.utils.loops import LoopState, call_native, call_native_batched
 from webrtc.utils.operations import later
 
@@ -308,20 +307,20 @@ def _set_transform(
     connection: webrtc.RTCPeerConnection | None,
 ) -> None:
     """Sets a sender or receiver transform, updating the roots of the old and new one."""
-    previous = part.transform
-    unset = None
-    if isinstance(previous, (wrtc.RTCRtpScriptTransform, wrtc.SFrameTransform)):
-        unset = _target_of(lifetime.find(previous))
     native = _native_transform(transform, sframe)
-    if transform is not None and transform._connection is None:
-        transform._connection = connection
     target = _target_of(transform)
-    with contextlib.ExitStack() as changing:
-        if target is not None:
-            changing.enter_context(target._changing())
-        if unset is not None:
-            changing.enter_context(unset._changing())
-        part.transform = native
+    with activity_changes():
+        # not the one read before: another thread may have set one meanwhile
+        previous = part._setTransform(native)
+        # once it's this one's: another connection may have tried to set it too
+        if transform is not None and transform._connection is None:
+            transform._connection = connection
+        replaced = None
+        if isinstance(previous, (wrtc.RTCRtpScriptTransform, wrtc.SFrameTransform)):
+            replaced = _target_of(lifetime.find(previous))
+        for changed in (replaced, target):
+            if changed is not None:
+                changed._update()
     if isinstance(transform, sframe) and connection is not None:
         _negotiate_dependency_descriptor(connection, part)
 
