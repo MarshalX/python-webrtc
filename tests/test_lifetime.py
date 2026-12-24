@@ -35,6 +35,7 @@ from tests.helpers import (
     delivered,
     exchange_offer_answer,
     settled_alive,
+    start_adding,
     wait_for_event,
     wait_until,
 )
@@ -1473,6 +1474,33 @@ async def test_a_channel_outliving_the_loop_of_its_connection_is_unrooted_by_its
 
     connection.close()
     assert channel not in active
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_coming_as_the_loop_closes_keeps_no_connection(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
+    """The task adding a candidate, which never starts, is dropped by the leak check that follows the test."""
+    caller.create_data_channel('chat')
+    gathered = wait_for_event(caller, 'icecandidate')
+    await exchange_offer_answer(caller, callee)
+    event = await gathered
+    assert isinstance(event, webrtc.RTCPeerConnectionIceEvent)
+    assert event.candidate is not None
+    candidate = event.candidate
+    # its native object would outlive the test
+    assert callee.sctp is not None
+
+    loop = asyncio.get_running_loop()
+    close = loop.close
+
+    def add_and_close() -> None:
+        asyncio.set_event_loop(loop)
+        start_adding(callee, candidate)
+        asyncio.set_event_loop(None)
+        close()
+
+    vars(loop)['close'] = add_and_close
 
 
 class _WrapsWhenCollected:
