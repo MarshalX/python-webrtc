@@ -41,6 +41,13 @@ Sends your camera back from Python in grayscale, with a chat over a data channel
 Talks to the model through your microphone and speakers.
 :::
 
+:::{grid-item-card} <img src="../_static/img/libs/openai.svg" alt="" class="lib-logo" width="20" height="20"> Video chat with OpenAI GPT-Live
+:link: openai_live_video
+:link-type: doc
+
+Shows the model your camera or screen while you talk to it.
+:::
+
 :::{grid-item-card} {octicon}`unmute;1em;sd-mr-1` Voice chat with Gemini Live
 :link: gemini_live_terminal
 :link-type: doc
@@ -87,6 +94,7 @@ echo
 recorder
 browser_server
 openai_live
+openai_live_video
 gemini_live_terminal
 gemini_live
 pipecat_bot

@@ -141,7 +141,9 @@ Complete programs, ready to copy. The ones with dependencies declare them inline
 
 - 🤖 [**Voice chat with OpenAI GPT-Live**](https://github.com/MarshalX/python-webrtc/blob/main/examples/openai_live.py): talk to the model through your microphone and
   speakers. No server, just an API key.
-- ✨ [**Voice chat with Gemini Live**](https://github.com/MarshalX/python-webrtc/blob/main/examples/gemini_live_terminal.py): the same with Gemini, directly
+- 📷 [**Video chat with OpenAI GPT-Live**](https://github.com/MarshalX/python-webrtc/blob/main/examples/openai_live_video.py): show the model your camera or
+  screen while you talk.
+- ✨ [**Voice chat with Gemini Live**](https://github.com/MarshalX/python-webrtc/blob/main/examples/gemini_live_terminal.py): talk to Gemini, directly
   over WebRTC.
 - 📺 [**Live stream in the terminal**](https://github.com/MarshalX/python-webrtc/blob/main/examples/janus_streaming.py): watch a public Janus stream as colored
   characters, with the audio on your speakers.
