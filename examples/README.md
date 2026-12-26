@@ -28,6 +28,14 @@ uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/br
 OPENAI_API_KEY=sk-... uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/openai_live.py
 ```
 
+### [gemini_live_terminal.py](gemini_live_terminal.py)
+
+**Voice chat with Gemini Live.** Talks to Gemini directly over WebRTC through your microphone and speakers, with live transcripts in the terminal. No server: just an API key:
+
+```bash
+GEMINI_API_KEY=... uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/gemini_live_terminal.py
+```
+
 ### [gemini_live.py](gemini_live.py)
 
 **Voice agent with Gemini Live.** A browser page talks to Gemini through a Python server that keeps the API key, over WebRTC to the page and a WebSocket to the Live API:

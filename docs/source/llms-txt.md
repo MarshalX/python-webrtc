@@ -63,6 +63,8 @@ of date.
   grayscale, with a chat over a data channel.
 - {doc}`Voice chat with OpenAI GPT-Live <examples/openai_live>`: talks to the model through the microphone and
   speakers.
+- {doc}`Voice chat with Gemini Live <examples/gemini_live_terminal>`: talks to Gemini directly over WebRTC through the
+  microphone and speakers.
 - {doc}`Voice agent with Gemini Live <examples/gemini_live>`: a browser talks to Gemini over WebRTC through a Python
   server, which streams the audio to the Live API over a WebSocket.
 - {doc}`Pipecat voice bot <examples/pipecat_bot>`: a Pipecat bot on the development runner, a voice pipeline or an

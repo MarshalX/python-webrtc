@@ -41,6 +41,13 @@ Sends your camera back from Python in grayscale, with a chat over a data channel
 Talks to the model through your microphone and speakers.
 :::
 
+:::{grid-item-card} {octicon}`unmute;1em;sd-mr-1` Voice chat with Gemini Live
+:link: gemini_live_terminal
+:link-type: doc
+
+Talks to Gemini directly over WebRTC, through your microphone and speakers.
+:::
+
 :::{grid-item-card} {octicon}`comment-discussion;1em;sd-mr-1` Voice agent with Gemini Live
 :link: gemini_live
 :link-type: doc
@@ -80,6 +87,7 @@ echo
 recorder
 browser_server
 openai_live
+gemini_live_terminal
 gemini_live
 pipecat_bot
 janus_streaming
