@@ -63,6 +63,8 @@ of date.
   grayscale, with a chat over a data channel.
 - {doc}`Voice chat with OpenAI GPT-Live <examples/openai_live>`: talks to the model through the microphone and
   speakers.
+- {doc}`Video chat with OpenAI GPT-Live <examples/openai_live_video>`: shows the model the camera or the screen during a
+  voice call.
 - {doc}`Voice chat with Gemini Live <examples/gemini_live_terminal>`: talks to Gemini directly over WebRTC through the
   microphone and speakers.
 - {doc}`Voice agent with Gemini Live <examples/gemini_live>`: a browser talks to Gemini over WebRTC through a Python

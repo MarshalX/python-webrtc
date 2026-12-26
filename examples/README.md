@@ -28,6 +28,14 @@ uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/br
 OPENAI_API_KEY=sk-... uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/openai_live.py
 ```
 
+### [openai_live_video.py](openai_live_video.py)
+
+**Video chat with OpenAI GPT-Live.** Shows the model your camera, or your screen with `--screen`, while you talk to it from the terminal. Needs Python 3.12+. Where the OS has no H.264 codec, it downloads Cisco's OpenH264 once (OpenH264 Video Codec provided by Cisco Systems, Inc.):
+
+```bash
+OPENAI_API_KEY=sk-... uv run https://raw.githubusercontent.com/MarshalX/python-webrtc/main/examples/openai_live_video.py
+```
+
 ### [gemini_live_terminal.py](gemini_live_terminal.py)
 
 **Voice chat with Gemini Live.** Talks to Gemini directly over WebRTC through your microphone and speakers, with live transcripts in the terminal. No server: just an API key:

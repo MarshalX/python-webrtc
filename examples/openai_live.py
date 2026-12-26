@@ -61,6 +61,18 @@ SILENT_MIC_WARNING = 10  # seconds of silence before the microphone is suspected
 # the trials of WARP, whose DTLS 1.3 is on by default
 WARP_TRIALS = {'WebRTC-Sctp-Snap': 'Enabled', 'WebRTC-IceHandshakeDtls': 'Enabled'}
 WARP_CHANNEL_ID = 4  # the event channel's, sent to the API as dcid
+# who says the transcript of each event
+SPEAKERS = {'session.input_transcript.delta': 'user', 'session.output_transcript.delta': 'assistant'}
+# the model delegates what it can't answer itself to this one, and tells its results. Without a delegation, it would
+# wait for the results from this script
+DELEGATION = {
+    'type': 'responses',
+    'responses': {
+        'model': 'gpt-6-luna',
+        'instructions': 'Search the web when current facts are needed. Return short results for a spoken conversation.',
+        'tools': [{'type': 'web_search'}],
+    },
+}
 
 
 class Session(TypedDict, total=False):
@@ -338,7 +350,7 @@ class LiveCall:
 
     async def _create_session(self, sdp: str) -> str:
         """Posts the offer to the API, returns the answer."""
-        session: dict[str, object] = {'model': self.args.model}
+        session: dict[str, object] = {'model': self.args.model, 'delegation': DELEGATION}
         if self.args.instructions:
             session['instructions'] = self.args.instructions
         if self.args.voice:
@@ -466,11 +478,9 @@ class LiveCall:
             console.debug(f'Not JSON: {event.data!r}')
             return
 
-        kind = message.get('type')
-        if kind == 'session.input_transcript.delta':
-            console.transcript('user', message.get('delta', ''))
-        elif kind == 'session.output_transcript.delta':
-            console.transcript('assistant', message.get('delta', ''))
+        kind = message.get('type', '')
+        if kind in SPEAKERS:
+            console.transcript(SPEAKERS[kind], message.get('delta', ''))
         elif kind == 'session.started':
             # the API starts it: session.start would break WARP
             console.ok('Session started, say something! (Ctrl+C to hang up)')
@@ -481,7 +491,7 @@ class LiveCall:
             self._on_api_error(message)
         elif kind == 'session.usage.updated':
             self._on_usage(message)
-        else:
+        elif kind != 'response.event':  # the progress of a delegation, many a second
             console.debug(f'Event {kind}')
 
     def _on_session_closed(self, message: Message) -> None:
