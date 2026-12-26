@@ -16,6 +16,7 @@ import dataclasses
 import gc
 import itertools
 import math
+import re
 import weakref
 from typing import TYPE_CHECKING, cast
 
@@ -446,6 +447,8 @@ async def test_late_generator_frames_written_at_once_reach_the_encoder(
 
 #: the rids of three layers of 720p, lowest first, and their sizes
 LAYERS = {'q': (320, 180), 'h': (640, 360), 'f': (1280, 720)}
+#: enough for all of them
+START_KILOBITS = 5000
 
 
 @dataclasses.dataclass
@@ -472,6 +475,17 @@ def simulcast_lines() -> str:
     """The SDP lines that receive the layers."""
     rids = ''.join(f'a=rid:{rid} recv\r\n' for rid in LAYERS)
     return rids + f'a=simulcast:recv {";".join(LAYERS)}\r\n'
+
+
+def with_start_bitrate(sdp: str, kilobits: int) -> str:
+    """The SDP with a start bitrate for every video codec, as a slow machine takes long to find the bandwidth."""
+    lines: list[str] = []
+    for line in sdp.split('\r\n'):
+        lines.append(line)
+        codec = re.match(r'a=rtpmap:(\d+) \S+/90000', line)
+        if codec is not None:
+            lines.append(f'a=fmtp:{codec[1]} x-google-start-bitrate={kilobits}')
+    return '\r\n'.join(lines)
 
 
 async def send_simulcast(
@@ -503,7 +517,9 @@ async def send_simulcast(
     answer = await callee.create_answer()
     await callee.set_local_description(answer)
     # libwebrtc doesn't announce receiving the layers by itself
-    await caller.set_remote_description(webrtc.RTCSessionDescriptionInit('answer', answer.sdp + simulcast_lines()))
+    # the highest layer is sent only once the bandwidth estimate has room for it
+    sdp = with_start_bitrate(answer.sdp, START_KILOBITS) + simulcast_lines()
+    await caller.set_remote_description(webrtc.RTCSessionDescriptionInit('answer', sdp))
 
     parameters = transceiver.sender.get_parameters()
     # the start bitrate would make libwebrtc scale the frames down
