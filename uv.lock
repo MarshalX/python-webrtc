@@ -7042,6 +7042,7 @@ dev = [
     { name = "seaborn" },
     { name = "types-psutil", version = "7.2.2.20260130", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "types-psutil", version = "7.2.2.20260906", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
+    { name = "uvloop", marker = "python_full_version < '3.16' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
 ]
 docs = [
     { name = "myst-parser", marker = "python_full_version >= '3.12'" },
@@ -7066,6 +7067,7 @@ test = [
     { name = "pytest-asyncio", version = "1.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
+    { name = "uvloop", marker = "python_full_version < '3.16' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
 ]
 wpt = [
     { name = "pytest-xdist" },
@@ -7103,6 +7105,7 @@ dev = [
     { name = "scikit-build-core", specifier = ">=0.11" },
     { name = "seaborn", specifier = ">=0.13" },
     { name = "types-psutil", specifier = ">=7.2" },
+    { name = "uvloop", marker = "python_full_version < '3.16' and (sys_platform == 'darwin' or sys_platform == 'linux')", specifier = ">=0.23" },
 ]
 docs = [
     { name = "myst-parser", marker = "python_full_version >= '3.12'", specifier = "==5.1.0" },
@@ -7123,6 +7126,7 @@ test = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-timeout", specifier = ">=2.3" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
+    { name = "uvloop", marker = "python_full_version < '3.16' and (sys_platform == 'darwin' or sys_platform == 'linux')", specifier = ">=0.23" },
 ]
 wpt = [
     { name = "pytest-xdist", specifier = ">=3.8.0" },

@@ -9,14 +9,48 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 
+#include <api/video/i420_buffer.h>
 #include <rtc_base/time_utils.h>
 
 #include "../media/frame_adaptation.h"
 #include "../media/local_video_sink.h"
 
 namespace python_webrtc {
+
+  namespace {
+
+    constexpr int kMaxEncodableSide = std::numeric_limits<uint16_t>::max();
+    constexpr int kMaxVp8Side = 16383;
+    constexpr int kMinEncodableSide = 2;
+    constexpr int kFramesEncodersDropAtNewSize = 4;
+    constexpr int kPromptBlackFrames = (2 * kFramesEncodersDropAtNewSize) + 1;
+    constexpr int64_t kBlackIntervalMs = 1000;
+
+    int LongestSide(const webrtc::VideoFrame &frame) {
+      return std::max(frame.width(), frame.height());
+    }
+
+    bool IsEncodableSize(const webrtc::VideoFrame &frame) {
+      return LongestSide(frame) <= kMaxEncodableSide;
+    }
+
+    webrtc::VideoFrame WithSizeAnyEncoderTakes(const webrtc::VideoFrame &frame) {
+      if (LongestSide(frame) <= kMaxVp8Side) {
+        return frame;
+      }
+      const int divisor = (LongestSide(frame) / kMaxVp8Side) + 1;
+      webrtc::VideoFrame shape = frame;
+      shape.set_video_frame_buffer(webrtc::I420Buffer::Create(std::max(kMinEncodableSide, frame.width() / divisor),
+                                                              std::max(kMinEncodableSide, frame.height() / divisor)));
+      shape.clear_update_rect();
+      return shape;
+    }
+
+  } // namespace
 
   RTCVideoTrackSource::RTCVideoTrackSource(bool isScreencast, std::optional<bool> needsDenoising)
       : _isScreencast(isScreencast), _needsDenoising(needsDenoising) {}
@@ -89,16 +123,28 @@ namespace python_webrtc {
   }
 
   void RTCVideoTrackSource::PushFrame(const webrtc::VideoFrame &frame) {
-    _width = frame.width();
-    _height = frame.height();
-    Broadcast(frame);
-    constexpr int64_t blackIntervalMs = 1000;
-    auto now = webrtc::TimeMillis();
-    auto last = _lastBlackMs.load();
-    if (_blackBroadcaster.frame_wanted() && now - last >= blackIntervalMs &&
-        _lastBlackMs.compare_exchange_strong(last, now)) {
-      _blackBroadcaster.OnFrame(frame);
+    const bool widthChanged = _width.exchange(frame.width()) != frame.width();
+    const bool heightChanged = _height.exchange(frame.height()) != frame.height();
+    if (widthChanged || heightChanged) {
+      _promptBlackFrames = kPromptBlackFrames;
     }
+    Broadcast(frame);
+    const bool blackWanted = _blackBroadcaster.frame_wanted() || _blackUnadapted.frame_wanted();
+    if (blackWanted && IsBlackFrameDue()) {
+      _blackUnadapted.OnFrame(frame);
+      _blackBroadcaster.OnFrame(WithSizeAnyEncoderTakes(frame));
+    }
+  }
+
+  bool RTCVideoTrackSource::IsBlackFrameDue() {
+    const auto now = webrtc::TimeMillis();
+    if (_promptBlackFrames > 0) {
+      _promptBlackFrames--;
+      _lastBlackMs = now;
+      return true;
+    }
+    auto last = _lastBlackMs.load();
+    return now - last >= kBlackIntervalMs && _lastBlackMs.compare_exchange_strong(last, now);
   }
 
   void RTCVideoTrackSource::Broadcast(const webrtc::VideoFrame &frame) {
@@ -107,7 +153,7 @@ namespace python_webrtc {
       return;
     }
     auto adapted = AdaptFrame(_adapter, _scalePool, frame);
-    if (adapted) {
+    if (adapted && IsEncodableSize(*adapted)) {
       _broadcaster.OnFrame(*adapted);
     } else {
       _broadcaster.OnDiscardedFrame();
@@ -131,19 +177,22 @@ namespace python_webrtc {
 
   void RTCVideoTrackSource::AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame> *sink,
                                             const webrtc::VideoSinkWants &wants) {
-    auto *broadcaster = &_broadcaster;
+    const bool local = LocalVideoSink::Is(sink);
+    auto *broadcaster = local ? &_unadapted : &_broadcaster;
     if (wants.black_frames) {
-      broadcaster = &_blackBroadcaster;
-    } else if (LocalVideoSink::Is(sink)) {
-      broadcaster = &_unadapted;
+      broadcaster = local ? &_blackUnadapted : &_blackBroadcaster;
     }
     const std::scoped_lock lock(_sinksMutex);
     auto [it, added] = _sinks.try_emplace(sink, broadcaster);
-    if (!added && it->second != broadcaster) {
+    const bool moved = !added && it->second != broadcaster;
+    if (moved) {
       it->second->RemoveSink(sink);
       it->second = broadcaster;
     }
     broadcaster->AddOrUpdateSink(sink, wants);
+    if (wants.black_frames && (added || moved)) {
+      _promptBlackFrames = kPromptBlackFrames;
+    }
     _adapter.OnSinkWants(_broadcaster.wants());
   }
 

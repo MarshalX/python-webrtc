@@ -58,7 +58,8 @@ constructors.
   wake a loop (`webrtc.utils.loops._wake`). Before 3.15 it takes the GIL; from 3.15 it uses PEP 788. It also runs
   the destructors handed to `Destroy`, one at a time, detached.
 - At exit, `StopAtExit` blocks new entries (waits, bounded, for one in progress) and leaks queued destructors.
-  Before 3.14, a detached thread that would take the GIL back waits for the process to end instead (`gil_release`).
+  Before 3.14, a detached thread that would take the GIL back waits for the process to end instead (`gil_release`),
+  and so does one that Python ends inside a native frame on Linux (`forced_unwind.cpp`).
 - After a fork, the child restarts the thread, leaks the parent's queued work, never destroys pre-fork objects
   (`Destroy` takes a generation) and remakes the registries (`ForkLocal`), which a parent thread may have held locked.
   Python starts over too: the module locks are renewed, the parent's loop states are left alone, and its connections,

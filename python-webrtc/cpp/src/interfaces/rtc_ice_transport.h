@@ -72,9 +72,11 @@ namespace python_webrtc {
     std::vector<IceCandidateInit> GetRemoteCandidates();
 
     // the username fragment and the password
-    std::optional<std::pair<std::string, std::string>> GetLocalParameters();
+    using Parameters = std::pair<std::string, std::string>;
 
-    std::optional<std::pair<std::string, std::string>> GetRemoteParameters();
+    std::optional<Parameters> GetLocalParameters();
+
+    std::optional<Parameters> GetRemoteParameters();
 
     void SurfaceState(webrtc::IceTransportState state);
 
@@ -110,10 +112,11 @@ namespace python_webrtc {
 
     void AddRemoteCandidate(const IceCandidateInit &candidate);
 
-    // the parameters of the local or the remote description
-    using ParametersGetter = std::optional<std::pair<std::string, std::string>>(bool local);
+    bool IsNamedAfter(const std::string &mid) const { return _mid == mid; }
 
-    void SetParametersGetter(std::function<ParametersGetter> getter);
+    void SetLocalParameters(std::optional<Parameters> parameters);
+
+    void SetRemoteParameters(std::optional<Parameters> parameters);
 
     // the connection emitting the state changes, false once it's gone
     using StateEmitter = bool(webrtc::IceTransportState previous, webrtc::IceTransportState state);
@@ -186,8 +189,6 @@ namespace python_webrtc {
 
     void EmitState(webrtc::IceTransportState previous, webrtc::IceTransportState state);
 
-    std::optional<std::pair<std::string, std::string>> GetParameters(bool local);
-
     std::optional<CandidatePair> ReadSelectedCandidatePair();
 
     // Libwebrtc hides the address of a peer-reflexive candidate: the remote peer may have signaled it since,
@@ -204,6 +205,8 @@ namespace python_webrtc {
     // accessed on the network thread only
     webrtc::IceTransportInternal *_subscribed = nullptr;
 
+    std::string _mid;
+
     std::mutex _mutex;
     RTCIceComponent _component = RTCIceComponent::kRtp;
     webrtc::IceTransportState _state = webrtc::IceTransportState::kNew;
@@ -219,13 +222,12 @@ namespace python_webrtc {
     std::optional<CandidatePair> _selectedPair;
     std::vector<IceCandidateInit> _localCandidates;
     std::vector<IceCandidateInit> _remoteCandidates;
-    LockedFunction<ParametersGetter> _parametersGetter;
+    std::optional<Parameters> _localParameters;
+    std::optional<Parameters> _remoteParameters;
     LockedFunction<StateEmitter> _stateEmitter;
 
     // a transport of its own
     std::shared_ptr<StandaloneIce> _standalone;
-    std::optional<std::pair<std::string, std::string>> _localParameters;
-    std::optional<std::pair<std::string, std::string>> _remoteParameters;
     // the role it started with (libwebrtc switches it on a role conflict)
     std::optional<webrtc::IceRole> _startedRole;
     bool _stopped = false;

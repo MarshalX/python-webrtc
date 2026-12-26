@@ -63,7 +63,11 @@ aiortc = ["pyee>=13,<15", "av>=14,<18"]
 pipecat = ["pipecat-ai>=1.15,<2; python_version >= '3.11'", "fastapi>=0.115.6,<1; python_version >= '3.11'"]
 
 [dependency-groups]
-test = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3", "pytest-xdist>=3.8.0", "psutil>=7.2"]
+test = [
+    "pytest>=8", "pytest-asyncio>=0.24", "pytest-timeout>=2.3", "pytest-xdist>=3.8.0", "psutil>=7.2",
+    # only where it has wheels: 0.23 has them up to 3.15, free-threaded from 3.14
+    "uvloop>=0.23; (sys_platform == 'linux' or sys_platform == 'darwin') and python_version < '3.16'",
+]
 dev = [
     { include-group = "test" },
     "scikit-build-core>=0.11",

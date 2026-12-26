@@ -424,9 +424,9 @@ namespace python_webrtc {
 
     void RecordRemoteDescriptionCandidates();
 
-    // the username fragment and the password of an ICE transport in the local or the remote description
-    std::optional<std::pair<std::string, std::string>> IceParameters(const webrtc::IceTransportInterface *iceTransport,
-                                                                     bool local);
+    void RecordIceParameters(const std::map<std::string, std::shared_ptr<RTCIceTransport>> &iceTransportsByMid);
+
+    void RecordIceParametersAfterRollback();
 
     // candidates and gathering state changes wait for the local description that caused them to be set
     template <typename... Args>

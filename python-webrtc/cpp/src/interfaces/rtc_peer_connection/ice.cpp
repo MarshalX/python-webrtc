@@ -218,6 +218,7 @@ namespace python_webrtc {
       _negotiatedTransports.assign(wrappers.begin(), wrappers.end());
     }
     auto byMid = iceTransportsByMid(pc, sctp.dtls);
+    RecordIceParameters(byMid);
     {
       const TrackedLock lock(_wrappersMutex);
       std::swap(_dtlsTransports, wrappers);
@@ -316,28 +317,42 @@ namespace python_webrtc {
     }
   }
 
-  std::optional<std::pair<std::string, std::string>>
-  RTCPeerConnection::IceParameters(const webrtc::IceTransportInterface *iceTransport, bool local) {
+  void RTCPeerConnection::RecordIceParameters(
+      const std::map<std::string, std::shared_ptr<RTCIceTransport>> &iceTransportsByMid) {
     auto pc = connection();
     if (!pc) {
-      return {};
+      return;
     }
-    auto sctp = SctpTransportsOf(pc).dtls;
-    return BlockingCallOn(_factory->signalingThread(), [&]() -> std::optional<std::pair<std::string, std::string>> {
-      const auto *description = local ? pc->local_description() : pc->remote_description();
-      if (!description) {
-        return std::nullopt;
+    std::vector<std::shared_ptr<RTCDtlsTransport>> previous;
+    {
+      const TrackedLock lock(_wrappersMutex);
+      previous = _dtlsTransports;
+    }
+
+    const auto record = [&](const webrtc::SessionDescriptionInterface *description, auto set) {
+      if (description == nullptr) {
+        for (const auto &iceTransport : iceTransportsOf(previous)) {
+          (iceTransport.get()->*set)(std::nullopt);
+        }
+        return;
       }
-      auto transceivers = pc->GetTransceivers();
       for (const auto &content : description->description()->contents()) {
-        auto dtls = dtlsTransportOf(pc, transceivers, sctp, content);
         const auto *info = description->description()->GetTransportInfoByName(content.mid());
-        if (dtls && dtls->ice_transport().get() == iceTransport && info) {
-          return std::make_pair(info->description.ice_ufrag, info->description.ice_pwd);
+        auto it = iceTransportsByMid.find(content.mid());
+        if (!content.rejected && info != nullptr && it != iceTransportsByMid.end() &&
+            it->second->IsNamedAfter(content.mid())) {
+          (it->second.get()->*set)(std::pair(info->description.ice_ufrag, info->description.ice_pwd));
         }
       }
-      return std::nullopt;
-    });
+    };
+    record(pc->local_description(), &RTCIceTransport::SetLocalParameters);
+    record(pc->remote_description(), &RTCIceTransport::SetRemoteParameters);
+  }
+
+  void RTCPeerConnection::RecordIceParametersAfterRollback() {
+    if (auto pc = connection()) {
+      RecordIceParameters(iceTransportsByMid(pc, SctpTransportsOf(pc).dtls));
+    }
   }
 
   void RTCPeerConnection::OnIceSelectedCandidatePairChanged(const webrtc::CandidatePairChangeEvent & /*unused*/) {

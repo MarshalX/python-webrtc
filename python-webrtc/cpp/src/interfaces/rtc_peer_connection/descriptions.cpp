@@ -538,6 +538,7 @@ namespace python_webrtc {
             } else if (!pc) {
               (*complete)(closedError("setRemoteDescription"));
             } else {
+              self->RecordIceParametersAfterRollback();
               apply(pc);
             }
           });

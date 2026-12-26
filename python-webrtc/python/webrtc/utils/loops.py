@@ -15,6 +15,7 @@ import collections
 import contextlib
 import functools
 import gc
+import itertools
 import logging
 import os
 import sys
@@ -93,6 +94,9 @@ def _acquired(lock: threading.RLock) -> Generator[bool, None, None]:
 
 #: the process the states belong to
 _owner = os.getpid()
+
+#: the thread running the exit handlers
+_exiting_thread: int | None = None
 
 #: states of loops without a ``__dict__``, e.g. uvloop
 _held_states: dict[int, LoopState] = {}
@@ -184,6 +188,10 @@ class LoopState:
         self._resumed = False
         # an event record is held as is
         self._held: _Item | _EventRecord | None = None
+        # the last batch stopped for ready callbacks that run before the next item
+        self._unsettled = False
+        # uvloop's ready queue; weak: its callbacks hold the loop
+        self._hidden_ready: weakref.ref[collections.deque[object]] | None = None
         # the last event's native object and wrapper, while a batch runs
         self._recent: tuple[object, WebRTCObject[object]] | None = None
         # the mailbox's wake fd while the loop watches it
@@ -397,9 +405,10 @@ class LoopState:
         # a KeyboardInterrupt leaves the next drain scheduled too
         try:
             if not self._watched:
+                self._hidden_ready = _find_hidden_ready(self._live_loop)
                 self._watch()
 
-            if self._defers(deferred, resumed=self._resumed):
+            if self._waits() and self._defers(deferred, resumed=self._resumed):
                 next_deferred = deferred + 1
             else:
                 more = self._run_batch()
@@ -420,8 +429,11 @@ class LoopState:
         """Runs items until one must wait; returns whether any are left."""
         if self._take() is None:
             return False
-        # asyncio's private ready queue (CPython's loop; absent on others), looked up once per batch
-        ready: object = getattr(self._loop_ref(), '_ready', None)
+        # looked up once per batch
+        ready = self._ready_queue()
+        # what was ready before the batch may be a timer on uvloop: not waited for
+        skipped = len(ready) if ready is not None and self._hidden_ready is not None else 0
+        self._unsettled = False
         try:
             for _ in range(self.MAX_BATCH):
                 resumes = self._run()
@@ -429,7 +441,8 @@ class LoopState:
                 if held is None:
                     return False
                 after_ready = isinstance(held, _Item) and held.after_ready
-                if resumes or after_ready or self._busy(ready):
+                self._unsettled = resumes or after_ready or self._busy(ready, skipped)
+                if self._unsettled:
                     return True
             return True
         finally:
@@ -531,29 +544,52 @@ class LoopState:
         # bounded, so a busy loop can't starve the mailbox
         return (resumed or self._others_ready()) and deferred < self.MAX_DEFERRALS
 
-    def _others_ready(self) -> bool:
-        """Whether the loop has ready callbacks other than timers, its own or this state's."""
-        # CPython internals: other loops (e.g. uvloop) never report any
-        loop = self._loop_ref()
-        ready: object = getattr(loop, '_ready', None)
-        if not isinstance(ready, collections.deque) or len(ready) == 0:
-            return False
-        # copy() holds the deque's lock; iterating races call_soon_threadsafe on free-threaded builds
-        handles = cast('collections.deque[object]', ready).copy()
-        for handle in handles:
-            callback = getattr(handle, '_callback', None)
-            owner = callback.state if isinstance(callback, _Callback) else getattr(callback, '__self__', None)
-            if isinstance(handle, asyncio.TimerHandle) or owner is self or owner is loop:
-                continue
+    def _waits(self) -> bool:
+        """Whether the next item waits for callbacks that were ready before this drain."""
+        if self._hidden_ready is None or self._resumed or self._unsettled:
             return True
+        # uvloop queues call_later(0) as a plain callback, and items posted before such a timer run first
+        held = self._take()
+        return isinstance(held, _Item) and held.after_ready
+
+    def _ready_queue(self) -> collections.deque[object] | None:
+        """The loop's private queue of ready callbacks, or None on a loop other than asyncio's and uvloop's."""
+        if self._hidden_ready is not None:
+            return self._hidden_ready()
+        ready: object = getattr(self._loop_ref(), '_ready', None)
+        return cast('collections.deque[object]', ready) if isinstance(ready, collections.deque) else None
+
+    def _others_ready(self, skipped: int = 0) -> bool:
+        """Whether the loop has ready callbacks past ``skipped``, other than timers, its own or this state's."""
+        ready = self._ready_queue()
+        if ready is None or len(ready) <= skipped:
+            return False
+        loop = self._loop_ref()
+        # copy() holds the deque's lock; iterating races call_soon_threadsafe on free-threaded builds
+        for handle in itertools.islice(ready.copy(), skipped, None):
+            if not isinstance(handle, asyncio.TimerHandle) and not self._owns(handle, loop):
+                return True
         return False
 
-    def _busy(self, ready: object) -> bool:
-        """Whether the next item waits for the loop's other ready callbacks, given ``loop._ready``."""
-        # without loop._ready, run one item per iteration
+    def _owns(self, handle: object, loop: asyncio.AbstractEventLoop | None) -> bool:
+        """Whether a ready handle calls the loop or this state, or is uvloop's and cancelled."""
+        if self._hidden_ready is None:
+            return self._is_own(getattr(handle, '_callback', None), loop)
+        if cast('asyncio.Handle', handle).cancelled():
+            return True
+        # uvloop's handles don't expose their callback
+        return any(self._is_own(each, loop) for each in gc.get_referents(handle))
+
+    def _is_own(self, callback: object, loop: asyncio.AbstractEventLoop | None) -> bool:
+        owner: object = callback.state if isinstance(callback, _Callback) else getattr(callback, '__self__', None)
+        return owner is self or owner is loop
+
+    def _busy(self, ready: collections.deque[object] | None, skipped: int) -> bool:
+        """Whether the next item waits for ready callbacks past ``skipped``, given the ready queue."""
+        # on an unknown loop, run one item per iteration
         if ready is None:
             return True
-        return (not isinstance(ready, collections.deque) or len(ready) > 0) and self._others_ready()
+        return len(ready) > skipped and self._others_ready(skipped)
 
     def update(self, target: EventTarget[Never]) -> None:
         """Roots or unroots an object and its rooted children from their ``_activity()``."""
@@ -792,6 +828,21 @@ class _Wake(_Callback):
         self.state._on_wake()
 
 
+def _find_hidden_ready(loop: asyncio.AbstractEventLoop) -> weakref.ref[collections.deque[object]] | None:
+    """Finds uvloop's queue of ready callbacks, which it doesn't expose; None on other loops."""
+    if all(cls.__module__ != 'uvloop.loop' for cls in type(loop).__mro__):
+        return None
+
+    def probe() -> None:
+        """Does nothing."""
+
+    handle = loop.call_soon(probe)
+    readable = any(each is probe for each in gc.get_referents(handle))
+    queues = [each for each in gc.get_referents(loop) if isinstance(each, collections.deque) and handle in each.copy()]
+    handle.cancel()
+    return weakref.ref(queues[0]) if readable and len(queues) == 1 else None
+
+
 def _let_go(loop: asyncio.AbstractEventLoop, calls: list[_Call], targets: list[EventTarget[Never]]) -> None:
     """Cancels a released loop's calls and removes its handlers, on the loop's thread."""
 
@@ -877,6 +928,8 @@ def _wake(mailbox_id: int) -> None:
 
 def _exit() -> None:
     """Releases every state at exit; later calls fail fast."""
+    global _exiting_thread  # ruff: ignore[global-statement]
+    _exiting_thread = threading.get_ident()
     LoopState.exiting = True
     with _states_lock:
         states = list(_states.values())
@@ -938,6 +991,8 @@ def disown_states() -> None:
     for state in states:
         state._disown()
     _owner = os.getpid()
+    if _exiting_thread != threading.get_ident():
+        LoopState.exiting = False
 
 
 lifetime.in_forked_child(_renew_locks)

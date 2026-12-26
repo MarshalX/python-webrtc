@@ -85,6 +85,7 @@ namespace python_webrtc {
         internal->AddGatheringStateCallback(
             this, Guard([this](webrtc::IceTransportInternal *transport) { OnGatheringStateChanged(transport); }));
         _subscribed = internal;
+        _mid = internal->transport_name();
       }
       TakeSnapshot(Pin::kNone);
     });
@@ -461,10 +462,6 @@ namespace python_webrtc {
     return _remoteCandidates;
   }
 
-  void RTCIceTransport::SetParametersGetter(std::function<ParametersGetter> getter) {
-    _parametersGetter.Set(std::move(getter));
-  }
-
   void RTCIceTransport::SetStateEmitter(std::function<StateEmitter> emitter) {
     _stateEmitter.Set(std::move(emitter));
   }
@@ -482,23 +479,24 @@ namespace python_webrtc {
     Emit("statechange", state);
   }
 
-  std::optional<std::pair<std::string, std::string>> RTCIceTransport::GetParameters(bool local) {
-    {
-      const std::scoped_lock lock(_mutex);
-      if (_standalone) {
-        return local ? _localParameters : _remoteParameters;
-      }
-    }
-    auto getter = _parametersGetter.Get();
-    return getter ? getter(local) : std::nullopt;
+  std::optional<RTCIceTransport::Parameters> RTCIceTransport::GetLocalParameters() {
+    const std::scoped_lock lock(_mutex);
+    return _localParameters;
   }
 
-  std::optional<std::pair<std::string, std::string>> RTCIceTransport::GetLocalParameters() {
-    return GetParameters(true);
+  std::optional<RTCIceTransport::Parameters> RTCIceTransport::GetRemoteParameters() {
+    const std::scoped_lock lock(_mutex);
+    return _remoteParameters;
   }
 
-  std::optional<std::pair<std::string, std::string>> RTCIceTransport::GetRemoteParameters() {
-    return GetParameters(false);
+  void RTCIceTransport::SetLocalParameters(std::optional<Parameters> parameters) {
+    const std::scoped_lock lock(_mutex);
+    _localParameters = std::move(parameters);
+  }
+
+  void RTCIceTransport::SetRemoteParameters(std::optional<Parameters> parameters) {
+    const std::scoped_lock lock(_mutex);
+    _remoteParameters = std::move(parameters);
   }
 
   std::shared_ptr<RTCIceTransport>

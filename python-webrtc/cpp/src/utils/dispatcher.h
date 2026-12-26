@@ -52,6 +52,7 @@ namespace python_webrtc {
     // held across a fork, so the child doesn't get the queue locked by a thread it doesn't have
     static void LockForFork();
     static void UnlockAfterFork();
+    static void UnlockInForkedChild();
 
     static int Threads();
 

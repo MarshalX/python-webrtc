@@ -75,6 +75,7 @@ namespace python_webrtc {
     std::vector<int16_t> _pending;
     int _pendingRate = 0;
     size_t _pendingChannels = 0;
+    int _hundredthsOfSampleOwed = 0;
   };
 
 } // namespace python_webrtc

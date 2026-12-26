@@ -25,11 +25,15 @@ namespace python_webrtc {
 
     // beyond these libwebrtc drops the audio a sender gets
     constexpr int kMaxEncodableRate = 192000;
-    constexpr int kResampledRate = 48000;
+    constexpr int kResampledRate = ContinuousResampler::kOutputRate;
     constexpr int kChunksPerSecond = 100;
 
+    bool HasEvenTenMsFrames(int sampleRate) {
+      return sampleRate % kChunksPerSecond == 0;
+    }
+
     bool IsEncodableRate(int sampleRate) {
-      return sampleRate <= kMaxEncodableRate;
+      return sampleRate <= kMaxEncodableRate && HasEvenTenMsFrames(sampleRate);
     }
 
     bool IsEncodableLayout(size_t channels) {
@@ -97,7 +101,15 @@ namespace python_webrtc {
           encodedChannels = 2;
           encoded = FirstChannels(encoded, channels, encodedChannels);
         }
-        if (!IsEncodableRate(sampleRate)) {
+        if (!HasEvenTenMsFrames(sampleRate)) {
+          const ContinuousResampler::Input input{.rate = sampleRate, .channels = encodedChannels};
+          if (!_unevenRateResampler || !_unevenRateResampler->Takes(input)) {
+            _unevenRateResampler = std::make_unique<ContinuousResampler>(input);
+          }
+          encoded = _unevenRateResampler->ResampleTenMs(encoded);
+          encodedRate = ContinuousResampler::kOutputRate;
+          encodedFrames = encoded.size() / encodedChannels;
+        } else if (!IsEncodableRate(sampleRate)) {
           encodedRate = kResampledRate;
           encodedFrames = static_cast<size_t>(encodedRate / kChunksPerSecond);
           std::vector<int16_t> resampled(encodedFrames * encodedChannels);

@@ -51,6 +51,10 @@ namespace python_webrtc {
               return;
             }
           }
+          const auto now = std::chrono::steady_clock::now();
+          if (now - next > kLongestLagCaughtUp) {
+            next = now;
+          }
           next += interval;
           tick();
         }
@@ -58,6 +62,8 @@ namespace python_webrtc {
     }
 
   private:
+    static constexpr std::chrono::milliseconds kLongestLagCaughtUp{200};
+
     std::mutex _mutex;
     std::condition_variable _stop;
     bool _stopping = false;

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import functools
 import gc
@@ -18,14 +19,16 @@ import os
 import sys
 import threading
 import time
+import types
 import warnings
 from typing import TYPE_CHECKING, Callable
 
 import pytest
 
 import webrtc
+import webrtc.exceptions
 import wrtc
-from tests.helpers import connect, exit_code_within, wait_for_event, wait_until
+from tests.helpers import connect, exit_code_within, mistyped, wait_for_event, wait_until
 from tests.isolation import isolated
 from tests.timing import seconds
 from webrtc import streams
@@ -104,6 +107,81 @@ async def _use() -> None:
     callee.close()
 
 
+class _Finalization:
+    """Destroyed as the interpreter finalizes: wakes a thread and gives it time to come back to Python."""
+
+    def __init__(self, writable: int) -> None:
+        self._writable = writable
+
+    def __del__(
+        self, write: Callable[[int, bytes], int] = os.write, sleep: Callable[[float], None] = time.sleep
+    ) -> None:
+        write(self._writable, b'x')
+        sleep(0.5)
+
+
+class _Index:
+    def __init__(self, wait: Callable[[], None]) -> None:
+        self._wait = wait
+
+    def __index__(self) -> int:
+        self._wait()
+        return 1
+
+
+class _Wake:
+    def __init__(self, wait: Callable[[], None]) -> None:
+        self._wait = wait
+
+    def __call__(self, _mailbox: int) -> None:
+        pass
+
+    def __del__(self) -> None:
+        self._wait()
+
+
+def _wait_in_an_argument(wait: Callable[[], None]) -> None:
+    wrtc._testing.post(wrtc.Mailbox(), 'event', mistyped(_Index(wait)))
+
+
+def _wait_in_an_error(wait: Callable[[], None]) -> None:
+    def from_native(*_args: object, **_kwargs: object) -> None:
+        wait()
+
+    webrtc.exceptions._from_native = mistyped(from_native)
+    mailbox = wrtc.Mailbox()
+    wrtc._testing.fail(mailbox, 1)
+    mailbox.take()
+
+
+def _wait_in_a_destructor(wait: Callable[[], None]) -> None:
+    wrtc._set_wake(_Wake(wait))
+    wrtc._set_wake(print)
+
+
+@pytest.mark.skipif(
+    sys.platform != 'linux' or sys.version_info >= (3, 14), reason='Python ends no thread by unwinding it at exit'
+)
+@pytest.mark.parametrize('call', [_wait_in_an_argument, _wait_in_an_error, _wait_in_a_destructor])
+@isolated(timeout=seconds(30))
+def test_exit_while_native_code_waits_for_python(call: Callable[[Callable[[], None]], None]) -> None:
+    """Python unwinds the thread that comes back to it, which must not run the native frames."""
+    readable, writable = os.pipe()
+    waiting = threading.Event()
+
+    def wait() -> None:
+        waiting.set()
+        os.read(readable, 1)
+
+    _start(functools.partial(call, wait))
+    assert waiting.wait(seconds(10))
+
+    # in a module of its own: the thread keeps this one alive
+    finalized = types.ModuleType('finalized')
+    vars(finalized)['last'] = _Finalization(writable)
+    sys.modules['finalized'] = finalized
+
+
 def _forked_child_works() -> bool:
     if sys.platform == 'darwin':
         try:
@@ -137,6 +215,41 @@ forks = pytest.mark.skipif(not hasattr(os, 'fork'), reason='no fork')
 needs_threads_in_the_child = pytest.mark.skipif(
     wrtc._thread_sanitized, reason='a thread started after a fork ends the child under ThreadSanitizer'
 )
+
+
+def _exits_without_waiting() -> bool:
+    started = time.monotonic()
+    atexit._run_exitfuncs()
+    # waiting for a thread takes the library's limit of 5 s
+    return time.monotonic() - started < 4
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason='from 3.14 on, the exit waits for no thread')
+@forks
+@isolated
+def test_forked_child_exits_without_waiting_for_a_thread_of_its_parent() -> None:
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    called = threading.Event()
+
+    def call() -> None:
+        called.set()
+        wrtc._testing.parked('never', 0.05)
+
+    # this thread keeps the GIL, so the other one waits for it to return from its call
+    sys.setswitchinterval(60)
+    thread = threading.Thread(target=call)
+    thread.start()
+    called.wait()
+    until = time.monotonic() + 0.5
+    while time.monotonic() < until:
+        pass
+
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if _exits_without_waiting() else 1)
+
+    assert exit_code_within(pid, 30) == 0
+    thread.join()
 
 
 def _raises_in_a_child(call: Callable[[], object]) -> bool:

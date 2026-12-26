@@ -18,6 +18,7 @@
 #include <api/notifier.h>
 #include <common_audio/resampler/include/push_resampler.h>
 
+#include "../media/continuous_resampler.h"
 #include "../media/source_control.h"
 #include "../utils/paced_thread.h"
 
@@ -53,6 +54,7 @@ namespace python_webrtc {
     std::vector<webrtc::AudioTrackSinkInterface *> _sinks;
     // for senders; under _sinkMutex
     webrtc::PushResampler<int16_t> _resampler;
+    std::unique_ptr<ContinuousResampler> _unevenRateResampler;
     std::atomic<bool> _ended{false};
     std::shared_ptr<SourceControl> _control;
 

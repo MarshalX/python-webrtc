@@ -117,7 +117,8 @@ namespace python_webrtc {
     // beyond what a webrtc::AudioFrame holds, its checks abort
     if (sampleRate < kMinSampleRate || sampleRate > kMaxSampleRate || channels == 0 ||
         channels > webrtc::kMaxNumberOfAudioChannels ||
-        static_cast<size_t>(sampleRate / kAudioFramesPerSecond) * channels > webrtc::AudioFrame::kMaxDataSizeSamples) {
+        static_cast<size_t>((sampleRate + kAudioFramesPerSecond - 1) / kAudioFramesPerSecond) * channels >
+            webrtc::AudioFrame::kMaxDataSizeSamples) {
       throw pybind11::value_error(
           "Audio of " + std::to_string(channels) + " channels at " + std::to_string(sampleRate) +
           " Hz isn't supported: up to " + std::to_string(webrtc::kMaxNumberOfAudioChannels) + " channels from " +
@@ -137,18 +138,24 @@ namespace python_webrtc {
       _pending.clear();
       _pendingRate = sampleRate;
       _pendingChannels = channels;
+      _hundredthsOfSampleOwed = 0;
     }
     const size_t offset = _pending.size();
     _pending.resize(offset + (frames * channels));
     std::memcpy(_pending.data() + offset, data.data(), data.size());
 
-    const auto chunkFrames = static_cast<size_t>(sampleRate / kAudioFramesPerSecond);
-    const size_t chunk = chunkFrames * channels;
     size_t sent = 0;
     int64_t captureTimeMs = webrtc::TimeMillis();
-    while (chunk > 0 && _pending.size() - sent >= chunk) {
+    while (true) {
+      const int hundredthsOfSample = sampleRate + _hundredthsOfSampleOwed;
+      const auto chunkFrames = static_cast<size_t>(hundredthsOfSample / kAudioFramesPerSecond);
+      const size_t chunk = chunkFrames * channels;
+      if (_pending.size() - sent < chunk) {
+        break;
+      }
       _audioSource->PushSamples(_pending.data() + sent, kBitsPerSample, sampleRate, channels, chunkFrames,
                                 captureTimeMs);
+      _hundredthsOfSampleOwed = hundredthsOfSample % kAudioFramesPerSecond;
       sent += chunk;
       captureTimeMs += kAudioFrameMs;
     }

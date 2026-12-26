@@ -107,7 +107,7 @@ async def _convert_off_loop(frame: av.VideoFrame) -> webrtc.VideoFrame:
 
 
 def _sendable_rate(rate: int) -> bool:
-    # the core sends 10 ms chunks of rate // 100 samples
+    # at other rates the core's 10 ms chunks differ in length
     return rate % 100 == 0 and _MIN_SAMPLE_RATE <= rate <= _MAX_SAMPLE_RATE
 
 

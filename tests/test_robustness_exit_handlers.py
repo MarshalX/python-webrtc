@@ -166,3 +166,47 @@ def test_forked_child_collects_before_it_let_go_of_its_parent() -> None:
     thread.join()
 
     assert os.waitpid(pid, 0)[1] == 0
+
+
+async def _completes_a_native_call() -> bool:
+    import wrtc
+    from webrtc.utils import loops
+
+    call = loops.call_native(lambda mailbox, token: wrtc._testing.complete(mailbox, token, 1))
+    return await asyncio.wait_for(call, seconds(5)) == 1
+
+
+def _fork_on_another_thread() -> None:
+    from tests.helpers import exit_code_within
+
+    pids: list[int] = []
+
+    def fork() -> None:
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                status = 0 if asyncio.run(_completes_a_native_call()) else 2
+            finally:
+                os._exit(status)
+        pids.append(pid)
+
+    thread = threading.Thread(target=fork, daemon=True)
+    thread.start()
+    thread.join()
+    if exit_code_within(pids[0], seconds(10)) != 0:
+        # an error of an exit handler doesn't change the exit code
+        os._exit(1)
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='no fork')
+@isolated(timeout=seconds(30))
+def test_child_forked_by_another_thread_at_exit_calls_the_library() -> None:
+    """The exit is of a thread the child doesn't have, so its native calls complete."""
+    warnings.simplefilter('ignore', DeprecationWarning)  # fork with threads
+    assert 'webrtc' not in sys.modules
+    atexit.register(_fork_on_another_thread)
+    importlib.import_module('webrtc')
+    if importlib.import_module('wrtc')._thread_sanitized:
+        atexit.unregister(_fork_on_another_thread)
+        pytest.skip('a thread started after a fork ends the child under ThreadSanitizer')
