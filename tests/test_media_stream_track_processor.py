@@ -512,6 +512,43 @@ async def test_audio_generator_sends_10_ms_frames() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('rate', [11025, 22050, 16001, 44100])
+async def test_audio_frames_keep_time_at_any_rate(rate: int) -> None:
+    """At a rate not divisible by 100, frames differ in length and last 10 ms on average, with no sample lost."""
+    generator = webrtc.MediaStreamTrackGenerator('audio')
+    reader = reader_of(generator, max_buffer_size=1100)
+    writer = generator.writable.get_writer()
+    samples = array.array('h', (i % 30000 for i in range(rate * 10)))
+
+    uneven_piece = 997
+    for start in range(0, len(samples), uneven_piece):
+        part = samples[start : start + uneven_piece]
+        init = webrtc.AudioDataInit(
+            format='s16',
+            sample_rate=rate,
+            number_of_frames=len(part),
+            number_of_channels=1,
+            timestamp=0,
+            data=part.tobytes(),
+        )
+        await writer.write(webrtc.AudioData(init))
+
+    received = array.array('h')
+    lengths: set[int] = set()
+    for _ in range(1000):
+        with as_audio_data((await read(reader)).value) as audio:
+            assert audio.sample_rate == rate
+            lengths.add(audio.number_of_frames)
+            out = bytearray(audio.allocation_size(webrtc.AudioDataCopyToOptions(plane_index=0)))
+            audio.copy_to(out, webrtc.AudioDataCopyToOptions(plane_index=0))
+            received.frombytes(out)
+
+    assert received == samples
+    assert lengths == {rate // 100, -(-rate // 100)}
+    generator.stop()
+
+
+@pytest.mark.asyncio
 async def test_stopped_audio_generator_drops_data() -> None:
     """Data is taken and closed, but not sent."""
     generator = webrtc.MediaStreamTrackGenerator('audio')

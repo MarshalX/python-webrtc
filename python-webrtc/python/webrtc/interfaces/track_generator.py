@@ -109,7 +109,7 @@ class VideoTrackGenerator:
 
     The visible rect of each :obj:`webrtc.VideoFrame` written is sent on :attr:`track`, and the frame is closed.
     Writing anything else or a closed frame errors :attr:`writable`. Closing or aborting :attr:`writable` ends the
-    track.
+    track. A frame with a side above 65535 pixels isn't sent to peers, as no encoder takes it.
 
     See :mdn:`VideoTrackGenerator`.
 
@@ -175,7 +175,8 @@ class MediaStreamTrackGenerator(MediaStreamTrack):
     choice. Unlike :obj:`VideoTrackGenerator`, this generator is the track itself.
 
     Each object written is sent and closed. Audio is converted to 16-bit samples and sent in 10 ms frames. Samples
-    that don't fill a frame wait for the next write. Writing the wrong kind of object or a closed one errors
+    that don't fill a frame wait for the next write. At a sample rate not divisible by 100, the length of a frame varies
+    by one sample, and peers get the audio resampled to 48 kHz. Writing the wrong kind of object or a closed one errors
     :attr:`writable`. So does a sample rate the library can't send, with :obj:`webrtc.NotSupportedError`. Closing or
     aborting :attr:`writable` ends the track.
 

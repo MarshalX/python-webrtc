@@ -20,6 +20,11 @@ target_include_directories(${MODULE} PRIVATE
 )
 target_link_libraries(${MODULE} PRIVATE libwebrtc)
 
+# src/utils/forced_unwind.cpp
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python_VERSION VERSION_LESS 3.14)
+  target_link_options(${MODULE} PRIVATE "LINKER:--wrap=__gxx_personality_v0")
+endif()
+
 if(MSVC)
   target_compile_options(${MODULE} PRIVATE /W3 /utf-8 /Zc:__cplusplus)
 else()

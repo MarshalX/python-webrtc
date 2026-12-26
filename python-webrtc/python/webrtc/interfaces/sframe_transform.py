@@ -236,7 +236,8 @@ class RTCRtpSFrameDecryptor(
         TypeError: If the options aren't :obj:`webrtc.SFrameTransformOptions`.
 
     Events:
-        error (:obj:`webrtc.SFrameTransformErrorEvent`): A frame didn't decrypt.
+        error (:obj:`webrtc.SFrameTransformErrorEvent`): A frame didn't decrypt. At most 60 errors wait for a blocked
+            event loop, and later ones are dropped.
     """
 
     __slots__ = ()

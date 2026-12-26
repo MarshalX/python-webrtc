@@ -7,6 +7,8 @@
 
 #include "rtc_rtp_receiver.h"
 
+#include <utility>
+
 #include <rtc_base/time_utils.h>
 
 #include <pybind11/stl.h>
@@ -84,15 +86,12 @@ namespace python_webrtc {
   }
 
   std::optional<std::shared_ptr<RTCDtlsTransport>> RTCRtpReceiver::GetTransport() {
-    auto transport = _receiver->dtls_transport();
-    // wrapped out of the lock: wrapping may wait for the signaling thread
-    auto wrapper = RTCDtlsTransport::registry().GetOrCreate(_factory, transport);
+    auto wrapper = RTCDtlsTransport::ReadAndWrapInOneTask(_factory, [this]() { return _receiver->dtls_transport(); });
 
     std::shared_ptr<RTCDtlsTransport> previous;
     const std::scoped_lock lock(_mutex);
-    if (!_transport || _transport->transport() != transport) {
-      previous = std::move(_transport);
-      _transport = std::move(wrapper);
+    if (_transport != wrapper) {
+      previous = std::exchange(_transport, std::move(wrapper));
     }
 
     if (_transport) {

@@ -36,6 +36,7 @@ from tests.helpers import (
     exchange_offer_answer,
     settled_alive,
     start_adding,
+    undelivered,
     wait_for_event,
     wait_until,
 )
@@ -1462,15 +1463,18 @@ async def test_a_channel_outliving_the_loop_of_its_connection_is_unrooted_by_its
     """Closing a connection whose loop is gone drops the roots of its objects on other loops."""
     loop = asyncio.get_running_loop()
     first = asyncio.new_event_loop()
-    connection, channel = await loop.run_in_executor(None, first.run_until_complete, called(_channel_with_a_handler))
-    # another function: one is registered once
-    channel.on('message', lambda _: None)
-    active = loops.LoopState.of(loop).active
+    with undelivered():
+        connection, channel = await loop.run_in_executor(
+            None, first.run_until_complete, called(_channel_with_a_handler)
+        )
+        # another function: one is registered once
+        channel.on('message', lambda _: None)
+        active = loops.LoopState.of(loop).active
 
-    first.close()
-    # finds the closed loop, which moves the channel to this one
-    assert channel._loop() is loop
-    assert channel in active
+        first.close()
+        # finds the closed loop, which moves the channel to this one
+        assert channel._loop() is loop
+        assert channel in active
 
     connection.close()
     assert channel not in active

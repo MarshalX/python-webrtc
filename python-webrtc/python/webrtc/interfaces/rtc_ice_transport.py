@@ -315,6 +315,8 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
     def get_local_parameters(self) -> webrtc.RTCIceParameters | None:
         """Returns the local username fragment and password of the transport, with ``ice_lite`` :obj:`False`.
 
+        A transport that is bundled away or closed keeps its last ones.
+
         See :mdn:`RTCIceTransport/getLocalParameters`.
 
         Returns:
@@ -325,6 +327,8 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
 
     def get_remote_parameters(self) -> webrtc.RTCIceParameters | None:
         """Returns the remote username fragment and password of the transport, with ``ice_lite`` unknown.
+
+        A transport that is bundled away or closed keeps its last ones.
 
         See :mdn:`RTCIceTransport/getRemoteParameters`.
 

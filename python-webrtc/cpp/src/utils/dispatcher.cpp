@@ -33,12 +33,12 @@ namespace python_webrtc {
       static std::atomic<int> entries{0};
       return entries;
     }
+#endif
 
     std::atomic<std::thread::id> &ExitThread() {
       static std::atomic<std::thread::id> thread{};
       return thread;
     }
-#endif
   } // namespace
 
   Dispatcher::Dispatcher() : _generation(Forks().load()) {}
@@ -125,9 +125,7 @@ namespace python_webrtc {
 
   void Dispatcher::StopAtExit() {
     auto &dispatcher = Instance();
-#if PY_VERSION_HEX < 0x030E0000
     ExitThread() = std::this_thread::get_id();
-#endif
     {
       const auto lock = dispatcher.Locked();
       dispatcher._exiting = true;
@@ -171,6 +169,17 @@ namespace python_webrtc {
 
   void Dispatcher::UnlockAfterFork() {
     Instance()._mutex.unlock();
+  }
+
+  void Dispatcher::UnlockInForkedChild() {
+    // the other threads entering Python, or exiting, stayed in the parent
+#if PY_VERSION_HEX < 0x030E0000
+    Entries() = 0;
+#endif
+    if (ExitThread().load() != std::this_thread::get_id()) {
+      Instance()._exiting = false;
+    }
+    UnlockAfterFork();
   }
 
   int Dispatcher::Threads() {

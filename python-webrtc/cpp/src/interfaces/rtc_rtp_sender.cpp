@@ -120,15 +120,12 @@ namespace python_webrtc {
   }
 
   std::optional<std::shared_ptr<RTCDtlsTransport>> RTCRtpSender::GetTransport() {
-    auto transport = _sender->dtls_transport();
-    // see GetTrack
-    auto wrapper = RTCDtlsTransport::registry().GetOrCreate(_factory, transport);
+    auto wrapper = RTCDtlsTransport::ReadAndWrapInOneTask(_factory, [this]() { return _sender->dtls_transport(); });
 
     std::shared_ptr<RTCDtlsTransport> previous;
     const std::scoped_lock lock(_mutex);
-    if (!_transport || _transport->transport() != transport) {
-      previous = std::move(_transport);
-      _transport = std::move(wrapper);
+    if (_transport != wrapper) {
+      previous = std::exchange(_transport, std::move(wrapper));
     }
 
     if (_transport) {

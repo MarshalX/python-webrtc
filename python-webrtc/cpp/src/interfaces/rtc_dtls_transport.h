@@ -46,6 +46,11 @@ namespace python_webrtc {
 
     static Registry<RTCDtlsTransport, webrtc::DtlsTransportInterface> &registry();
 
+    using Reader = std::function<webrtc::scoped_refptr<webrtc::DtlsTransportInterface>()>;
+
+    static std::shared_ptr<RTCDtlsTransport> ReadAndWrapInOneTask(const std::shared_ptr<PeerConnectionFactory> &factory,
+                                                                  const Reader &read);
+
     webrtc::scoped_refptr<webrtc::DtlsTransportInterface> transport() { return _transport; }
 
     void OnStateChange(webrtc::DtlsTransportInformation info) override;

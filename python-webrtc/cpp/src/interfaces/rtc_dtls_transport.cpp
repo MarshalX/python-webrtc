@@ -90,6 +90,15 @@ namespace python_webrtc {
     return registry.Get();
   }
 
+  std::shared_ptr<RTCDtlsTransport>
+  RTCDtlsTransport::ReadAndWrapInOneTask(const std::shared_ptr<PeerConnectionFactory> &factory, const Reader &read) {
+    return BlockingCallOn(factory->signalingThread(), [&]() {
+      auto transport = read();
+      Parking::At("transport.read");
+      return registry().GetOrCreate(factory, transport);
+    });
+  }
+
   void RTCDtlsTransport::OnStateChange(webrtc::DtlsTransportInformation information) {
     bool changed = false;
     webrtc::DtlsTransportState previous{};

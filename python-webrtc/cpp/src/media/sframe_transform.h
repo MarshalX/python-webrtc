@@ -8,6 +8,8 @@
 #ifndef PYTHON_WEBRTC_MEDIA_SFRAME_TRANSFORM_H_
 #define PYTHON_WEBRTC_MEDIA_SFRAME_TRANSFORM_H_
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -61,8 +63,13 @@ namespace python_webrtc {
 
     SFrameTransform(SFrameCipherSuite suite, bool encrypting);
 
+    void ReportError(SFrameError error, std::optional<uint64_t> keyId,
+                     std::unique_ptr<webrtc::TransformableFrameInterface> frame, uint64_t source);
+
     const bool _encrypting;
     SFrameContext _context;
+
+    const std::shared_ptr<std::atomic<size_t>> _queuedErrors = std::make_shared<std::atomic<size_t>>(0);
 
     std::mutex _mutex;
     webrtc::scoped_refptr<FrameTransformerBridge> _bridge;

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import errno
 import gc
 import sys
@@ -17,7 +18,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import pytest
 from typing_extensions import Never, override
@@ -31,7 +32,56 @@ from webrtc.utils import loops
 from webrtc.utils.events import EventTarget
 from webrtc.utils.loops import LoopState, checking_roots, update_children
 
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
 TIMEOUT = seconds(5)
+
+
+def _new_uvloop() -> asyncio.AbstractEventLoop:
+    uvloop = pytest.importorskip('uvloop')
+    loop: asyncio.AbstractEventLoop = uvloop.new_event_loop()
+    return loop
+
+
+def _on_each_loop(
+    scenario: Callable[[], Coroutine[object, object, None]],
+) -> Callable[[Callable[[], asyncio.AbstractEventLoop]], None]:
+    """Makes an async test run on asyncio's loop and on uvloop's."""
+
+    @pytest.mark.parametrize('new_loop', [asyncio.new_event_loop, _new_uvloop], ids=['asyncio', 'uvloop'])
+    def run(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+        loop = new_loop()
+        try:
+            loop.run_until_complete(asyncio.wait_for(scenario(), TIMEOUT))
+        finally:
+            loop.close()
+
+    return run
+
+
+async def _drains_of(state: LoopState, records: int) -> int:
+    """Posts callbacks at once; returns how many drains ran them, in order."""
+    loop = asyncio.get_running_loop()
+    ran: list[int] = []
+    drains = 0
+    done = loop.create_future()
+    drain = LoopState.drain
+
+    def counted(self: LoopState, deferred: int = 0) -> None:
+        nonlocal drains
+        drains += 1
+        drain(self, deferred)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(LoopState, 'drain', counted)
+        for i in range(records):
+            state.post(lambda i=i: ran.append(i))
+        state.post(lambda: done.set_result(None))
+        await done
+
+    assert ran == list(range(records))
+    return drains
 
 
 def _handled_on(loop: asyncio.AbstractEventLoop) -> tuple[LoopState, webrtc.RTCPeerConnection]:
@@ -60,7 +110,7 @@ def _post_by(use: str, state: LoopState, ran: list[str]) -> list[str]:
     return ['dropped']
 
 
-@pytest.mark.asyncio
+@_on_each_loop
 async def test_posted_callbacks_run_before_later_timers() -> None:
     """Callbacks posted before a timer run before it."""
     loop = asyncio.get_running_loop()
@@ -82,7 +132,7 @@ async def test_posted_callbacks_run_before_later_timers() -> None:
     assert order == [*range(10), 'timer']
 
 
-@pytest.mark.asyncio
+@_on_each_loop
 async def test_completions_from_native_threads_settle_in_order() -> None:
     """Cross-thread completions settle in order."""
     state = LoopState.of(asyncio.get_running_loop())
@@ -103,7 +153,7 @@ async def test_completions_from_native_threads_settle_in_order() -> None:
     assert state.pending == {}
 
 
-@pytest.mark.asyncio
+@_on_each_loop
 async def test_microtasks_of_a_callback_run_before_the_next_one() -> None:
     """call_soon runs before the next posted callback."""
     loop = asyncio.get_running_loop()
@@ -126,7 +176,7 @@ async def test_microtasks_of_a_callback_run_before_the_next_one() -> None:
     assert order == ['first', 'microtask', 'second']
 
 
-@pytest.mark.asyncio
+@_on_each_loop
 async def test_resumed_code_runs_before_the_next_callback_only() -> None:
     """Resumed code runs before the next callback."""
     loop = asyncio.get_running_loop()
@@ -160,7 +210,7 @@ async def test_resumed_code_runs_before_the_next_callback_only() -> None:
     assert order[-1] == 'later'
 
 
-@pytest.mark.asyncio
+@_on_each_loop
 async def test_code_awaiting_a_completion_runs_before_the_next_record() -> None:
     """Awaiter resumes before later records."""
     loop = asyncio.get_running_loop()
@@ -184,6 +234,88 @@ async def test_code_awaiting_a_completion_runs_before_the_next_record() -> None:
     await after_next
 
     assert order == ['result 1', 'resumed again', 'next']
+
+
+@_on_each_loop
+async def test_code_started_by_a_callback_runs_before_the_next_one() -> None:
+    """Every step of a task runs before the next callback, whatever was ready before."""
+    loop = asyncio.get_running_loop()
+    state = LoopState.of(loop)
+    order: list[str] = []
+    tasks: list[asyncio.Task[None]] = []
+    done = loop.create_future()
+
+    async def steps() -> None:
+        for i in range(3):
+            order.append(f'step {i}')
+            await asyncio.sleep(0)
+
+    state.post(lambda: tasks.append(loop.create_task(steps())))
+    state.post(lambda: order.append('next'))
+    state.post(lambda: done.set_result(None))
+    loop.call_later(0, lambda: None)
+    await done
+
+    assert order == ['step 0', 'step 1', 'step 2', 'next']
+
+
+@_on_each_loop
+async def test_a_completion_waits_for_code_that_is_running() -> None:
+    loop = asyncio.get_running_loop()
+    state = LoopState.of(loop)
+    order: list[str] = []
+    token, future = state.start(None)
+    future.add_done_callback(lambda _future: order.append('completed'))
+
+    async def steps() -> None:
+        for i in range(3):
+            order.append(f'step {i}')
+            await asyncio.sleep(0)
+
+    _in_thread(lambda: wrtc._testing.complete(state.mailbox, token, 1))
+    wrtc._testing.dispatcher_idle()
+    await asyncio.gather(steps(), future)
+
+    assert order == ['step 0', 'step 1', 'step 2', 'completed']
+
+
+@_on_each_loop
+async def test_a_stream_of_records_runs_in_batches() -> None:
+    state = LoopState.of(asyncio.get_running_loop())
+    batches = 10
+
+    drains = await _drains_of(state, batches * LoopState.MAX_BATCH)
+
+    assert drains <= batches + 2
+
+
+@pytest.mark.asyncio
+async def test_records_run_one_per_iteration_on_a_loop_with_an_unknown_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unknown(_state: LoopState) -> None:
+        return None
+
+    monkeypatch.setattr(LoopState, '_ready_queue', unknown)
+    state = LoopState.of(asyncio.get_running_loop())
+
+    assert await _drains_of(state, 10) >= 10
+
+
+def test_the_ready_queue_of_uvloop_is_told_from_other_queues_and_not_kept() -> None:
+    loop = _new_uvloop()
+    vars(loop)['others'] = collections.deque()
+    state = loop.run_until_complete(called(lambda: LoopState.of(asyncio.get_running_loop())))
+    assert loop.run_until_complete(_drains_of(state, 10)) < 10
+    queue = state._ready_queue()
+    assert queue is not None
+    assert queue is not vars(loop)['others']
+
+    loop_ref = weakref.ref(loop)
+    loop.close()
+    del loop, queue
+    gc.collect()
+
+    assert loop_ref() is None
+    assert state._ready_queue() is None
 
 
 def test_states_are_kept_by_their_loop() -> None:

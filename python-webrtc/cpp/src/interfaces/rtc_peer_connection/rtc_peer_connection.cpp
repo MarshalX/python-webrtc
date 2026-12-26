@@ -413,14 +413,9 @@ namespace python_webrtc {
   }
 
   void RTCPeerConnection::Adopt(const std::shared_ptr<RTCDtlsTransport> &dtls) {
-    auto iceTransport = dtls->transport()->ice_transport();
     auto ice = dtls->GetIceTransport();
     dtls->Inherit(*this);
     ice->Inherit(*this);
-    ice->SetParametersGetter([weak = weak_from_this(), iceTransport](bool local) {
-      auto self = weak.lock();
-      return self ? self->IceParameters(iceTransport.get(), local) : std::nullopt;
-    });
     ice->SetStateEmitter([weak = weak_from_this(), transport = std::weak_ptr(ice)](auto previous, auto state) {
       return EmitTransportStateOf(weak, transport, previous, state);
     });

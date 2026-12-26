@@ -81,6 +81,8 @@ namespace python_webrtc {
     // to the sinks of enabled tracks
     void Broadcast(const webrtc::VideoFrame &frame);
 
+    bool IsBlackFrameDue();
+
     const bool _isScreencast;
     const std::optional<bool> _needsDenoising;
     webrtc::VideoBroadcaster _broadcaster;
@@ -88,11 +90,13 @@ namespace python_webrtc {
     FrameBufferPool _drawPool;
     FrameBufferPool _scalePool;
     webrtc::VideoBroadcaster _unadapted;
-    // sinks of disabled or ended tracks: a black frame a second
+    // sinks of disabled or ended tracks: a few black frames at the pace of the source, then one a second
     webrtc::VideoBroadcaster _blackBroadcaster;
+    webrtc::VideoBroadcaster _blackUnadapted;
     std::mutex _sinksMutex;
     std::map<webrtc::VideoSinkInterface<webrtc::VideoFrame> *, webrtc::VideoBroadcaster *> _sinks;
     std::atomic<int64_t> _lastBlackMs{0};
+    std::atomic<int> _promptBlackFrames{0};
     std::atomic<int> _width{0};
     std::atomic<int> _height{0};
     std::atomic<bool> _ended{false};

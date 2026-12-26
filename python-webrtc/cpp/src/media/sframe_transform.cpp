@@ -20,6 +20,29 @@
 
 namespace python_webrtc {
 
+  namespace {
+
+    constexpr size_t kMaxQueuedErrors = 60;
+
+    class CountedWhileQueued {
+    public:
+      explicit CountedWhileQueued(std::shared_ptr<std::atomic<size_t>> count)
+          : _count(std::move(count)), _position(_count->fetch_add(1)) {}
+
+      CountedWhileQueued(const CountedWhileQueued &) = delete;
+      CountedWhileQueued &operator=(const CountedWhileQueued &) = delete;
+
+      ~CountedWhileQueued() { _count->fetch_sub(1); }
+
+      [[nodiscard]] bool Fits() const { return _position < kMaxQueuedErrors; }
+
+    private:
+      const std::shared_ptr<std::atomic<size_t>> _count;
+      const size_t _position;
+    };
+
+  } // namespace
+
   SFrameTransform::SFrameTransform(SFrameCipherSuite suite, bool encrypting)
       : _encrypting(encrypting), _context(suite) {}
 
@@ -127,10 +150,24 @@ namespace python_webrtc {
       bridge->Output(std::move(frame));
       return;
     }
-    // the frame goes with the event; unbound, nobody gets it
-    if (IsBound()) {
-      Emit("error", static_cast<int>(result.error), result.keyId, EncodedFrame::Create(std::move(frame), bridge->Id()));
+    ReportError(result.error, result.keyId, std::move(frame), bridge->Id());
+  }
+
+  void SFrameTransform::ReportError(SFrameError error, std::optional<uint64_t> keyId,
+                                    std::unique_ptr<webrtc::TransformableFrameInterface> frame, uint64_t source) {
+    const auto self = Source();
+    const bool bound = self != nullptr;
+    if (!bound) {
+      return;
     }
+    const auto queued = std::make_shared<const CountedWhileQueued>(_queuedErrors);
+    if (!queued->Fits()) {
+      return;
+    }
+    const auto encoded = EncodedFrame::Create(std::move(frame), source);
+    Post(Record{.source = self, .target = self->Id(), .name = "error", .args = [self, queued, error, keyId, encoded]() {
+                  return pybind11::make_tuple(self, static_cast<int>(error), keyId, encoded);
+                }});
   }
 
   void SFrameTransform::Associate(webrtc::scoped_refptr<FrameTransformerBridge> bridge) {

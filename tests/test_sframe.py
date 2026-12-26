@@ -44,6 +44,7 @@ SUITES = list(webrtc.SFrameCipherSuite)
 KEY = bytes(range(16))
 OTHER_KEY = bytes(range(1, 17))
 QUEUED_ERRORS = 3
+MAX_QUEUED_ERRORS = 60
 UINT64_MAX = 2**64 - 1
 DEPENDENCY_DESCRIPTOR = 'https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension'
 
@@ -714,7 +715,9 @@ def alive_encoded_frames() -> int:
     return alive['RTCEncodedFrame']
 
 
-async def failing_call(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> wrtc.Mailbox:
+async def failing_call(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection, kind: str = 'video'
+) -> wrtc.Mailbox:
     """Connects with the wrong decryption key, and returns the mailbox of the loop once an error arrives."""
     encryptor, decryptor = sframe_pair()
     await encryptor.set_encryption_key(KEY, 1)
@@ -727,9 +730,27 @@ async def failing_call(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerC
             failed.set_result(None)
 
     decryptor.on('error', on_error)
-    await encrypted_call(caller, callee, 'video', encryptor=encryptor, receiver_transform=decryptor)
+    await encrypted_call(caller, callee, kind, encryptor=encryptor, receiver_transform=decryptor)
     await asyncio.wait_for(failed, TIMEOUT)
     return LoopState.of(asyncio.get_running_loop()).mailbox
+
+
+@pytest.mark.asyncio
+async def test_errors_waiting_for_a_blocked_loop_are_limited(pair: Pair) -> None:
+    mailbox = await failing_call(*pair, 'audio')
+
+    def block_until_full() -> int:
+        """Holds the loop until the errors reach the limit and half a second longer, 25 packets."""
+        assert queued(mailbox, MAX_QUEUED_ERRORS)
+        time.sleep(0.5)
+        _ = gc.collect()
+        return wrtc._testing.alive_counts()['RTCEncodedFrame']
+
+    one_taken_by_the_loop = 1
+    expected = {MAX_QUEUED_ERRORS, MAX_QUEUED_ERRORS + one_taken_by_the_loop}
+    assert block_until_full() in expected
+    await wait_until(lambda: len(mailbox) == 0, 'the errors to be handled')
+    assert block_until_full() in expected
 
 
 def test_error_frames_of_a_closed_loop_are_released_with_its_mailbox() -> None:

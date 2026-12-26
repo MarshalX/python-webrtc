@@ -266,7 +266,7 @@ namespace python_webrtc {
         []() {
           Forks()++;
           _default.reset();
-          Dispatcher::UnlockAfterFork();
+          Dispatcher::UnlockInForkedChild();
           _mutex.unlock();
         });
 #endif
