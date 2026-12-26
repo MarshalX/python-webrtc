@@ -16,13 +16,15 @@ the rest of the answer.
 
 ## Why a server in the middle
 
-Google's [Live API overview](https://ai.google.dev/gemini-api/docs/live-api) describes two ways to connect. A page can
-connect to Gemini directly, with short-lived tokens in production, or go through your server. This example takes the
-second way, with WebRTC to the browser, as the WebRTC partner integrations on that page do:
+A page can also connect to Gemini directly over WebRTC, with a short-lived token from your server, through Google's
+[Live Interactions API](https://aistudio.google.com/docs/live-api/live-interactions). That's less code when the server
+has no part in the conversation. This example keeps the server in the middle:
 
 - The API key stays on the server, which sees every message and can add tools, logging or limits.
-- The browser gets WebRTC's echo cancellation, jitter buffer and NAT traversal.
-- Gemini gets the WebSocket it's specified with.
+- The server can record the audio, change it, or switch to another model, and the page stays the same.
+- The browser still gets WebRTC's echo cancellation, jitter buffer and NAT traversal.
+
+To talk to Gemini from Python directly over WebRTC, see [](gemini_live_terminal.md).
 
 ## Running it
 
