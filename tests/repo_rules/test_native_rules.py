@@ -60,6 +60,12 @@ def test_the_gil_is_released_through_gil_release() -> None:
     assert offending == [], 'the GIL is released outside gil_release:\n' + '\n'.join(offending)
 
 
+def test_no_enum_locks_pybind11_at_exit() -> None:
+    """A native_enum is destroyed at exit under pybind11's lock, which a thread that Python hung there may hold."""
+    offending = _lines_matching(r'\bnative_enum\b')
+    assert offending == [], 'a pybind11::native_enum is bound:\n' + '\n'.join(offending)
+
+
 MEMBER_AT_THE_END_OF_A_LINE = re.compile(r'\b_\w+\s*(\{[^;]*\})?\s*(=[^;]*)?;\s*$')
 
 

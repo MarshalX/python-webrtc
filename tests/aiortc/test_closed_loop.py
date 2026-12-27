@@ -254,8 +254,12 @@ async def cancel_other_tasks() -> None:
     await asyncio.gather(*others, return_exceptions=True)
 
 
+@pytest.mark.filterwarnings("ignore:coroutine 'RTCPeerConnection.close' was never awaited:RuntimeWarning")
 def test_an_interrupted_close_is_finished(loops: Loops, caplog: pytest.LogCaptureFixture) -> None:
-    """The loop was closed in the middle of ``close()``, so the next call starts it again."""
+    """The loop was closed in the middle of ``close()``, so the next call starts it again.
+
+    The callee, whose peer closes, may be about to close too. Its warning would keep it alive.
+    """
     track = loops.owner.run_until_complete(called(SlowToCancel))
     assert isinstance(track, SlowToCancel)
     audio = SentAudio(loops, caplog, track)

@@ -271,10 +271,8 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
         loop = asyncio.get_running_loop()
         self._check_loop(loop)
         future: asyncio.Future[None] = loop.create_future()
-        result = self._native_obj.generateKeyFrame(rid)
-        if result == wrtc._KeyFrameResult.invalid_state:
-            raise InvalidStateError(_NOT_VIDEO_SENDER_MESSAGE)
-        if result == wrtc._KeyFrameResult.not_found:
+        has_layer = self._native_obj.generateKeyFrame(rid)
+        if not has_layer:
             msg = f'The sender has no layer of rid {rid!r}'
             raise NotFoundError(msg)
         if self._native_obj.disassociated:

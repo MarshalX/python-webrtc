@@ -274,24 +274,24 @@ namespace python_webrtc {
     source.generateKeyFrame = [weak = weak_from_this()](const std::vector<std::string> &rids) {
       auto self = weak.lock();
       if (!self) {
-        return FrameSource::KeyFrameResult::kRequested;
+        return true;
       }
       auto encodings = self->_sender->GetParameters().encodings;
       const bool stopped = encodings.empty();
       if (stopped) {
-        return FrameSource::KeyFrameResult::kRequested;
+        return true;
       }
       // libwebrtc: a single encoding may keep the rid of simulcast negotiated away
       const bool simulcast = encodings.size() > 1;
       for (const auto &rid : rids) {
         const bool known = std::ranges::any_of(encodings, [&](const auto &encoding) { return encoding.rid == rid; });
         if (!simulcast || !known) {
-          return FrameSource::KeyFrameResult::kUnknownRid;
+          return false;
         }
       }
       // libwebrtc: it fails only for an unknown rid, checked above
       (void)self->_sender->GenerateKeyFrame(rids);
-      return FrameSource::KeyFrameResult::kRequested;
+      return true;
     };
     return source;
   }

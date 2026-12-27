@@ -1,6 +1,5 @@
 from __future__ import annotations
 import collections.abc
-import enum
 import typing
 import typing_extensions
 import webrtc.enums
@@ -867,10 +866,6 @@ class RTCEncodedFrame:
     @property
     def video(self) -> bool:
         ...
-class _KeyFrameResult(enum.Enum):
-    requested = 0
-    invalid_state = 1
-    not_found = 2
 class RTCRtpScriptTransform(_RtpTransform, Binding):
     @property
     def _id(self) -> int:
@@ -879,7 +874,7 @@ class RTCRtpScriptTransform(_RtpTransform, Binding):
         ...
     def _ackWakeup(self) -> None:
         ...
-    def generateKeyFrame(self, rid: str | None) -> _KeyFrameResult:
+    def generateKeyFrame(self, rid: str | None) -> bool:
         ...
     def read(self) -> RTCEncodedFrame | None:
         ...

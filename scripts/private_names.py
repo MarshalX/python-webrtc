@@ -110,7 +110,7 @@ def main() -> int:
             if use.name in NAMES_IN_PUBLIC_SIGNATURES:
                 unused_exceptions.discard(use.name)
             else:
-                problems.append(f'{path.relative_to(ROOT)}:{use.line}: {use.name} is private to its file')
+                problems.append(f'{path.relative_to(ROOT).as_posix()}:{use.line}: {use.name} is private to its file')
 
     problems.extend(f'{name}: an exception for nothing' for name in sorted(unused_exceptions))
     for problem in problems:

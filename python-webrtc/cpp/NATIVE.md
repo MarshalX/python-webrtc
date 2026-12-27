@@ -154,7 +154,8 @@ One direction: Python → C++ → libwebrtc.
 - Raw pointers never own: they point to libwebrtc observers and callbacks, or into C APIs. A raw pointer libwebrtc
   hands over to own (`OnSuccess(SessionDescriptionInterface *)`) goes into a `std::unique_ptr` right away.
 - A libwebrtc enum is a `StrEnum` (`enums/enums.h`). Every file that binds one includes that header: without it pybind11
-  silently uses its own caster.
+  silently uses its own caster. No enum is a `pybind11::native_enum`: at exit its destructor takes pybind11's lock, which
+  on free-threaded builds a thread that Python hung may hold for good.
 - An event's arguments are native values copied or moved at `Emit`; they're converted to Python on the loop thread.
 - Registries and the Dispatcher are leaked on purpose (`static auto *x = new ...`, `ForkLocal`): native threads can
   outlive static destructors at exit.

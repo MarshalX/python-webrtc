@@ -103,7 +103,8 @@ minimum-version = "build-system.requires"
 cmake.version = ">=3.26"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["python-webrtc/python/webrtc"]
-sdist.exclude = [".github", ".idea", "benchmarks", "docs", "examples", "wpt", ".devin", "context7.json"]
+sdist.exclude = [".github", ".idea", "benchmarks", "docs", "examples", "wpt", ".devin", "context7.json",
+    "tests/repo_rules/test_api_docs.py"]  # tests docs/
 
 [tool.cibuildwheel]
 # free-threaded from 3.14, where it's no longer experimental

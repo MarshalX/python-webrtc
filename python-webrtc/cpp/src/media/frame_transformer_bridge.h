@@ -55,11 +55,9 @@ namespace python_webrtc {
   };
 
   struct FrameSource {
-    enum class KeyFrameResult : uint8_t { kRequested, kUnknownRid };
-
     bool sender = false;
     bool video = false;
-    std::function<KeyFrameResult(const std::vector<std::string> &)> generateKeyFrame;
+    std::function<bool(const std::vector<std::string> &)> generateKeyFrame;
     std::function<void()> sendKeyFrameRequest;
   };
 

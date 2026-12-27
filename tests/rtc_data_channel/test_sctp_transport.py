@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import threading
 
 import pytest
 
@@ -83,9 +84,13 @@ async def test_max_channels_are_known_with_the_connected_statechange(
     exchange_ice_candidates(caller, callee)
     await exchange_offer(caller, callee)
     transports = (caller.sctp, callee.sctp)
+    parks = threading.Event()
 
-    def max_channels() -> list[int | None]:
-        return [transport.max_channels for transport in transports if transport is not None]
+    def max_channels_before_the_event() -> list[int | None]:
+        with parked('sctp.connected') as point:
+            parks.set()
+            point.wait_for_thread()
+            return [transport.max_channels for transport in transports if transport is not None]
 
     def connected() -> bool:
         return all(t is not None and t.state == webrtc.RTCSctpTransportState.connected for t in transports)
@@ -93,12 +98,10 @@ async def test_max_channels_are_known_with_the_connected_statechange(
     def has_max_channels(transport: webrtc.RTCSctpTransport | None) -> bool:
         return transport is not None and transport.max_channels is not None and transport.max_channels > 0
 
-    with parked('sctp.connected') as point:
-        answering = asyncio.ensure_future(exchange_answer(caller, callee))
-        await point.thread_arrives()
-        read_off_the_loop = await asyncio.to_thread(max_channels)
-        assert read_off_the_loop == [None, None]
-    await answering
+    reading_off_the_loop = asyncio.ensure_future(asyncio.to_thread(max_channels_before_the_event))
+    await wait_until(parks.is_set, 'the point to be held')
+    await exchange_answer(caller, callee)
+    assert await reading_off_the_loop == [None, None]
 
     await wait_until(connected, 'SCTP to connect')
     assert all(has_max_channels(transport) for transport in transports)

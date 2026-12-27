@@ -39,7 +39,13 @@ class ParkingPoint:
 
 @contextlib.contextmanager
 def parked(name: str) -> Generator[ParkingPoint, None, None]:
-    """Holds the threads that come to a point until the end of the block."""
+    """Holds the threads that come to a point until the end of the block.
+
+    If the loop may wait for a held thread meanwhile, as in a handler, leave the block on another thread.
+
+    Yields:
+        ParkingPoint: The point.
+    """
     wrtc._testing.park(name)
     try:
         yield ParkingPoint(name)

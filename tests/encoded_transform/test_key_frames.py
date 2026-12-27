@@ -52,7 +52,7 @@ async def test_generate_key_frame_makes_the_encoder_send_one(pair: Pair) -> None
     await wait_until(lambda: key_frames(sending) > keys, 'the key frame recorded', TIMEOUT)
     await asyncio.wait_for(sending.transformer.generateKeyFrame(), TIMEOUT)
 
-    with pytest.raises(webrtc.NotFoundError):
+    with pytest.raises(webrtc.NotFoundError, match="The sender has no layer of rid 'foo'"):
         await sending.transformer.generate_key_frame('foo')
     for rid in ('', 'foo-bar', 'foo_bar', '!?', 'a' * 256):
         with pytest.raises(webrtc.NotAllowedError):

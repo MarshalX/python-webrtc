@@ -11,9 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <pybind11/native_enum.h>
 #include <pybind11/stl.h>
 
+#include "../exceptions.h"
 #include "../utils/buffer.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
@@ -23,11 +23,6 @@ namespace python_webrtc {
   RTCRtpScriptTransform::~RTCRtpScriptTransform() = default;
 
   void RTCRtpScriptTransform::Init(pybind11::module &m) {
-    pybind11::native_enum<KeyFrameResult>(m, "_KeyFrameResult", "enum.Enum")
-        .value("requested", KeyFrameResult::kRequested)
-        .value("invalid_state", KeyFrameResult::kInvalidState)
-        .value("not_found", KeyFrameResult::kNotFound)
-        .finalize();
     DefineBinding(
         pybind11::class_<RTCRtpScriptTransform, RtpTransform, Binding, std::shared_ptr<RTCRtpScriptTransform>>(
             m, "RTCRtpScriptTransform"))
@@ -126,18 +121,17 @@ namespace python_webrtc {
     return bridge && bridge->Source().sender && bridge->Source().video;
   }
 
-  RTCRtpScriptTransform::KeyFrameResult RTCRtpScriptTransform::GenerateKeyFrame(const std::optional<std::string> &rid) {
+  bool RTCRtpScriptTransform::GenerateKeyFrame(const std::optional<std::string> &rid) {
     auto bridge = LastBridge();
     if (!bridge || !bridge->Source().sender || !bridge->Source().video || !bridge->Source().generateKeyFrame) {
-      return KeyFrameResult::kInvalidState;
+      throw RTCException(webrtc::RTCErrorType::INVALID_STATE,
+                         "generate_key_frame() is for the transform of a video sender");
     }
     std::vector<std::string> rids;
     if (rid) {
       rids.push_back(*rid);
     }
-    return bridge->Source().generateKeyFrame(rids) == FrameSource::KeyFrameResult::kUnknownRid
-               ? KeyFrameResult::kNotFound
-               : KeyFrameResult::kRequested;
+    return bridge->Source().generateKeyFrame(rids);
   }
 
   bool RTCRtpScriptTransform::SendKeyFrameRequest() {

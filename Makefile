@@ -63,6 +63,8 @@ lint: format-check
 	python3 scripts/ratchet.py
 	python3 scripts/private_names.py
 	$(PUBLIC_API) --check
+	uv run --isolated --no-project --with pytest==9.1.1 python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider \
+		tests/repo_rules/test_api_docs.py
 
 typecheck:
 	$(PYREFLY) check

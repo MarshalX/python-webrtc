@@ -35,8 +35,6 @@ namespace python_webrtc {
     static constexpr const char *kName = "RTCRtpScriptTransform";
     static constexpr size_t kMaxQueuedFrames = 60;
 
-    enum class KeyFrameResult : uint8_t { kRequested, kInvalidState, kNotFound };
-
     ~RTCRtpScriptTransform() override;
 
     RTCRtpScriptTransform(const RTCRtpScriptTransform &) = delete;
@@ -64,7 +62,7 @@ namespace python_webrtc {
 
     bool IsOfVideoSender();
 
-    KeyFrameResult GenerateKeyFrame(const std::optional<std::string> &rid);
+    bool GenerateKeyFrame(const std::optional<std::string> &rid);
 
     bool SendKeyFrameRequest();
 
