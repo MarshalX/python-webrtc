@@ -74,6 +74,20 @@ async def test_remote_connection_closed_fires_error(
     assert channel.ready_state == webrtc.RTCDataChannelState.closed
 
 
+@pytest.mark.asyncio
+async def test_a_channel_closed_before_it_is_observed_fires_close(caller: webrtc.RTCPeerConnection) -> None:
+    """Libwebrtc tells of no change that came before the observer, which is registered after the constructor."""
+    with parked('datachannel.observed') as point:
+        channel = caller.create_data_channel('brief')
+        await point.thread_arrives()
+        closed = wait_for_event(channel, 'close')
+        channel.close()
+        assert channel.ready_state == webrtc.RTCDataChannelState.closing
+
+    _ = await closed
+    assert channel.ready_state == webrtc.RTCDataChannelState.closed
+
+
 races_remote_close = pytest.mark.skipif(
     sys.platform == 'win32', reason="libwebrtc's Windows socket server runs posted tasks after pending socket events"
 )

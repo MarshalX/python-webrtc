@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import time
+from typing import Callable
 
 import pytest
 
@@ -36,7 +37,11 @@ def alive_encoded_frames() -> int:
 
 
 async def failing_call(
-    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection, kind: str = 'video'
+    caller: webrtc.RTCPeerConnection,
+    callee: webrtc.RTCPeerConnection,
+    kind: str = 'video',
+    *,
+    on_error: Callable[[], object] = lambda: None,
 ) -> wrtc.Mailbox:
     """Connects with the wrong decryption key, and returns the mailbox of the loop once an error arrives."""
     encryptor, decryptor = sframe_pair()
@@ -45,6 +50,7 @@ async def failing_call(
     failed = asyncio.get_running_loop().create_future()
 
     def settle_without_keeping_the_event(_event: webrtc.SFrameTransformErrorEvent) -> None:
+        _ = on_error()
         if not failed.done():
             failed.set_result(None)
 
@@ -56,7 +62,8 @@ async def failing_call(
 
 @pytest.mark.asyncio
 async def test_errors_waiting_for_a_blocked_loop_are_limited(pair: Pair) -> None:
-    mailbox = await failing_call(*pair, 'audio')
+    handled: list[None] = []
+    mailbox = await failing_call(*pair, 'audio', on_error=lambda: handled.append(None))
 
     def block_until_full() -> int:
         """Holds the loop until the errors reach the limit and half a second longer, 25 packets."""
@@ -68,7 +75,8 @@ async def test_errors_waiting_for_a_blocked_loop_are_limited(pair: Pair) -> None
     one_taken_by_the_loop = 1
     expected = {MAX_QUEUED_ERRORS, MAX_QUEUED_ERRORS + one_taken_by_the_loop}
     assert block_until_full() in expected
-    await wait_until(lambda: len(mailbox) == 0, 'the errors to be handled')
+    handled_before = len(handled)
+    await wait_until(lambda: len(handled) >= handled_before + MAX_QUEUED_ERRORS, 'the errors to be handled')
     assert block_until_full() in expected
 
 

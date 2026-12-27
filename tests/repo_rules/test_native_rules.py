@@ -61,7 +61,7 @@ def test_the_gil_is_released_through_gil_release() -> None:
 
 
 def test_no_enum_locks_pybind11_at_exit() -> None:
-    """A native_enum is destroyed at exit under pybind11's lock, which a thread that Python hung there may hold."""
+    """A native_enum locks pybind11 when destroyed at exit, maybe before ``pybind11_locks.cpp`` freed the lock."""
     offending = _lines_matching(r'\bnative_enum\b')
     assert offending == [], 'a pybind11::native_enum is bound:\n' + '\n'.join(offending)
 

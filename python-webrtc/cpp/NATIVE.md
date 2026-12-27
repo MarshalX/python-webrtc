@@ -88,6 +88,9 @@ constructors.
 - At exit, `StopAtExit` blocks new entries (waits, bounded, for one in progress) and leaks queued destructors.
   Before 3.14, a detached thread that would take the GIL back waits for the process to end instead (`gil_release`),
   and so does one that Python ends inside a native frame on Linux (`forced_unwind.cpp`).
+- On free-threaded builds, a thread waiting for a lock of pybind11 may be given it and then be hung by Python at exit,
+  owning it for good. So the first class or instance of pybind11 destroyed at exit, when no other thread runs Python,
+  makes the locks anew (`pybind11_locks.cpp`). A `pybind11::native_enum` would be destroyed past it, so none is bound.
 - After a fork, the child restarts the thread, leaks the parent's queued work, never destroys pre-fork objects
   (`Destroy` takes a generation) and remakes the registries (`ForkLocal`), which a parent thread may have held locked.
   Python starts over too: the module locks are renewed, the parent's loop states are left alone, and its connections,
@@ -154,8 +157,7 @@ One direction: Python → C++ → libwebrtc.
 - Raw pointers never own: they point to libwebrtc observers and callbacks, or into C APIs. A raw pointer libwebrtc
   hands over to own (`OnSuccess(SessionDescriptionInterface *)`) goes into a `std::unique_ptr` right away.
 - A libwebrtc enum is a `StrEnum` (`enums/enums.h`). Every file that binds one includes that header: without it pybind11
-  silently uses its own caster. No enum is a `pybind11::native_enum`: at exit its destructor takes pybind11's lock, which
-  on free-threaded builds a thread that Python hung may hold for good.
+  silently uses its own caster. No enum is a `pybind11::native_enum`, see `pybind11_locks.cpp` below.
 - An event's arguments are native values copied or moved at `Emit`; they're converted to Python on the loop thread.
 - Registries and the Dispatcher are leaked on purpose (`static auto *x = new ...`, `ForkLocal`): native threads can
   outlive static destructors at exit.

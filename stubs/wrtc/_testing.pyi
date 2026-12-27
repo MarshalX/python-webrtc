@@ -56,6 +56,10 @@ def sframe_skip_counters(transform: SFrameTransform, next: typing.SupportsInt | 
     ...
 def abandoned_sibling_sockets() -> int:
     ...
+def hold_pybind11_locks() -> None:
+    """
+    Takes the locks of pybind11 for good, as a thread that Python hung at exit may.
+    """
 def alive_counts() -> dict[str, int]:
     ...
 def announce_data_channel(connection: RTCPeerConnection, label: str, priority: typing.SupportsInt | typing.SupportsIndex) -> None:

@@ -18,6 +18,7 @@
 #include "utils/dispatcher.h"
 #include "utils/libwebrtc_thread.h"
 #include "utils/mailbox.h"
+#include "utils/pybind11_locks.h"
 
 namespace py = pybind11;
 
@@ -48,4 +49,5 @@ PYBIND11_MODULE(wrtc, m, pybind11::mod_gil_not_used()) {
   python_webrtc::bindTransforms(m);
   python_webrtc::OpenH264::Init(m);
   python_webrtc::Testing::Init(m);
+  python_webrtc::pybind11_locks::FreeAtExit();
 }

@@ -22,6 +22,7 @@
 #include "utils/native_object.h"
 #include "utils/network_socket_server.h"
 #include "utils/parking.h"
+#include "utils/pybind11_locks.h"
 #include "utils/task_queue_factory.h"
 
 #include <atomic>
@@ -236,6 +237,8 @@ namespace python_webrtc {
       testing.def("release", &Parking::Release, pybind11::arg("name"), "Lets the threads parked at a point go on.");
       testing.def("parked", &Parking::Parked, nogil(), pybind11::arg("name"), pybind11::arg("timeout"),
                   "Whether a thread is parked at a point, waiting up to the timeout (in seconds) for one.");
+      testing.def("hold_pybind11_locks", &pybind11_locks::HoldForGood,
+                  "Takes the locks of pybind11 for good, as a thread that Python hung at exit may.");
       testing.def("alive_counts", &AliveCounts, nogil(),
                   "The objects alive of every NativeObject type by its name, in key order, zeros included.");
 

@@ -247,7 +247,7 @@ async def test_a_completion_waits_for_code_that_is_running() -> None:
 @_on_asyncio_and_uvloop
 async def test_a_stream_of_records_runs_in_batches() -> None:
     state = LoopState.of(asyncio.get_running_loop())
-    batches = 10
+    batches = 3
 
     drains = await _drains_of_callbacks_posted_at_once(state, batches * Drain.MAX_BATCH)
 

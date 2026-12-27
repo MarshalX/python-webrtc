@@ -102,7 +102,7 @@ def test_pairs_on_a_loop_per_thread_connect_and_leave_nothing_alive() -> None:
 
 
 def test_handlers_added_on_two_loops_do_not_outlive_a_close_by_a_third_thread() -> None:
-    """Handlers churn on one loop during close; the other loop is refused while that one uses the connection."""
+    """Handlers churn on one loop during close; the other loop is refused until the connection is closed."""
     pc = webrtc.RTCPeerConnection()
     events = cast('NamedEvents', pc)
     started = threading.Barrier(3)
@@ -115,7 +115,9 @@ def test_handlers_added_on_two_loops_do_not_outlive_a_close_by_a_third_thread() 
         for _ in range(ROUNDS):
             with contextlib.suppress(webrtc.InvalidStateError):
                 events.on(name, handler)
-                assert name in pc.event_names()
+                registered = name in pc.event_names()
+                taken_over_after_the_close = pc.signaling_state == webrtc.RTCSignalingState.closed
+                assert registered or taken_over_after_the_close
                 events.off(name, handler)
             await asyncio.sleep(0)
 

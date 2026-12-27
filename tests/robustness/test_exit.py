@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import functools
 import itertools
@@ -83,6 +84,16 @@ def test_the_exit_does_not_hang_while_operations_are_pending(_attempt: int) -> N
         _start(functools.partial(spin, itertools.count(thread, 4)))
     time.sleep(0.3)
     _kept_until_finalization.append(pc)
+
+
+@isolated(timeout=seconds(30))
+def test_the_exit_does_not_wait_for_a_pybind11_lock_of_a_hung_thread() -> None:
+    """A free-threaded Python may give a lock to a waiting thread that it never lets run again."""
+    pc = webrtc.RTCPeerConnection()
+    _kept_until_finalization.append((pc, pc.create_data_channel('exit')))
+
+    atexit._run_exitfuncs()
+    _ = atexit.register(wrtc._testing.hold_pybind11_locks)
 
 
 class _WakesAThreadWhenFinalized:

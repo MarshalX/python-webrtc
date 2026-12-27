@@ -26,24 +26,16 @@ namespace python_webrtc {
     _surfacedState.Show(DataState::kConnecting);
     // race: posted to come after the datachannel event of an announced channel, emitted on the signaling thread
     _factory->signalingThread()->PostTask(Guard([this]() {
+      Parking::StopHereIfHeld("datachannel.observed");
       registry().SetObserver(_channel.get(), this);
       // race: the channel changes state on this thread, so no change is missed between the read and registering
       _factory->workerThread()->PostTask(Guard([this]() {
-        DataState state{};
-        {
-          const std::scoped_lock lock(_closeMutex);
-          state = _channel->state();
-          SetStateLocked(state);
-          if (state != DataState::kOpen && state != DataState::kConnecting) {
-            _surfacedState.Show(state);
-          }
+        if (_channel->state() == DataState::kOpen) {
+          OnStateChange();
         }
-        if (state == DataState::kOpen) {
-          _surfacedState.KeepShowing(IsBound(), DataState::kConnecting);
-          Emit("open", state);
-        }
-        // libwebrtc: registering delivers the messages received meanwhile, so the open event goes first
+        // libwebrtc: registering delivers the messages received meanwhile: after the open event, before the close one
         _channel->RegisterObserver(this);
+        OnStateChange();
       }));
     }));
   }
