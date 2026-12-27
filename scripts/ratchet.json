@@ -10,7 +10,7 @@
     "python-webrtc/python/webrtc/models/rtc_stats.py": 498,
     "python-webrtc/python/webrtc/pipecat/connection.py": 438,
     "tests/aiortc/test_media.py": 643,
-    "tests/pipecat/test_connection.py": 594,
+    "tests/pipecat/test_connection.py": 584,
     "tests/pipecat/test_transport.py": 674
   },
   "class": {

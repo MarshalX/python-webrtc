@@ -30,6 +30,7 @@ namespace python_webrtc {
       registry().SetObserver(_channel.get(), this);
       // race: the channel changes state on this thread, so no change is missed between the read and registering
       _factory->workerThread()->PostTask(Guard([this]() {
+        AssertRunsOn(_factory->workerThread());
         if (_channel->state() == DataState::kOpen) {
           OnStateChange();
         }

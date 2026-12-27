@@ -5,7 +5,7 @@
 #  that can be found in the LICENSE.md file in the root of the project.
 #
 
-"""How long a client that pinged may stay disconnected before the connection closes."""
+"""How long a client that pinged may stay disconnected before the connection closes, and closing while it waits."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from tests.helpers.timing import seconds
 from tests.helpers.udp_relay import UdpRelay
 from tests.helpers.waiting import wait_until
 from tests.pipecat._client import BrowserClient, connect_through
+from tests.pipecat._stun import stun_server
 from webrtc.pipecat.connection import SmallWebRTCConnection
 
 if TYPE_CHECKING:
@@ -90,3 +91,22 @@ async def test_a_disconnected_client_does_not_time_out_while_its_offer_waits() -
 
         await answering
         assert running_timeout(connection) is not timeout
+
+
+@pytest.mark.asyncio
+async def test_closing_ends_the_wait_for_candidates() -> None:
+    async with stun_server(silent=True) as silent:
+        connection = SmallWebRTCConnection([silent.url], ice_gathering_timeout_secs=seconds(30))
+        client = BrowserClient()
+        try:
+            offer = await client.offer()
+            not_waited_for = connection._answer_may_be_ready
+            answering = asyncio.ensure_future(connection.initialize(sdp=offer['sdp'], type=offer['type']))
+            await wait_until(lambda: connection._answer_may_be_ready is not not_waited_for, 'the answer to wait')
+
+            await connection.disconnect()
+
+            await asyncio.wait_for(answering, connection.ice_gathering_timeout_secs / 2)
+        finally:
+            client.close()
+            await connection.disconnect()

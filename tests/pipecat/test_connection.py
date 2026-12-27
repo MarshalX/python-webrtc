@@ -604,20 +604,6 @@ async def test_a_stun_server_mapping_to_the_own_address_adds_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_closing_ends_the_wait_for_candidates() -> None:
-    async with stun_server(silent=True) as silent:
-        connection = SmallWebRTCConnection([silent.url], ice_gathering_timeout_secs=seconds(30))
-        client = BrowserClient()
-        async with closing(connection, client):
-            answering = asyncio.ensure_future(answer_offer(connection, client))
-            await wait_until(lambda: connection.pc.local_description is not None, 'the answer to wait')
-
-            await connection.disconnect()
-
-            _ = await asyncio.wait_for(answering, connection.ice_gathering_timeout_secs / 2)
-
-
-@pytest.mark.asyncio
 async def test_an_ice_restart_is_answered_with_candidates() -> None:
     connection = SmallWebRTCConnection()
     client = BrowserClient()
