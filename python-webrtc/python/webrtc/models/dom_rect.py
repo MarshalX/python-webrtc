@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
 
 from webrtc.utils.dictionary import Dictionary
 
@@ -104,9 +103,9 @@ class DOMRectReadOnly:
         }
 
     #: Alias for :meth:`from_rect`
-    fromRect: ClassVar = from_rect
+    fromRect = from_rect  # ruff: ignore[implicit-class-var-in-dataclass]
     #: Alias for :meth:`to_json`
-    toJSON: ClassVar = to_json
+    toJSON = to_json  # ruff: ignore[implicit-class-var-in-dataclass]
 
 
 @dataclass

@@ -74,7 +74,7 @@ class VideoColorSpace:
     #: Alias for :attr:`full_range`
     fullRange: ClassVar[Alias[bool | None]] = alias('full_range')
     #: Alias for :meth:`to_json`
-    toJSON: ClassVar = to_json
+    toJSON = to_json  # ruff: ignore[implicit-class-var-in-dataclass]
 
 
 @dataclass

@@ -146,7 +146,7 @@ class RTCIceGatherOptions(Dictionary):
     gather_policy: RTCIceTransportPolicy | RTCIceTransportPolicyValue = RTCIceTransportPolicy.all
     ice_servers: list[RTCIceServer] | None = None
 
-    _nested_types: ClassVar = {'ice_servers': RTCIceServer}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'ice_servers': RTCIceServer}
 
     #: Alias for :attr:`gather_policy`
     gatherPolicy: ClassVar[Alias[RTCIceTransportPolicy | RTCIceTransportPolicyValue]] = alias('gather_policy')
@@ -202,7 +202,7 @@ class RTCConfiguration(Dictionary):
         RTCRtpHeaderEncryptionPolicy.negotiate
     )
 
-    _nested_types: ClassVar = {'ice_servers': RTCIceServer}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'ice_servers': RTCIceServer}
 
     def _to_native(self) -> wrtc.ConfigurationInit:
         native = wrtc.ConfigurationInit()

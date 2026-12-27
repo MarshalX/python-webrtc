@@ -48,7 +48,7 @@ class RTCRtpTransceiverInit(Dictionary):
     streams: list[webrtc.MediaStream] = field(default_factory=list)
     send_encodings: list[RTCRtpEncodingParameters] = field(default_factory=list)
 
-    _nested_types: ClassVar = {'send_encodings': RTCRtpEncodingParameters}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'send_encodings': RTCRtpEncodingParameters}
 
     def __post_init__(self) -> None:
         self.direction = RTCRtpTransceiverDirection(self.direction)

@@ -139,7 +139,7 @@ class RTCEncodedVideoFrameOptions(Dictionary):
 
     metadata: RTCEncodedVideoFrameMetadata | None = None
 
-    _nested_types: ClassVar = {'metadata': RTCEncodedVideoFrameMetadata}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'metadata': RTCEncodedVideoFrameMetadata}
 
 
 @dataclass
@@ -155,7 +155,7 @@ class RTCEncodedAudioFrameOptions(Dictionary):
 
     metadata: RTCEncodedAudioFrameMetadata | None = None
 
-    _nested_types: ClassVar = {'metadata': RTCEncodedAudioFrameMetadata}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'metadata': RTCEncodedAudioFrameMetadata}
 
 
 _T = TypeVar('_T')

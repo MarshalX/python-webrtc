@@ -109,7 +109,7 @@ class VideoFrameBufferInit(Dictionary):
     metadata: VideoFrameMetadata | None = None
     transfer: list[Buffer] = field(default_factory=list)
 
-    _nested_types: ClassVar = {
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
         'layout': PlaneLayout,
         'visible_rect': DOMRectInit,
         'color_space': VideoColorSpaceInit,
@@ -166,7 +166,7 @@ class VideoFrameInit(Dictionary):
     display_height: int | None = None
     metadata: VideoFrameMetadata | None = None
 
-    _nested_types: ClassVar = {'visible_rect': DOMRectInit, 'metadata': VideoFrameMetadata}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'visible_rect': DOMRectInit, 'metadata': VideoFrameMetadata}
 
     #: Alias for :attr:`visible_rect`
     visibleRect: ClassVar[Alias[DOMRectInit | DOMRectReadOnly | None]] = alias('visible_rect')
@@ -198,7 +198,7 @@ class VideoFrameCopyToOptions(Dictionary):
     format: VideoPixelFormat | VideoPixelFormatValue | None = None
     color_space: PredefinedColorSpace | PredefinedColorSpaceValue | None = None
 
-    _nested_types: ClassVar = {'rect': DOMRectInit, 'layout': PlaneLayout}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'rect': DOMRectInit, 'layout': PlaneLayout}
 
     #: Alias for :attr:`color_space`
     colorSpace: ClassVar[Alias[PredefinedColorSpace | PredefinedColorSpaceValue | None]] = alias('color_space')

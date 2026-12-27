@@ -416,7 +416,7 @@ class MediaTrackConstraintSet(Dictionary):
     background_blur: ConstrainBoolean | None = None
     voice_isolation: ConstrainBoolean | None = None
 
-    _nested_types: ClassVar = {
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
         'width': ConstrainULongRange,
         'height': ConstrainULongRange,
         'aspect_ratio': ConstrainDoubleRange,
@@ -483,7 +483,10 @@ class MediaTrackConstraints(MediaTrackConstraintSet):
 
     advanced: list[MediaTrackConstraintSet] | None = None
 
-    _nested_types: ClassVar = {**MediaTrackConstraintSet._nested_types, 'advanced': MediaTrackConstraintSet}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
+        **MediaTrackConstraintSet._nested_types,
+        'advanced': MediaTrackConstraintSet,
+    }
 
 
 @dataclass
@@ -502,4 +505,7 @@ class MediaStreamConstraints(Dictionary):
     video: bool | MediaTrackConstraints = False
     audio: bool | MediaTrackConstraints = False
 
-    _nested_types: ClassVar = {'video': MediaTrackConstraints, 'audio': MediaTrackConstraints}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
+        'video': MediaTrackConstraints,
+        'audio': MediaTrackConstraints,
+    }

@@ -34,6 +34,13 @@ if TYPE_CHECKING:
 SAMPLES = b'\1\0\2\0'
 TIMEOUT = 30
 
+pytestmark = pytest.mark.usefixtures('instruction_events_on_python_3_12')
+
+
+@pytest.fixture(scope='module')
+def instruction_events_on_python_3_12() -> None:
+    sys._getframe().f_trace_opcodes = True
+
 
 def _attribute_cleared_after_each_read(name: str) -> property:
     def read(owner: object) -> object:

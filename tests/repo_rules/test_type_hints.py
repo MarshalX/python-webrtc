@@ -67,3 +67,14 @@ def test_annotations_resolve() -> None:
     known = ANNOTATED_WITH_TYPING_ONLY_IMPORTS.read_text(encoding='UTF-8').splitlines()
 
     assert sorted(name for name, annotated in _annotated() if not _resolves(annotated)) == known
+
+
+def _annotations(cls: type) -> dict[str, object]:
+    annotations: dict[str, object] = getattr(cls, '__annotations__', {})
+    return annotations
+
+
+def test_class_variables_have_a_type() -> None:
+    classes = [cls for _, cls in _annotated() if inspect.isclass(cls)]
+
+    assert [cls.__name__ for cls in classes if 'ClassVar' in _annotations(cls).values()] == []

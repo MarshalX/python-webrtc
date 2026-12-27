@@ -637,7 +637,7 @@ class RTCOutboundRtpStreamStats(RTCSentRtpStreamStats):
     scalability_mode: str | None = None
     packets_sent_with_ect1: int | None = None
 
-    _enums: ClassVar = {'quality_limitation_reason': RTCQualityLimitationReason}
+    _enums: ClassVar[dict[str, type[enum.Enum]]] = {'quality_limitation_reason': RTCQualityLimitationReason}
 
     #: Alias for :attr:`media_source_id`
     mediaSourceId: ClassVar[Alias[str | None]] = alias('media_source_id')
@@ -915,7 +915,7 @@ class RTCDataChannelStats(RTCStats):
     messages_received: int | None = None
     bytes_received: int | None = None
 
-    _enums: ClassVar = {'state': RTCDataChannelState}
+    _enums: ClassVar[dict[str, type[enum.Enum]]] = {'state': RTCDataChannelState}
 
     #: Alias for :attr:`data_channel_identifier`
     dataChannelIdentifier: ClassVar[Alias[int | None]] = alias('data_channel_identifier')
@@ -982,7 +982,7 @@ class RTCTransportStats(RTCStats):
     ccfb_messages_sent: int | None = None
     ccfb_messages_received: int | None = None
 
-    _enums: ClassVar = {
+    _enums: ClassVar[dict[str, type[enum.Enum]]] = {
         'ice_role': RTCIceRole,
         'dtls_state': RTCDtlsTransportState,
         'ice_state': RTCIceTransportState,
@@ -1071,7 +1071,7 @@ class RTCIceCandidateStats(RTCStats):
     username_fragment: str | None = None
     tcp_type: RTCIceTcpCandidateType | str | None = None
 
-    _enums: ClassVar = {
+    _enums: ClassVar[dict[str, type[enum.Enum]]] = {
         'candidate_type': RTCIceCandidateType,
         'relay_protocol': RTCIceServerTransportProtocol,
         'tcp_type': RTCIceTcpCandidateType,
@@ -1167,7 +1167,7 @@ class RTCIceCandidatePairStats(RTCStats):
     packets_discarded_on_send: int | None = None
     bytes_discarded_on_send: int | None = None
 
-    _enums: ClassVar = {'state': RTCStatsIceCandidatePairState}
+    _enums: ClassVar[dict[str, type[enum.Enum]]] = {'state': RTCStatsIceCandidatePairState}
 
     #: Alias for :attr:`transport_id`
     transportId: ClassVar[Alias[str]] = alias('transport_id')

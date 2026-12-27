@@ -129,12 +129,12 @@ webrtc.DOMRectReadOnly.__eq__: def(self, other)
 webrtc.DOMRectReadOnly.__hash__: def(self)
 webrtc.DOMRectReadOnly.__init__: def(self, x: 'float' = 0, y: 'float' = 0, width: 'float' = 0, height: 'float' = 0) -> None
 webrtc.DOMRectReadOnly.bottom: property -> float
-webrtc.DOMRectReadOnly.fromRect: ClassVar
+webrtc.DOMRectReadOnly.fromRect: classmethod(cls, other: 'DOMRectInit | DOMRectReadOnly | None' = None) -> 'DOMRectReadOnly'
 webrtc.DOMRectReadOnly.from_rect: classmethod(cls, other: 'DOMRectInit | DOMRectReadOnly | None' = None) -> 'DOMRectReadOnly'
 webrtc.DOMRectReadOnly.height: float
 webrtc.DOMRectReadOnly.left: property -> float
 webrtc.DOMRectReadOnly.right: property -> float
-webrtc.DOMRectReadOnly.toJSON: ClassVar
+webrtc.DOMRectReadOnly.toJSON: def(self) -> 'dict[str, float]'
 webrtc.DOMRectReadOnly.to_json: def(self) -> 'dict[str, float]'
 webrtc.DOMRectReadOnly.top: property -> float
 webrtc.DOMRectReadOnly.width: float
@@ -818,8 +818,8 @@ webrtc.RTCIceCandidate.foundation: property -> str | None
 webrtc.RTCIceCandidate.port: property -> int | None
 webrtc.RTCIceCandidate.priority: property -> int | None
 webrtc.RTCIceCandidate.protocol: property -> RTCIceProtocol | None
-webrtc.RTCIceCandidate.relatedAddress: ClassVar
-webrtc.RTCIceCandidate.relatedPort: ClassVar
+webrtc.RTCIceCandidate.relatedAddress: ClassVar[Alias[str | None]]
+webrtc.RTCIceCandidate.relatedPort: ClassVar[Alias[int | None]]
 webrtc.RTCIceCandidate.related_address: property -> str | None
 webrtc.RTCIceCandidate.related_port: property -> int | None
 webrtc.RTCIceCandidate.relayProtocol: ClassVar[Alias[RTCIceServerTransportProtocol | None]]
@@ -828,9 +828,9 @@ webrtc.RTCIceCandidate.sdpMLineIndex: ClassVar[Alias[int | None]]
 webrtc.RTCIceCandidate.sdpMid: ClassVar[Alias[str | None]]
 webrtc.RTCIceCandidate.sdp_m_line_index: int | None
 webrtc.RTCIceCandidate.sdp_mid: str | None
-webrtc.RTCIceCandidate.tcpType: ClassVar
+webrtc.RTCIceCandidate.tcpType: ClassVar[Alias[RTCIceTcpCandidateType | None]]
 webrtc.RTCIceCandidate.tcp_type: property -> RTCIceTcpCandidateType | None
-webrtc.RTCIceCandidate.toJSON: ClassVar
+webrtc.RTCIceCandidate.toJSON: def(self) -> 'dict[str, str | int | None]'
 webrtc.RTCIceCandidate.to_json: def(self) -> 'dict[str, str | int | None]'
 webrtc.RTCIceCandidate.type: property -> RTCIceCandidateType | None
 webrtc.RTCIceCandidate.url: str | None
@@ -1922,7 +1922,7 @@ webrtc.VideoColorSpace.fullRange: ClassVar[Alias[bool | None]]
 webrtc.VideoColorSpace.full_range: bool | None
 webrtc.VideoColorSpace.matrix: VideoMatrixCoefficients | VideoMatrixCoefficientsValue | None
 webrtc.VideoColorSpace.primaries: VideoColorPrimaries | VideoColorPrimariesValue | None
-webrtc.VideoColorSpace.toJSON: ClassVar
+webrtc.VideoColorSpace.toJSON: def(self) -> 'dict[str, str | bool | None]'
 webrtc.VideoColorSpace.to_json: def(self) -> 'dict[str, str | bool | None]'
 webrtc.VideoColorSpace.transfer: VideoTransferCharacteristics | VideoTransferCharacteristicsValue | None
 webrtc.VideoColorSpaceInit: class(Dictionary)

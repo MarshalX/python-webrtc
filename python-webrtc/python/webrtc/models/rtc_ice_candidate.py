@@ -387,10 +387,10 @@ class RTCIceCandidate:
     #: Alias for :attr:`relay_protocol`
     relayProtocol: ClassVar[Alias[RTCIceServerTransportProtocol | None]] = alias('relay_protocol')
     #: Alias for :attr:`tcp_type`
-    tcpType: ClassVar = tcp_type
+    tcpType: ClassVar[Alias[RTCIceTcpCandidateType | None]] = alias('tcp_type')
     #: Alias for :attr:`related_address`
-    relatedAddress: ClassVar = related_address
+    relatedAddress: ClassVar[Alias[str | None]] = alias('related_address')
     #: Alias for :attr:`related_port`
-    relatedPort: ClassVar = related_port
+    relatedPort: ClassVar[Alias[int | None]] = alias('related_port')
     #: Alias for :attr:`to_json`
-    toJSON: ClassVar = to_json
+    toJSON = to_json  # ruff: ignore[implicit-class-var-in-dataclass]

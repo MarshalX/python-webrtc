@@ -95,7 +95,7 @@ class RsaHashedKeyGenParams(Algorithm):
     public_exponent: bytes
     hash: str | Algorithm
 
-    _nested_types: ClassVar = {'hash': Algorithm}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'hash': Algorithm}
 
     def __init__(
         self,

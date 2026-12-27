@@ -279,7 +279,7 @@ class RTCRtpEncodingParameters(RTCRtpCodingParameters):
     adaptive_ptime: bool = False
     codec: RTCRtpCodec | None = None
 
-    _nested_types: ClassVar = {'codec': RTCRtpCodec}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'codec': RTCRtpCodec}
 
     @classmethod
     def _from_native(cls, native: wrtc.RtpEncodingParameters) -> RTCRtpEncodingParameters:
@@ -361,7 +361,7 @@ class RTCRtpParameters(Dictionary):
     rtcp: RTCRtcpParameters
     codecs: list[RTCRtpCodecParameters]
 
-    _nested_types: ClassVar = {
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
         'codecs': RTCRtpCodecParameters,
         'header_extensions': RTCRtpHeaderExtensionParameters,
         'rtcp': RTCRtcpParameters,
@@ -415,7 +415,7 @@ class RTCRtpSendParameters(RTCRtpParameters):
     encodings: list[RTCRtpEncodingParameters]
     degradation_preference: RTCDegradationPreference | RTCDegradationPreferenceValue | None = None
 
-    _nested_types: ClassVar = {
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
         'encodings': RTCRtpEncodingParameters,
         'codecs': RTCRtpCodecParameters,
         'header_extensions': RTCRtpHeaderExtensionParameters,
@@ -475,7 +475,10 @@ class RTCRtpCapabilities(Dictionary):
     codecs: list[RTCRtpCodec]
     header_extensions: list[RTCRtpHeaderExtensionCapability]
 
-    _nested_types: ClassVar = {'codecs': RTCRtpCodec, 'header_extensions': RTCRtpHeaderExtensionCapability}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
+        'codecs': RTCRtpCodec,
+        'header_extensions': RTCRtpHeaderExtensionCapability,
+    }
 
     @classmethod
     def _from_native(cls, native: wrtc.RtpCapabilities) -> RTCRtpCapabilities:
@@ -521,7 +524,7 @@ class RTCSetParameterOptions(Dictionary):
 
     encoding_options: list[RTCEncodingOptions] = field(default_factory=list)
 
-    _nested_types: ClassVar = {'encoding_options': RTCEncodingOptions}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'encoding_options': RTCEncodingOptions}
 
     #: Alias for :attr:`encoding_options`
     encodingOptions: ClassVar[Alias[list[RTCEncodingOptions]]] = alias('encoding_options')
