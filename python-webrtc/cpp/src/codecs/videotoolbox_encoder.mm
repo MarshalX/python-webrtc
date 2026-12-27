@@ -83,6 +83,22 @@ namespace {
     return CFDictionaryContainsKey(attachment, kCMSampleAttachmentKey_NotSync) == 0;
   }
 
+  bool IsSoftwareEncoder(VTCompressionSessionRef session) {
+#if TARGET_OS_OSX
+    CFBooleanRef hardware = nullptr;
+    const OSStatus status =
+        VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, nullptr,
+                              static_cast<void *>(&hardware));
+    const bool software = status != noErr || hardware != kCFBooleanTrue;
+    if (hardware != nullptr) {
+      CFRelease(hardware);
+    }
+    return software;
+#else
+    return false;
+#endif
+  }
+
   class VideoToolboxEncoder : public webrtc::VideoEncoder {
   public:
     explicit VideoToolboxEncoder(const webrtc::SdpVideoFormat &format)
@@ -142,9 +158,9 @@ namespace {
                                        .rotation = frame.rotation(),
                                        .width = _width,
                                        .height = _height};
-        const OSStatus status = VTCompressionSessionEncodeFrame(
-            _session, pixelBuffer, CMTimeMake(frame.timestamp_us(), kMicrosecondsPerSecond), kCMTimeInvalid,
-            (__bridge CFDictionaryRef)options, info, nullptr);
+        const CMTime timestamp = CMTimeMake(frame.timestamp_us(), kMicrosecondsPerSecond);
+        const OSStatus status = VTCompressionSessionEncodeFrame(_session, pixelBuffer, timestamp, kCMTimeInvalid,
+                                                                (__bridge CFDictionaryRef)options, info, nullptr);
         CVPixelBufferRelease(pixelBuffer);
 
         // os: sleep invalidates the session
@@ -154,7 +170,13 @@ namespace {
           DestroySession();
           return CreateSession() ? WEBRTC_VIDEO_CODEC_NO_OUTPUT : WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
         }
-        return status == noErr ? WEBRTC_VIDEO_CODEC_OK : WEBRTC_VIDEO_CODEC_ERROR;
+        if (status != noErr) {
+          return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+        if (_holdsFramesBack) {
+          VTCompressionSessionCompleteFrames(_session, timestamp);
+        }
+        return WEBRTC_VIDEO_CODEC_OK;
       }
     }
 
@@ -215,6 +237,7 @@ namespace {
         // NOLINTNEXTLINE(readability-redundant-parentheses): @() boxes the constant
         SetProperty(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, @(kMaxKeyFrameIntervalSeconds));
         ApplyRates();
+        _holdsFramesBack = IsSoftwareEncoder(_session);
         return true;
       }
     }
@@ -360,6 +383,7 @@ namespace {
     int _width = 0;
     int _height = 0;
     bool _screenshare = false;
+    bool _holdsFramesBack = false;
     uint32_t _bitrate = 0;
     double _framerate = 0;
     std::atomic<bool> _acceptedFrameFailed = false;

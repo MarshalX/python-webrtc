@@ -258,3 +258,28 @@ async def test_sends_above_the_offered_level(
     assert outbound is not None
     assert outbound.encoder_implementation == 'VideoToolbox'
     assert (outbound.frame_width, outbound.frame_height) == (width, height)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('profile', ['42e01f', '640c1f', '64001f'])
+async def test_an_encoder_without_hardware_sends_each_frame_at_once(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection, profile: str
+) -> None:
+    stream = await webrtc.media_devices.get_user_media(webrtc.MediaStreamConstraints(video=True))
+    (track,) = stream.get_tracks()
+    _negotiate_only_h264_of(caller, caller.add_track(track), profile)
+    await connect(caller, callee)
+    seconds_per_frame: list[float] = []
+
+    async def thirty_frames_encoded() -> bool:
+        stats = await _outbound(caller)
+        if stats is None or stats.total_encode_time is None or stats.frames_encoded is None:
+            return False
+        if stats.frames_encoded < 30:
+            return False
+        seconds_per_frame.append(stats.total_encode_time / stats.frames_encoded)
+        return True
+
+    await wait_until(thirty_frames_encoded, 'thirty encoded frames', seconds(20))
+
+    assert seconds_per_frame[0] < seconds(0.25)

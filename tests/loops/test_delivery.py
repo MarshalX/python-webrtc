@@ -249,9 +249,11 @@ async def test_a_stream_of_records_runs_in_batches() -> None:
     state = LoopState.of(asyncio.get_running_loop())
     batches = 3
 
-    drains = await _drains_of_callbacks_posted_at_once(state, batches * Drain.MAX_BATCH)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Drain, 'MAX_BATCH', 10)
+        drains = await _drains_of_callbacks_posted_at_once(state, batches * Drain.MAX_BATCH)
 
-    assert drains <= batches + 2
+    assert batches <= drains <= batches + 2
 
 
 @pytest.mark.asyncio
