@@ -9,11 +9,7 @@
 
 from __future__ import annotations
 
-import copy
 import functools
-import json
-import warnings
-from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import MISSING, dataclass, fields
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
@@ -30,21 +26,13 @@ from webrtc.enums import (
     RTCStatsIceCandidatePairState,
     RTCStatsType,
 )
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
+from webrtc.utils.webidl import enum_member_or
 
 if TYPE_CHECKING:
     import enum
-
-    import webrtc
-
-
-def _enum_value(cls: type[enum.Enum], value: object) -> object:
-    """The member of an enum with a value, or the value itself if the native engine reports one the enum lacks."""
-    try:
-        return cls(value)
-    except ValueError:
-        return value
+    from collections.abc import Mapping
 
 
 @dataclass(init=False)
@@ -88,7 +76,7 @@ class RTCStats(Dictionary):
                 msg = f'{cls.__name__} is missing the required member {name!r}'
                 raise TypeError(msg)
             if name in enums and isinstance(value, str):
-                value = _enum_value(enums[name], value)
+                value = enum_member_or(enums[name], value, default=value)
             setattr(self, name, value)
 
 
@@ -100,7 +88,6 @@ class _Layout(NamedTuple):
 
 @functools.cache
 def _layout(cls: type[RTCStats]) -> _Layout:
-    """The members of a stats dictionary and the enums of their values."""
     enums: dict[str, type[enum.Enum]] = {}
     for klass in cls.__mro__:
         own: Mapping[str, type[enum.Enum]] = vars(klass).get('_enums', {})
@@ -1253,116 +1240,3 @@ class RTCCertificateStats(RTCStats):
     base64Certificate: ClassVar[Alias[str]] = alias('base64_certificate')
     #: Alias for :attr:`issuer_certificate_id`
     issuerCertificateId: ClassVar[Alias[str | None]] = alias('issuer_certificate_id')
-
-
-# the dictionary of each type of stats, but media-source, which also depends on the kind
-_DICTIONARIES: Mapping[str, type[RTCStats]] = {
-    'codec': RTCCodecStats,
-    'inbound-rtp': RTCInboundRtpStreamStats,
-    'outbound-rtp': RTCOutboundRtpStreamStats,
-    'remote-inbound-rtp': RTCRemoteInboundRtpStreamStats,
-    'remote-outbound-rtp': RTCRemoteOutboundRtpStreamStats,
-    'media-playout': RTCAudioPlayoutStats,
-    'peer-connection': RTCPeerConnectionStats,
-    'data-channel': RTCDataChannelStats,
-    'transport': RTCTransportStats,
-    'candidate-pair': RTCIceCandidatePairStats,
-    'local-candidate': RTCIceCandidateStats,
-    'remote-candidate': RTCIceCandidateStats,
-    'certificate': RTCCertificateStats,
-}
-_SOURCES: Mapping[object, type[RTCStats]] = {'audio': RTCAudioSourceStats, 'video': RTCVideoSourceStats}
-
-
-def _dictionary(entry: Mapping[str, object]) -> type[RTCStats]:
-    stats_type = entry.get('type')
-    if stats_type == 'media-source':
-        return _SOURCES.get(entry.get('kind'), RTCMediaSourceStats)
-    if not isinstance(stats_type, str):
-        return RTCStats
-    return _DICTIONARIES.get(stats_type, RTCStats)
-
-
-_DOWNGRADED: set[object] = set()
-
-
-def _stats(entry: Mapping[str, object]) -> RTCStats:
-    try:
-        return _dictionary(entry).from_json(entry)
-    except TypeError as error:
-        # libwebrtc lacks a required member of the dictionary: only the members of every stats are left
-        stats_type = entry.get('type')
-        if stats_type not in _DOWNGRADED:
-            _DOWNGRADED.add(stats_type)
-            msg = f'{stats_type!r} stats lack a required member, left as RTCStats: {error}'
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
-        return RTCStats.from_json(entry)
-
-
-def _normalize_entry(entry: dict[str, object], track_ids: Mapping[str, str]) -> None:
-    """Rewrites a native stats entry in place to the values the dictionaries expect."""
-    # libwebrtc serializes microseconds
-    timestamp = entry.get('timestamp')
-    if isinstance(timestamp, (int, float)):
-        entry['timestamp'] = timestamp / 1000
-
-    stats_type = entry.get('type')
-    track_id = entry.get('trackIdentifier')
-    if stats_type == 'inbound-rtp' and isinstance(track_id, str) and track_id in track_ids:
-        entry['trackIdentifier'] = track_ids[track_id]
-
-    # libwebrtc leaves the addresses of candidates it doesn't expose (like peer-reflexive ones) empty
-    if stats_type in {'local-candidate', 'remote-candidate'} and entry.get('address') == '':
-        entry['address'] = None
-
-
-class RTCStatsReport(Mapping[str, RTCStats]):
-    """The stats of a connection, a sender or a receiver, as a read-only mapping of stats ids to stats.
-
-    Each value is the dictionary of its type, like :obj:`webrtc.RTCInboundRtpStreamStats` for ``'inbound-rtp'``.
-    The ``track_identifier`` of inbound RTP stats is the :attr:`webrtc.MediaStreamTrack.id` of the remote track, and
-    the ``address`` of a candidate is :obj:`None` when it isn't exposed, like for peer-reflexive ones.
-
-    See :mdn:`RTCStatsReport`.
-
-    Args:
-        stats (:obj:`dict` of :obj:`str` to :obj:`webrtc.RTCStats`): The stats, by their ids.
-    """
-
-    def __init__(self, stats: Mapping[str, RTCStats]) -> None:
-        self._stats = dict(stats)
-
-    @classmethod
-    def _from_native(cls, report: str, receivers: Iterable[webrtc.RTCRtpReceiver] = ()) -> RTCStatsReport:
-        """The report from its native JSON, with the receivers whose tracks it refers to."""
-        # remote tracks have their own ids, rather than the libwebrtc ones in the stats
-        track_ids = {receiver.track._native_obj._nativeId: receiver.track.id for receiver in receivers}
-        entries: list[dict[str, object]] = json.loads(report if report != '' else '[]')
-        for entry in entries:
-            _normalize_entry(entry, track_ids)
-
-        stats = [_stats(entry) for entry in entries]
-        return cls({entry.id: entry for entry in stats})
-
-    def _copy(self) -> RTCStatsReport:
-        """A copy whose stats, and their dict members, change apart from these: one caller's of a shared report."""
-        copied: dict[str, RTCStats] = {}
-        for stats_id, stats in self._stats.items():
-            duplicate = copy.copy(stats)
-            for name, value in vars(duplicate).items():
-                if isinstance(value, dict):
-                    setattr(duplicate, name, dict(value))
-            copied[stats_id] = duplicate
-        return RTCStatsReport(copied)
-
-    def __getitem__(self, stats_id: str) -> RTCStats:
-        return self._stats[stats_id]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._stats)
-
-    def __len__(self) -> int:
-        return len(self._stats)
-
-    def __repr__(self) -> str:
-        return f'RTCStatsReport({len(self)} stats)'

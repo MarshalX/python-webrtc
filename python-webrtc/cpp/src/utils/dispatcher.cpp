@@ -8,8 +8,10 @@
 #include "dispatcher.h"
 
 #include "../exceptions.h"
+#include "fork.h"
 #include "libwebrtc_thread.h"
 #include "parking.h"
+#include "waitable_lock.h"
 
 #include <chrono>
 #include <cstdio>
@@ -48,8 +50,11 @@ namespace python_webrtc {
     return *dispatcher;
   }
 
-  std::unique_lock<std::mutex> Dispatcher::Locked() {
-    std::unique_lock<std::mutex> lock(_mutex);
+  Dispatcher::ForkAwareLock::ForkAwareLock(Dispatcher &dispatcher) : _lock(dispatcher._mutex) {
+    dispatcher.StartOverIfForked();
+  }
+
+  void Dispatcher::StartOverIfForked() {
     if (_generation != Forks().load()) {
       _generation = Forks().load();
       (void)new std::deque<std::function<void()>>(std::move(_destroys));
@@ -57,12 +62,11 @@ namespace python_webrtc {
       _wakes.clear();
       _started = _running = _entering = false;
       _threads = 0;
-      // they count the parent's waiting thread, which never leaves: not destroyed either, that would wait for it
+      // os: they count the parent's waiting thread, which a destructor would wait for
       new (&_posted) std::condition_variable;
       new (&_idle) std::condition_variable;
       new (&_left) std::condition_variable;
     }
-    return lock;
   }
 
   void Dispatcher::StartLocked() {
@@ -83,7 +87,7 @@ namespace python_webrtc {
 #endif
     auto &dispatcher = Instance();
     {
-      const auto lock = dispatcher.Locked();
+      const ForkAwareLock lock(dispatcher);
       if (generation != Forks().load() || dispatcher._exiting) {
         (void)new std::function<void()>(std::move(destroy));
         return;
@@ -97,7 +101,7 @@ namespace python_webrtc {
   void Dispatcher::Wake(uint64_t mailbox) {
     auto &dispatcher = Instance();
     {
-      const auto lock = dispatcher.Locked();
+      const ForkAwareLock lock(dispatcher);
       if (dispatcher._exiting) {
         return;
       }
@@ -109,10 +113,10 @@ namespace python_webrtc {
 
   void Dispatcher::SetWake(pybind11::function wake) {
     auto &dispatcher = Instance();
-    std::optional<pybind11::function> previous;
+    std::optional<pybind11::function> releasedAfterUnlock;
     {
-      const auto lock = dispatcher.Locked();
-      previous.swap(dispatcher._wake);
+      const ForkAwareLock lock(dispatcher);
+      releasedAfterUnlock.swap(dispatcher._wake);
       dispatcher._wake.emplace(std::move(wake));
 #if PY_VERSION_HEX >= 0x030F0000
       if (dispatcher._view == nullptr) {
@@ -120,23 +124,24 @@ namespace python_webrtc {
       }
 #endif
     }
-    // the previous one is released here, with the GIL and outside the lock
   }
 
   void Dispatcher::StopAtExit() {
     auto &dispatcher = Instance();
     ExitThread() = std::this_thread::get_id();
     {
-      const auto lock = dispatcher.Locked();
+      const ForkAwareLock lock(dispatcher);
       dispatcher._exiting = true;
     }
-    // the wake in progress needs the GIL; bounded since its loop may never let go of it
+    // race: the wake in progress needs the GIL, which its loop may never let go of, so the wait is bounded
     PyThreadState *state = PyEval_SaveThread();
     constexpr auto timeout = std::chrono::seconds(5);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     {
-      std::unique_lock<std::mutex> lock(dispatcher._mutex);
-      (void)dispatcher._left.wait_until(lock, deadline, [&dispatcher]() { return !dispatcher._entering; });
+      WaitableLock lock(dispatcher._mutex);
+      (void)dispatcher._left.wait_until(
+          lock.ToWaitWith(), deadline,
+          [&dispatcher]() RTC_EXCLUSIVE_LOCKS_REQUIRED(dispatcher._mutex) { return !dispatcher._entering; });
     }
 #if PY_VERSION_HEX < 0x030E0000
     while (Entries() > 0 && std::chrono::steady_clock::now() < deadline) {
@@ -148,7 +153,7 @@ namespace python_webrtc {
 
 #if PY_VERSION_HEX < 0x030E0000
   Dispatcher::PythonEntry::PythonEntry() {
-    // counted before the check: StopAtExit sees the entry or the entry sees the exit
+    // race: counted before the check, so StopAtExit sees the entry or the entry sees the exit
     Entries()++;
     // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer): an initializer would check before counting
     _entered = !Instance()._exiting || std::this_thread::get_id() == ExitThread();
@@ -164,15 +169,15 @@ namespace python_webrtc {
   }
 
   void Dispatcher::LockForFork() {
-    Instance()._mutex.lock();
+    QueueMutex().lock();
   }
 
   void Dispatcher::UnlockAfterFork() {
-    Instance()._mutex.unlock();
+    QueueMutex().unlock();
   }
 
   void Dispatcher::UnlockInForkedChild() {
-    // the other threads entering Python, or exiting, stayed in the parent
+    // os: the other threads entering Python, or exiting, stayed in the parent
 #if PY_VERSION_HEX < 0x030E0000
     Entries() = 0;
 #endif
@@ -188,8 +193,8 @@ namespace python_webrtc {
 
   void Dispatcher::Idle() {
     auto &dispatcher = Instance();
-    auto lock = dispatcher.Locked();
-    dispatcher._idle.wait(lock, [&dispatcher]() {
+    ForkAwareLock lock(dispatcher);
+    dispatcher._idle.wait(lock.ToWaitWith(), [&dispatcher]() RTC_EXCLUSIVE_LOCKS_REQUIRED(dispatcher._mutex) {
       return dispatcher._wakes.empty() && dispatcher._destroys.empty() && !dispatcher._running;
     });
   }
@@ -202,8 +207,9 @@ namespace python_webrtc {
       {
         std::function<void()> destroy;
         {
-          std::unique_lock<std::mutex> lock(_mutex);
-          _posted.wait(lock, [this]() { return !_wakes.empty() || !_destroys.empty(); });
+          WaitableLock lock(_mutex);
+          _posted.wait(lock.ToWaitWith(),
+                       [this]() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex) { return !_wakes.empty() || !_destroys.empty(); });
           wakes.swap(_wakes);
           if (!_destroys.empty()) {
             destroy = std::move(_destroys.front());
@@ -231,7 +237,7 @@ namespace python_webrtc {
   }
 
   void Dispatcher::WakeLoops(const std::set<uint64_t> &mailboxes) {
-    Parking::At("dispatcher.wake");
+    Parking::StopHereIfHeld("dispatcher.wake");
     {
       const std::scoped_lock lock(_mutex);
       if (!_wake || _exiting) {
@@ -240,7 +246,7 @@ namespace python_webrtc {
       _entering = true;
     }
     EnterPython([this, &mailboxes]() {
-      // copied under the lock: _set_wake may replace it from a Python thread
+      // race: copied, as _set_wake may replace it from a Python thread
       pybind11::function wake;
       {
         const std::scoped_lock lock(_mutex);
@@ -260,7 +266,7 @@ namespace python_webrtc {
   // NOLINTNEXTLINE(readability-convert-member-functions-to-static): uses _view on 3.15
   void Dispatcher::EnterPython(const std::function<void()> &function) {
 #if PY_VERSION_HEX >= 0x030F0000
-    // PEP 788: fails instead of hanging or ending the thread
+    // cpython: at exit it fails (PEP 788) instead of hanging or ending the thread
     PyThreadStateToken *token = PyThreadState_EnsureFromView(_view);
     if (token == nullptr) {
       return;

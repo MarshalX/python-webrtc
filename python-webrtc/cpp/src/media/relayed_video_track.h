@@ -14,21 +14,21 @@
 
 #include <api/media_stream_interface.h>
 #include <api/scoped_refptr.h>
-#include <api/sequence_checker.h>
 #include <api/video/video_adapter.h>
 #include <api/video/video_frame.h>
 #include <api/video/video_sink_interface.h>
+#include <rtc_base/thread.h>
+#include <rtc_base/thread_annotations.h>
 #include <rtc_base/timestamp_aligner.h>
 
 #include "frame_buffer_pool.h"
 
 namespace python_webrtc {
 
-  // A track with a remote source as its sender sees it: frames restamped on the local clock without their remote NTP
-  // time, since encoders drop frames whose capture time goes back, and adapted to what the encoder wants
+  // libwebrtc: encoders drop a frame whose capture time goes back, as the remote clock may
   class RelayedVideoTrack : public webrtc::VideoTrackInterface {
   public:
-    explicit RelayedVideoTrack(webrtc::scoped_refptr<webrtc::VideoTrackInterface> track);
+    RelayedVideoTrack(webrtc::scoped_refptr<webrtc::VideoTrackInterface> track, webrtc::Thread *workerThread);
 
     ~RelayedVideoTrack() override;
 
@@ -87,9 +87,9 @@ namespace python_webrtc {
     };
 
     const webrtc::scoped_refptr<webrtc::VideoTrackInterface> _track;
-    webrtc::SequenceChecker _worker{webrtc::SequenceChecker::kDetached};
+    webrtc::Thread *const _workerThread;
     std::map<webrtc::VideoSinkInterface<webrtc::VideoFrame> *, std::unique_ptr<Restamper>>
-        _sinks RTC_GUARDED_BY(_worker);
+        _sinks RTC_GUARDED_BY(_workerThread);
   };
 
 } // namespace python_webrtc

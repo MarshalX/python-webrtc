@@ -14,11 +14,11 @@ import os
 import pytest
 
 import webrtc
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 
 @pytest.mark.asyncio
-async def test_blob() -> None:
+async def test_a_blob_is_immutable_bytes_with_a_type() -> None:
     """A Blob is immutable bytes with a type, sliced like a sequence."""
     blob = webrtc.Blob(['héllo', b' ', bytearray(b'world')], webrtc.BlobPropertyBag(type='Text/Plain'))
 
@@ -32,7 +32,7 @@ async def test_blob() -> None:
     assert webrtc.Blob().size == 0
 
 
-def test_endings() -> None:
+def test_native_endings_convert_only_the_line_breaks_of_strings() -> None:
     """Native endings convert the line breaks of string parts only, transparent ones keep them."""
     parts: list[str | bytes] = ['a\r\nb\rc\nd', b'\r\n']
 
@@ -52,7 +52,7 @@ async def test_text_drops_bom() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream() -> None:
+async def test_a_stream_reads_the_bytes_in_chunks() -> None:
     """stream() reads the bytes in chunks, and an empty blob closes at once."""
     data = bytes(range(256)) * 1000
 
@@ -67,7 +67,7 @@ async def test_stream() -> None:
 
 
 @pytest.mark.asyncio
-async def test_text_stream() -> None:
+async def test_a_text_stream_decodes_across_chunks() -> None:
     """textStream() decodes across chunk boundaries."""
     text = 'é' * 100_000
 

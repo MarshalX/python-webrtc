@@ -26,7 +26,7 @@ from benchmarks import markdown
 from benchmarks.figures import Figure
 from benchmarks.markdown import BASELINE
 from benchmarks.runner import DriverError, pair
-from benchmarks.signaling import TIMEOUT, Connection
+from benchmarks.signaling import OPENING_TIMEOUT, Connection
 from benchmarks.stats import median
 
 if TYPE_CHECKING:
@@ -36,9 +36,7 @@ if TYPE_CHECKING:
     from benchmarks.protocol import Hello
     from benchmarks.runner import Driver, Options
 
-#: trickle where both drivers can, or every candidate in the descriptions (once gathering completes)
 Mode = Literal['trickle', 'complete']
-#: the modes and their titles
 MODES: dict[Mode, str] = {'trickle': 'Trickle', 'complete': 'Without trickle'}
 Step = Literal['create', 'offer', 'gathered', 'ice_connected', 'connected', 'dc_open']
 EVENTS: tuple[Step, ...] = ('gathered', 'ice_connected', 'connected', 'dc_open')
@@ -76,8 +74,8 @@ async def _connect(connection: Connection) -> Trial:
     created, offer = await connection.negotiate()
     offerer, caller = connection.offerer, connection.caller
     gathered, ice_connected, connected, dc_open, _ = await asyncio.gather(
-        *(offerer.event(caller, step, TIMEOUT) for step in EVENTS),
-        connection.answerer.event(connection.callee, 'dc_open', TIMEOUT),
+        *(offerer.event(caller, step, OPENING_TIMEOUT) for step in EVENTS),
+        connection.answerer.event(connection.callee, 'dc_open', OPENING_TIMEOUT),
     )
     start = offer['t_start']
 
@@ -115,7 +113,6 @@ async def cold_trial(library: str, log: IO[bytes], *, trickle: bool) -> Trial | 
 async def warm_run(library: str, count: int, log: IO[bytes], *, trickle: bool) -> WarmRun:
     """Connections of one pair of processes after a discarded first one, and what they cost."""
     async with pair(library, log) as (offerer, answerer):
-        # the first connection, and the loop lag until now, are discarded
         await trial(offerer, answerer, trickle=trickle)
         await offerer.probe()
 
@@ -153,8 +150,7 @@ def _every(options: Options) -> list[_Case]:
     return [_Case(library, mode, cold) for library in options.libraries for mode in MODES for cold in colds]
 
 
-def _cases(options: Options) -> list[_Case]:
-    """The selected cases, in a random order."""
+def _selected_in_random_order(options: Options) -> list[_Case]:
     cases = [case for case in _every(options) if options.selects(case.name)]
     random.shuffle(cases)
     return cases
@@ -177,7 +173,7 @@ async def run(options: Options) -> dict[Mode, dict[str, Results]]:
         mode: {library: {'cold': [], 'warm': []} for library in options.libraries} for mode in MODES
     }
 
-    for case in _cases(options):
+    for case in _selected_in_random_order(options):
         options.progress(f'setup: {case.library} {case.name}')
         result = results[case.mode][case.library]
         trickle = case.mode == 'trickle'

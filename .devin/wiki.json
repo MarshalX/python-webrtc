@@ -7,7 +7,7 @@
       "content": "The public API follows the specifications: WebRTC, Media Capture and Streams, WebCodecs (VideoFrame, AudioData), WebRTC Encoded Transform with SFrame, WHATWG Streams and WebRTC Statistics. Describe it in the terms of those specifications and of MDN, with snake_case names (`create_offer`). The camelCase originals (`createOffer`) are aliases. Dictionaries are typed dataclasses, enums compare equal to the strings of the specifications, and handlers are registered with `on`."
     },
     {
-      "content": "Layout: `python-webrtc/python/webrtc` is the Python package (`interfaces`, `models`, `enums.py`, `exceptions.py`, `streams.py`, `utils`, and the `aiortc` compatibility layer). `python-webrtc/cpp/src` is the native extension module `wrtc`, written with pybind11. `docs/source` is the Sphinx documentation published at https://wrtc.marshal.dev. `tests` holds the pytest suite, web-platform-tests, the WebIDL comparison and fuzzing. `benchmarks` and `examples` are at the root."
+      "content": "Layout: `python-webrtc/python/webrtc` is the Python package (`interfaces`, `models`, `enums.py`, `exceptions.py`, `streams`, `runtime`, `utils`, and the `aiortc` compatibility layer). `python-webrtc/cpp/src` is the native extension module `wrtc`, written with pybind11. `docs/source` is the Sphinx documentation published at https://wrtc.marshal.dev. `tests` holds the pytest suite, web-platform-tests, the WebIDL comparison and fuzzing. `benchmarks` and `examples` are at the root."
     },
     {
       "content": "`python-webrtc/cpp/NATIVE.md` is the authoritative description of the native threads, the Dispatcher and mailboxes, ownership and lifetime: native threads never run Python and only post records to the mailbox of an event loop. Benchmark numbers come only from `benchmarks/RESULTS.md`. H.264 isn't compiled into the package: macOS uses VideoToolbox, and elsewhere Cisco's OpenH264 binary is downloaded at runtime on request."
@@ -40,7 +40,7 @@
     {
       "title": "Events",
       "parent": "Python API",
-      "purpose": "The event targets in `webrtc/utils/events.py`: registering handlers with `on` and `once`, coroutine handlers, decorators, and the event objects."
+      "purpose": "The event targets in `webrtc/runtime/event_target.py`: registering handlers with `on` and `once`, coroutine handlers, decorators, and the event objects."
     },
     {
       "title": "Media tracks and transceivers",
@@ -50,7 +50,7 @@
     {
       "title": "Media processing",
       "parent": "Python API",
-      "purpose": "Reading and writing frames: MediaStreamTrackProcessor, VideoTrackGenerator and MediaStreamTrackGenerator, VideoFrame and AudioData, and the streams in `webrtc/streams.py`."
+      "purpose": "Reading and writing frames: MediaStreamTrackProcessor, VideoTrackGenerator and MediaStreamTrackGenerator, VideoFrame and AudioData, and the streams in `webrtc/streams`."
     },
     {
       "title": "Encoded transforms and SFrame",
@@ -60,7 +60,7 @@
     {
       "title": "Stats",
       "parent": "Python API",
-      "purpose": "`get_stats` and the stats dictionaries of WebRTC Statistics in `webrtc/models/rtc_stats.py`."
+      "purpose": "`get_stats` and the stats dictionaries of WebRTC Statistics in `webrtc/models/rtc_stats.py`, and their report in `webrtc/models/rtc_stats_report.py`."
     },
     {
       "title": "Field trials and WARP",
@@ -87,7 +87,7 @@
     {
       "title": "Ownership and lifetime",
       "parent": "Native extension",
-      "purpose": "Who owns native objects and when they are released, as described in the Ownership and Lifetime sections of `python-webrtc/cpp/NATIVE.md` and in `webrtc/utils/lifetime.py`."
+      "purpose": "Who owns native objects and when they are released, as described in the Ownership and Lifetime sections of `python-webrtc/cpp/NATIVE.md` and in `webrtc/runtime/lifetime.py`."
     },
     {
       "title": "Build and release",

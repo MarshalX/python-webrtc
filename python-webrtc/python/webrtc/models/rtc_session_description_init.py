@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import wrtc
 from webrtc.enums import RTCSdpType, RTCSdpTypeValue
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 
 
 @dataclass

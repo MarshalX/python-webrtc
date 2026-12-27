@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from itertools import starmap
 from typing import TYPE_CHECKING
@@ -15,7 +14,8 @@ from typing import TYPE_CHECKING
 from pyee.asyncio import AsyncIOEventEmitter
 
 import wrtc
-from webrtc.aiortc._utils import _ORTC, _datetime, _emitter, _ReadOnly, _sdp_of
+from webrtc.aiortc._sdp_sections import attribute_pattern, sdp_of
+from webrtc.aiortc._utils import ORTC_UNSUPPORTED, datetime_of, new_past_ortc_constructor
 from webrtc.aiortc.rtcicetransport import RTCIceTransport
 
 if TYPE_CHECKING:
@@ -26,9 +26,8 @@ if TYPE_CHECKING:
     import webrtc
     from webrtc.aiortc.rtcpeerconnection import RTCPeerConnection
 
-# attributes are never on the first line, and a newline before them is much faster to find than a line start
-_FINGERPRINT = re.compile(r'\na=fingerprint:(\S+) (\S+)')
-# settable but unused: the engine makes one SHA-256 fingerprint
+_FINGERPRINT = attribute_pattern(r'fingerprint:(\S+) (\S+)')
+#: Has no effect: a certificate has one SHA-256 fingerprint
 X509_DIGEST_ALGORITHMS = {'sha-256': 'SHA256', 'sha-384': 'SHA384', 'sha-512': 'SHA512'}
 
 
@@ -59,7 +58,7 @@ class RTCCertificate:
 
     @property
     def expires(self) -> dt.datetime:
-        return _datetime(self._native.expires)
+        return datetime_of(self._native.expires)
 
     def getFingerprints(self) -> list[RTCDtlsFingerprint]:
         return list(starmap(RTCDtlsFingerprint, self._native.fingerprints()))
@@ -68,19 +67,24 @@ class RTCCertificate:
 class RTCDtlsTransport(AsyncIOEventEmitter):
     _native: webrtc.RTCDtlsTransport
     _pc: RTCPeerConnection
-    _ice: RTCIceTransport | None = None
-    _watched = False
-    state: _ReadOnly[str] = _ReadOnly('_native.state.value')
+    _ice: RTCIceTransport | None
+    _watched: bool
 
     def __init__(self, transport: RTCIceTransport, certificates: list[RTCCertificate]) -> None:  # pyrefly: ignore[missing-super-call]
-        raise NotImplementedError(_ORTC)
+        raise NotImplementedError(ORTC_UNSUPPORTED)
 
     @classmethod
     def _of(cls, native: webrtc.RTCDtlsTransport, pc: RTCPeerConnection) -> Self:
-        transport = _emitter(cls)
+        transport = new_past_ortc_constructor(cls)
         transport._native = native
         transport._pc = pc
+        transport._ice = None
+        transport._watched = False
         return transport
+
+    @property
+    def state(self) -> str:
+        return self._native.state.value
 
     def _watch(self) -> None:
         if not self._watched:
@@ -102,9 +106,9 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         return self._ice
 
     def getLocalParameters(self) -> RTCDtlsParameters:
-        sdp = _sdp_of(self._pc._native.local_description)
-        # every media section repeats the fingerprints
-        unique = dict.fromkeys(_FINGERPRINT.findall(sdp))
+        sdp = sdp_of(self._pc._native.local_description)
+        fingerprints_of_sections = _FINGERPRINT.findall(sdp)
+        unique = dict.fromkeys(fingerprints_of_sections)
         return RTCDtlsParameters(fingerprints=list(starmap(RTCDtlsFingerprint, unique)))
 
 

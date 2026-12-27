@@ -23,17 +23,15 @@ with atheris.instrument_imports():
     from inputs import Input
 
 import wrtc
+from webrtc.enums import SFrameTransformErrorEventType
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
-# tag sizes (Nt) of the suite identifiers
-TAGS = {1: 10, 2: 8, 3: 4, 4: 16, 5: 16, 6: 10, 7: 8, 8: 4}
-SUITES = list(TAGS)
-# pybind11 raises TypeError for arguments it can't convert, and for strided buffers; ValueError for unknown suites
-EXPECTED = (TypeError, ValueError)
+TAG_SIZES = {1: 10, 2: 8, 3: 4, 4: 16, 5: 16, 6: 10, 7: 8, 8: 4}
+SUITES = list(TAG_SIZES)
+ERRORS_OF_BAD_ARGUMENTS = (TypeError, ValueError)
 MAX_U64 = 2**64 - 1
-NONE, AUTHENTICATION, KEY_ID, SYNTAX = 0, 1, 2, 3
 
 
 def u64(inp: Input) -> int:
@@ -121,7 +119,7 @@ def round_trip(inp: Input) -> None:
     plaintext = octets(inp, 512)
     ciphertext = wrtc._sframeEncrypt(suite_id, key, key_id, counter, metadata, plaintext)
     size = 1 + field_size(key_id) + field_size(counter)
-    assert len(ciphertext) == size + len(plaintext) + TAGS[suite_id]
+    assert len(ciphertext) == size + len(plaintext) + TAG_SIZES[suite_id]
     assert wrtc._sframeParseHeader(ciphertext) == (key_id, counter, size)
     assert wrtc._sframeDecrypt(suite_id, key, metadata, ciphertext) == plaintext
     assert wrtc._sframeEncrypt(suite_id, key, key_id, counter, metadata, plaintext) == ciphertext
@@ -135,7 +133,7 @@ def round_trip(inp: Input) -> None:
     other = octets(inp)
     if other != key:
         assert wrtc._sframeDecrypt(suite_id, other, metadata, ciphertext) is None
-    assert wrtc._sframeDecrypt(suite_id, key, metadata, ciphertext[: inp.small(size + TAGS[suite_id] - 1)]) is None
+    assert wrtc._sframeDecrypt(suite_id, key, metadata, ciphertext[: inp.small(size + TAG_SIZES[suite_id] - 1)]) is None
 
 
 def derive(inp: Input) -> None:
@@ -192,18 +190,17 @@ class Context:
         key, key_id = self.sending
         result = self.decryptor.decrypt(ciphertext)
         if key_id not in self.keys:
-            assert result == (None, KEY_ID, key_id)
+            assert result == (None, SFrameTransformErrorEventType.key_id, key_id)
         elif self.suite == self.decryptor_suite and self.keys[key_id] == key:
-            assert result == (bytes(plaintext), NONE, None)
+            assert result == (bytes(plaintext), None, None)
         else:
             assert result[0] is None
-            assert result[1] in {AUTHENTICATION, SYNTAX}
+            assert result[1] in {SFrameTransformErrorEventType.authentication, SFrameTransformErrorEventType.syntax}
 
     def decrypt(self) -> None:
         out, error, key_id = self.decryptor.decrypt(self.inp.contiguous(self.inp.small(256)))
-        assert error in {NONE, AUTHENTICATION, KEY_ID, SYNTAX}
-        assert (out is None) == (error != NONE)
-        assert (key_id is not None) == (error == KEY_ID)
+        assert (out is None) == (error is not None)
+        assert (key_id is not None) == (error == SFrameTransformErrorEventType.key_id)
         assert key_id is None or key_id not in self.keys
 
     def run(self) -> None:
@@ -220,7 +217,7 @@ def context(inp: Input) -> None:
 
 def test_one_input(data: bytes) -> None:
     inp = Input(data)
-    with contextlib.suppress(*EXPECTED):
+    with contextlib.suppress(*ERRORS_OF_BAD_ARGUMENTS):
         inp.choice([parse, header, decrypt, round_trip, derive, context])(inp)
 
 

@@ -19,7 +19,7 @@
 
 namespace python_webrtc {
 
-  // An audio device without hardware: records nothing, and pulls playout every 10 ms so remote tracks get audio
+  // libwebrtc: remote tracks get audio only while a device pulls playout
   class PlayoutAudioDevice : public webrtc::AudioDeviceModule {
   public:
     static constexpr int kSampleRate = 48000;
@@ -48,7 +48,7 @@ namespace python_webrtc {
 
     int16_t RecordingDevices() override { return 1; }
 
-    // name and guid point to kAdmMaxDeviceNameSize and kAdmMaxGuidSize chars
+    // libwebrtc: name and guid point to kAdmMaxDeviceNameSize and kAdmMaxGuidSize chars
     int32_t PlayoutDeviceName(uint16_t index, char *name, char *guid) override;
 
     int32_t RecordingDeviceName(uint16_t index, char *name, char *guid) override;
@@ -153,13 +153,12 @@ namespace python_webrtc {
 
   private:
     mutable std::mutex _mutex;
-    webrtc::AudioTransport *_transport = nullptr;
-    bool _initialized = false;
-    bool _playoutInitialized = false;
-    bool _recordingInitialized = false;
-    bool _recording = false;
-    // the playout thread while playing, destroyed without the mutex: its ticks take it
-    std::unique_ptr<PacedThread> _playout;
+    webrtc::AudioTransport *_transport RTC_GUARDED_BY(_mutex) = nullptr;
+    bool _initialized RTC_GUARDED_BY(_mutex) = false;
+    bool _playoutInitialized RTC_GUARDED_BY(_mutex) = false;
+    bool _recordingInitialized RTC_GUARDED_BY(_mutex) = false;
+    bool _recording RTC_GUARDED_BY(_mutex) = false;
+    std::unique_ptr<PacedThread> _playout RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

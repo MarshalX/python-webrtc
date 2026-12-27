@@ -33,6 +33,6 @@ def differences() -> dict[str, list[str]]:
 
 
 @pytest.mark.parametrize('name', sorted(set(SPEC.definitions) | set(EXPECTED)) if SPEC is not None else [])
-def test_definition(name: str, differences: dict[str, list[str]]) -> None:
+def test_a_definition_differs_only_as_recorded(name: str, differences: dict[str, list[str]]) -> None:
     problems = expectations.mismatches(EXPECTED.get(name, []), differences.get(name, []))
     assert len(problems) == 0, '\n'.join([*problems, 'run `python -m tests.idl update` if the change is intended'])

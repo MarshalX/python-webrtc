@@ -28,8 +28,6 @@ namespace python_webrtc {
     std::optional<std::string> credential;
   };
 
-  // The configuration of a connection as it was set, which is what getConfiguration() returns.
-  // webrtc.RTCConfiguration validates it before it gets here.
   struct ConfigurationInit {
     std::vector<IceServerInit> iceServers;
     webrtc::PeerConnectionInterface::IceTransportsType iceTransportPolicy =
@@ -42,15 +40,13 @@ namespace python_webrtc {
     std::optional<std::pair<int, int>> portRange;
     bool tcpListen = false;
     bool alwaysNegotiateDataChannels = false;
-    // cryptex (RFC 9335), offered by default
+    // spec: cryptex (RFC 9335)
     webrtc::CryptoOptions::Srtp::CryptexPolicy rtpHeaderEncryptionPolicy =
         webrtc::CryptoOptions::Srtp::CryptexPolicy::kNegotiate;
-    // when unset, the connection keeps the certificates it has
     std::optional<std::vector<std::shared_ptr<RTCCertificate>>> certificates;
 
-    // the libwebrtc configuration, on top of the one the connection has (for its settings that can't change)
     [[nodiscard]] webrtc::PeerConnectionInterface::RTCConfiguration
-    Apply(webrtc::PeerConnectionInterface::RTCConfiguration configuration) const;
+    AppliedOnTopOf(webrtc::PeerConnectionInterface::RTCConfiguration configuration) const;
 
     static void Init(pybind11::module &m);
   };

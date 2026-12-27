@@ -10,19 +10,18 @@
 #include "audio_samples.h"
 #include "encoded_frame.h"
 #include "frame_transformer_bridge.h"
-#include "media_stream_track_processor.h"
 #include "rtc_rtp_script_transform.h"
 #include "sframe_transform.h"
-#include "track_generator.h"
 #include "video_frame_buffer.h"
 
 namespace python_webrtc {
 
-  void Media::Init(pybind11::module &m) {
+  void bindFrames(pybind11::module &m) {
     VideoFrameBuffer::Init(m);
     AudioSamples::Init(m);
-    MediaStreamTrackProcessor::Init(m);
-    TrackGenerator::Init(m);
+  }
+
+  void bindTransforms(pybind11::module &m) {
     RtpTransform::Init(m);
     EncodedFrame::Init(m);
     RTCRtpScriptTransform::Init(m);

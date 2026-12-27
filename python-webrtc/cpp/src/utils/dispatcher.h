@@ -19,6 +19,8 @@
 
 #include <pybind11/pybind11.h>
 
+#include <rtc_base/thread_annotations.h>
+
 namespace python_webrtc {
 
   class Dispatcher {
@@ -49,10 +51,11 @@ namespace python_webrtc {
 
     static bool IsCurrent();
 
-    // held across a fork, so the child doesn't get the queue locked by a thread it doesn't have
-    static void LockForFork();
-    static void UnlockAfterFork();
-    static void UnlockInForkedChild();
+    // race: held across a fork, or the child may get the queue locked by a thread it doesn't have
+    static void LockForFork() RTC_EXCLUSIVE_LOCK_FUNCTION(QueueMutex());
+    static void UnlockAfterFork() RTC_UNLOCK_FUNCTION(QueueMutex());
+    static void UnlockInForkedChild() RTC_UNLOCK_FUNCTION(QueueMutex());
+    static std::mutex &QueueMutex() RTC_LOCK_RETURNED(Instance()._mutex) { return Instance()._mutex; }
 
     static int Threads();
 
@@ -65,8 +68,22 @@ namespace python_webrtc {
 
     static Dispatcher &Instance();
 
-    std::unique_lock<std::mutex> Locked();
-    void StartLocked();
+    class RTC_SCOPED_LOCKABLE ForkAwareLock {
+    public:
+      explicit ForkAwareLock(Dispatcher &dispatcher) RTC_EXCLUSIVE_LOCK_FUNCTION(dispatcher._mutex);
+      ~ForkAwareLock() RTC_UNLOCK_FUNCTION() = default;
+
+      ForkAwareLock(const ForkAwareLock &) = delete;
+      ForkAwareLock &operator=(const ForkAwareLock &) = delete;
+
+      std::unique_lock<std::mutex> &ToWaitWith() { return _lock; }
+
+    private:
+      std::unique_lock<std::mutex> _lock;
+    };
+
+    void StartOverIfForked() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
+    void StartLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
     [[noreturn]] void Run();
     void WakeLoops(const std::set<uint64_t> &mailboxes);
     void EnterPython(const std::function<void()> &function);
@@ -75,15 +92,15 @@ namespace python_webrtc {
     std::condition_variable _posted;
     std::condition_variable _idle;
     std::condition_variable _left;
-    std::deque<std::function<void()>> _destroys;
-    std::set<uint64_t> _wakes;
-    int _generation;
-    bool _started = false;
-    bool _running = false;
-    bool _entering = false;
+    std::deque<std::function<void()>> _destroys RTC_GUARDED_BY(_mutex);
+    std::set<uint64_t> _wakes RTC_GUARDED_BY(_mutex);
+    int _generation RTC_GUARDED_BY(_mutex);
+    bool _started RTC_GUARDED_BY(_mutex) = false;
+    bool _running RTC_GUARDED_BY(_mutex) = false;
+    bool _entering RTC_GUARDED_BY(_mutex) = false;
     std::atomic<bool> _exiting{false};
     std::atomic<int> _threads{0};
-    std::optional<pybind11::function> _wake;
+    std::optional<pybind11::function> _wake RTC_GUARDED_BY(_mutex);
 #if PY_VERSION_HEX >= 0x030F0000
     PyInterpreterView *_view = nullptr;
 #endif

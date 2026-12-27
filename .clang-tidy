@@ -5,6 +5,7 @@ Checks: >
   bugprone-*,
   cert-*,
   clang-analyzer-*,
+  clang-diagnostic-thread-safety*,
   concurrency-*,
   cppcoreguidelines-*,
   misc-*,
@@ -43,6 +44,11 @@ CheckOptions:
   readability-identifier-length.IgnoredLoopCounterNames: '^[ijkxy_]$'
   # a width and a height, in the order everything takes them
   bugprone-easily-swappable-parameters.IgnoredParameterNames: '"";iterator;Iterator;begin;Begin;end;End;first;First;last;Last;lhs;LHS;rhs;RHS;width;height'
+  # over a limit: split the function, or NOLINT(check) with a reason, as for a list of bindings or a hot path
+  readability-function-cognitive-complexity.Threshold: 15
+  readability-function-size.LineThreshold: 60
+  readability-function-size.StatementThreshold: 40
+  readability-function-size.ParameterThreshold: 7
   cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor: true
   cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted: true
 ...

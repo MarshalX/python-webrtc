@@ -37,19 +37,14 @@ if TYPE_CHECKING:
     from benchmarks.protocol import Hello
     from benchmarks.runner import Driver, Options
 
-#: connections opened at once
-BATCH = 10
-#: how long connections run before a reading, so audio flows and buffers fill
-SETTLE = 2.0
-#: the total RSS of both processes at which growing stops
-RSS_CAP = 2 * 1024**3
-#: the memory the system must keep available while growing
-AVAILABLE_FLOOR = 1.5 * 1024**3
+OPENED_AT_ONCE = 10
+SECONDS_TO_FILL_BUFFERS = 2.0
+MAX_RSS_OF_BOTH_PROCESSES = 2 * 1024**3
+MIN_MEMORY_LEFT_TO_THE_SYSTEM = 1.5 * 1024**3
 SLOW_SETUP_MS = 5000.0
 
 State = Literal['created', 'datachannel', 'audio']
 STATES: tuple[State, ...] = ('created', 'datachannel', 'audio')
-#: the column titles of the states
 STATE_TITLES = ('Created', 'Data channel', 'Audio')
 
 
@@ -112,8 +107,7 @@ async def _reading(drivers: tuple[Driver, Driver], connections: int) -> Reading:
     return {'connections': connections, 'offerer_mb': offerer.rss() / 1e6, 'answerer_mb': answerer.rss() / 1e6}
 
 
-async def _add(drivers: tuple[Driver, Driver], state: State) -> tuple[Connection, float]:
-    """A new connection in a state, and how long it took in ms."""
+async def _add_and_time_ms(drivers: tuple[Driver, Driver], state: State) -> tuple[Connection, float]:
     connection = Connection(*drivers, trickle=True)
     start = time.perf_counter()
     if state == 'created':
@@ -123,21 +117,22 @@ async def _add(drivers: tuple[Driver, Driver], state: State) -> tuple[Connection
     return connection, (time.perf_counter() - start) * 1000
 
 
-async def _grow(drivers: tuple[Driver, Driver], state: State, count: int) -> tuple[list[Connection], list[float]]:
-    """Adds connections in batches; the connections and their setup times."""
+async def _add_in_batches(
+    drivers: tuple[Driver, Driver], state: State, count: int
+) -> tuple[list[Connection], list[float]]:
     connections: list[Connection] = []
     times: list[float] = []
     while len(connections) < count:
-        batch = min(BATCH, count - len(connections))
-        added = await asyncio.gather(*(_add(drivers, state) for _ in range(batch)))
+        batch = min(OPENED_AT_ONCE, count - len(connections))
+        added = await asyncio.gather(*(_add_and_time_ms(drivers, state) for _ in range(batch)))
         connections += [connection for connection, _ in added]
         times += [ms for _, ms in added]
     return connections, times
 
 
 async def _close(connections: Sequence[Connection]) -> None:
-    for start in range(0, len(connections), BATCH):
-        await asyncio.gather(*(c.close() for c in connections[start : start + BATCH]))
+    for start in range(0, len(connections), OPENED_AT_ONCE):
+        await asyncio.gather(*(c.close() for c in connections[start : start + OPENED_AT_ONCE]))
 
 
 async def _through_levels(
@@ -147,18 +142,17 @@ async def _through_levels(
 
     readings: list[Reading] = []
     for level in levels:
-        added, _ = await _grow(drivers, state, level - len(connections))
+        added, _ = await _add_in_batches(drivers, state, level - len(connections))
         connections += added
-        await asyncio.sleep(SETTLE)
+        await asyncio.sleep(SECONDS_TO_FILL_BUFFERS)
         readings.append(await _reading(drivers, level))
-        if _limit(_total_rss(drivers)) is not None:
+        if _reason_to_stop_growing(_total_rss(drivers)) is not None:
             print(f'  memory limit at {level} connections, no more levels', file=sys.stderr)
             break
 
-    # what both processes keep once every connection is closed
     await _close(connections)
     connections.clear()
-    await asyncio.sleep(SETTLE)
+    await asyncio.sleep(SECONDS_TO_FILL_BUFFERS)
     return {'baseline': baseline, 'levels': readings, 'closed': await _reading(drivers, 0)}
 
 
@@ -175,26 +169,28 @@ async def state_run(library: str, state: State, *, levels: Sequence[int], log: I
             await _close(connections)
 
 
-def _limit(total: int) -> str | None:
-    """Why growing must stop at this total RSS of both processes, if it must."""
-    if total > RSS_CAP:
-        return f'RSS over {RSS_CAP / 1024**3:.0f} GB'
-    if psutil.virtual_memory().available < AVAILABLE_FLOOR:
-        return f'system memory available under {AVAILABLE_FLOOR / 1024**3:.1f} GB'
+def _reason_to_stop_growing(total: int) -> str | None:
+    if total > MAX_RSS_OF_BOTH_PROCESSES:
+        return f'RSS over {MAX_RSS_OF_BOTH_PROCESSES / 1024**3:.0f} GB'
+    if psutil.virtual_memory().available < MIN_MEMORY_LEFT_TO_THE_SYSTEM:
+        return f'system memory available under {MIN_MEMORY_LEFT_TO_THE_SYSTEM / 1024**3:.1f} GB'
     return None
 
 
-async def _step(drivers: tuple[Driver, Driver], connections: list[Connection], sizes: Sizes) -> tuple[Step, str | None]:
-    """Opens a step of connections in batches, stopping early at a memory limit; the step and why to stop."""
+async def _grow_one_step(
+    drivers: tuple[Driver, Driver], connections: list[Connection], sizes: Sizes
+) -> tuple[Step, str | None]:
     times: list[float] = []
     target = len(connections) + sizes.growth_step
     reason = None
 
     while len(connections) < target and reason is None:
-        added, batch_times = await _grow(drivers, 'datachannel', min(BATCH, target - len(connections)))
+        added, batch_times = await _add_in_batches(
+            drivers, 'datachannel', min(OPENED_AT_ONCE, target - len(connections))
+        )
         connections += added
         times += batch_times
-        reason = _limit(_total_rss(drivers))
+        reason = _reason_to_stop_growing(_total_rss(drivers))
 
     p95 = percentile(times, 0.95)
     if reason is None and p95 > SLOW_SETUP_MS:
@@ -213,7 +209,7 @@ async def _grow_to_limit(
     drivers: tuple[Driver, Driver], connections: list[Connection], *, sizes: Sizes, growth: Growth
 ) -> None:
     while len(connections) < sizes.growth_limit:
-        step, reason = await _step(drivers, connections, sizes)
+        step, reason = await _grow_one_step(drivers, connections, sizes)
         growth['steps'].append(step)
         if reason is not None:
             growth['stopped_by'] = reason
@@ -235,33 +231,33 @@ async def growth_run(library: str, sizes: Sizes, log: IO[bytes]) -> Growth:
     return growth
 
 
-def _states(library: str) -> tuple[State, ...]:
-    """The states a library is measured in: audio only where its driver sends it."""
+def _measured_states(library: str) -> tuple[State, ...]:
     return STATES if library in MEDIA_LIBRARIES else tuple(state for state in STATES if state != 'audio')
 
 
-def _name(state: State | None) -> str:
-    """Like ``datachannel`` or ``growth``: what ``--case`` matches."""
+def _case_name(state: State | None) -> str:
     return 'growth' if state is None else state
 
 
 def _every(options: Options) -> list[tuple[str, State | None]]:
     cases: list[tuple[str, State | None]] = [
-        (library, state) for library in options.libraries for state in _states(library) for _ in range(options.repeat)
+        (library, state)
+        for library in options.libraries
+        for state in _measured_states(library)
+        for _ in range(options.repeat)
     ]
     return cases + [(library, None) for library in options.libraries]
 
 
-def _cases(options: Options) -> list[tuple[str, State | None]]:
-    """The library and the state (None for growth) of each selected case, in a random order."""
-    cases = [(library, state) for library, state in _every(options) if options.selects(_name(state))]
+def _selected_in_random_order(options: Options) -> list[tuple[str, State | None]]:
+    cases = [(library, state) for library, state in _every(options) if options.selects(_case_name(state))]
     random.shuffle(cases)
     return cases
 
 
 def cases(options: Options) -> list[str]:
     """The name of every case of a run, selected or not."""
-    return list(dict.fromkeys(_name(state) for _, state in _every(options)))
+    return list(dict.fromkeys(_case_name(state) for _, state in _every(options)))
 
 
 async def run(options: Options) -> dict[str, Results]:
@@ -278,8 +274,8 @@ async def run(options: Options) -> dict[str, Results]:
     results: dict[str, Results] = {
         library: {'states': {state: [] for state in STATES}, 'growth': []} for library in options.libraries
     }
-    for library, state in _cases(options):
-        options.progress(f'memory: {library} {_name(state)}')
+    for library, state in _selected_in_random_order(options):
+        options.progress(f'memory: {library} {_case_name(state)}')
         if state is None:
             results[library]['growth'].append(await growth_run(library, sizes, options.log))
         else:
@@ -297,8 +293,7 @@ def _runs(result: Results, state: State) -> list[StateRun]:
     return [run for run in result['states'][state] if run is not None]
 
 
-def _per_connection_kb(result: Results, state: State) -> float:
-    """The median over the runs of the slope of the RSS of both processes over the connections."""
+def _median_slope_kb_per_connection(result: Results, state: State) -> float:
     return median([
         slope([(r['connections'], _total(r)) for r in run['levels']]) * 1000 for run in _runs(result, state)
     ])
@@ -314,9 +309,9 @@ def _baseline_mb(result: Results) -> float:
 
 def _per_connection_row(name: str, data: dict[str, Results], libraries: dict[str, Hello]) -> list[str]:
     result = data[name]
-    values = [_per_connection_kb(result, state) for state in STATES]
+    values = [_median_slope_kb_per_connection(result, state) for state in STATES]
     if BASELINE in data:
-        baselines = [_per_connection_kb(data[BASELINE], state) for state in STATES]
+        baselines = [_median_slope_kb_per_connection(data[BASELINE], state) for state in STATES]
     else:
         baselines = [float('nan')] * len(STATES)
     return [
@@ -327,8 +322,7 @@ def _per_connection_row(name: str, data: dict[str, Results], libraries: dict[str
     ]
 
 
-def _median_total_at(runs: list[StateRun], connections: int) -> float:
-    """The median RSS of the runs that reached a count of connections."""
+def _median_rss_at(runs: list[StateRun], connections: int) -> float:
     totals = [_total(reading) for run in runs for reading in run['levels'] if reading['connections'] == connections]
     return median(totals)
 
@@ -340,7 +334,7 @@ def _levels_rows(name: str, result: Results, libraries: dict[str, Hello], *, lev
         if len(runs) == 0:
             continue
 
-        totals = [_median_total_at(runs, level) for level in levels]
+        totals = [_median_rss_at(runs, level) for level in levels]
         rows.append([markdown.library(name, libraries), state, *(markdown.number(total, 0) for total in totals)])
     return rows
 
@@ -360,8 +354,7 @@ def _growth_row(name: str, result: Results, libraries: dict[str, Hello]) -> list
     ]
 
 
-def _levels(data: dict[str, Results]) -> list[int]:
-    """Every count of connections a run reached, as runs stop early at the memory limit."""
+def _reached_levels(data: dict[str, Results]) -> list[int]:
     runs = [run for result in data.values() for state in STATES for run in _runs(result, state)]
     return sorted({reading['connections'] for run in runs for reading in run['levels']})
 
@@ -396,16 +389,18 @@ def _retained_table(data: dict[str, Results], libraries: dict[str, Hello]) -> li
 
 
 def _levels_table(data: dict[str, Results], libraries: dict[str, Hello]) -> list[str]:
-    levels = _levels(data)
+    levels = _reached_levels(data)
     header = ['Library', 'State', *(str(level) for level in levels)]
     rows = [row for name, result in data.items() for row in _levels_rows(name, result, libraries, levels=levels)]
     return ['### RSS of both processes by connections (MB)', '', *markdown.table(header, rows)]
 
 
 def _growth_table(data: dict[str, Results], libraries: dict[str, Hello]) -> list[str]:
+    max_rss_gb = MAX_RSS_OF_BOTH_PROCESSES / 1024**3
+    min_free_gb = MIN_MEMORY_LEFT_TO_THE_SYSTEM / 1024**3
     limits = (
-        f'- Steps of {BATCH} until setup fails, its p95 > {SLOW_SETUP_MS / 1000:.0f} s, '
-        f'RSS > {RSS_CAP / 1024**3:.0f} GB or free memory < {AVAILABLE_FLOOR / 1024**3:.1f} GB.'
+        f'- Steps of {OPENED_AT_ONCE} until setup fails, its p95 > {SLOW_SETUP_MS / 1000:.0f} s, '
+        f'RSS > {max_rss_gb:.0f} GB or free memory < {min_free_gb:.1f} GB.'
     )
     header = ['Library', 'Last good', 'Stopped by', 'RSS at the last step (MB)', 'Setup p95 at the last step (ms)']
     rows = [_growth_row(name, result, libraries) for name, result in data.items()]
@@ -428,7 +423,8 @@ def render(data: dict[str, Results], libraries: dict[str, Hello]) -> list[str]:
 def figures(data: dict[str, Results]) -> list[Figure]:
     """The chart of the memory per connection in each state."""
     values: dict[str, dict[str, float]] = {
-        state: {name: _per_connection_kb(result, state) for name, result in data.items()} for state in STATES
+        state: {name: _median_slope_kb_per_connection(result, state) for name, result in data.items()}
+        for state in STATES
     }
 
     return [Figure('memory', 'Memory per connection', 'Less memory', lower_is_better=True, values=values)]

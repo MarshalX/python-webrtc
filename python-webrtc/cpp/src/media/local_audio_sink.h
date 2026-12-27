@@ -12,17 +12,17 @@
 
 namespace python_webrtc {
 
-  // A sink of ours on a track (a processor, a monitor): it takes the audio of the source as it is, while a sender's
-  // gets only what libwebrtc can encode
   class LocalAudioSink : public webrtc::AudioTrackSinkInterface {
   public:
-    // what a libwebrtc sink never answers: a channel count, or -1 if unknown
-    [[nodiscard]] int NumPreferredChannels() const final { return kAsTheyAre; }
+    // libwebrtc: its own sinks answer a channel count, or -1 if unknown
+    [[nodiscard]] int NumPreferredChannels() const final { return kChannelsOfTheSource; }
 
-    static bool Is(const webrtc::AudioTrackSinkInterface &sink) { return sink.NumPreferredChannels() == kAsTheyAre; }
+    static bool Is(const webrtc::AudioTrackSinkInterface &sink) {
+      return sink.NumPreferredChannels() == kChannelsOfTheSource;
+    }
 
   private:
-    static constexpr int kAsTheyAre = 0;
+    static constexpr int kChannelsOfTheSource = 0;
   };
 
 } // namespace python_webrtc

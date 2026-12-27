@@ -12,74 +12,68 @@
 #include <optional>
 #include <utility>
 
+#include <rtc_base/thread_annotations.h>
+
 namespace python_webrtc {
 
-  // An attribute that changes when Python delivers its event (Surface), rather than when libwebrtc reports it;
-  // unbound, there are no events, and the current value is seen.
   template <typename T>
   class Surfaced {
   public:
-    // a change reported by libwebrtc, before its event is emitted
-    void Changed(bool bound, const T &previous) {
+    void KeepShowing(bool bound, const T &previous) {
       const std::scoped_lock lock(_mutex);
       if (!bound) {
-        _value.reset();
-      } else if (!_value) {
-        _value = previous;
+        _shown.reset();
+      } else if (!_shown) {
+        _shown = previous;
       }
     }
 
-    void Surface(T value) {
+    void ShowUntilFirstEvent(const T &value) { KeepShowing(true, value); }
+
+    void Show(T value) {
       const std::scoped_lock lock(_mutex);
-      _value = std::move(value);
+      _shown = std::move(value);
     }
 
     template <typename F>
     void Update(F update) {
       const std::scoped_lock lock(_mutex);
-      if (_value) {
-        update(*_value);
+      if (_shown) {
+        update(*_shown);
       }
     }
 
-    // shows the current value again, like when events stop
-    void Reset() {
+    void Clear() {
       const std::scoped_lock lock(_mutex);
-      _value.reset();
+      _shown.reset();
     }
 
-    T Get(T current) {
+    T ShownOr(const T &live) {
       const std::scoped_lock lock(_mutex);
-      return _value ? *_value : current;
+      return _shown ? *_shown : live;
     }
 
-    T Shown(bool bound, T current) {
-      const std::scoped_lock lock(_mutex);
+    template <typename ReadLive>
+    T Read(bool bound, ReadLive readLive) {
       if (!bound) {
-        _value.reset();
-        return current;
+        Clear();
+        return readLive();
       }
-      return _value ? *_value : current;
-    }
-
-    // like Shown, but reads the current value (a call to libwebrtc's thread) only when it's shown
-    template <typename Current>
-    T ShownOr(bool bound, Current current) {
-      {
-        const std::scoped_lock lock(_mutex);
-        if (bound && _value) {
-          return *_value;
-        }
-        if (!bound) {
-          _value.reset();
-        }
+      if (auto shown = Shown()) {
+        return *shown;
       }
-      return current();
+      const T live = readLive();
+      return ShownOr(live);
     }
 
   private:
+    std::optional<T> Shown() {
+      const std::scoped_lock lock(_mutex);
+      return _shown;
+    }
+
     std::mutex _mutex;
-    std::optional<T> _value;
+    std::optional<T> _shown RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

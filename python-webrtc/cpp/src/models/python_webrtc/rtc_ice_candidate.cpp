@@ -40,6 +40,15 @@ namespace python_webrtc {
       kwargs["relay_protocol"] = init.relayProtocol;
       return kwargs;
     });
+
+    pybind11::class_<IceCandidatePair>(m, "IceCandidatePair")
+        .def_readonly("local", &IceCandidatePair::local)
+        .def_readonly("remote", &IceCandidatePair::remote)
+        .def_readonly("remoteIsPeerReflexive", &IceCandidatePair::remoteIsPeerReflexive);
+
+    pybind11::class_<IceCredentials>(m, "IceCredentials")
+        .def_readonly("usernameFragment", &IceCredentials::usernameFragment)
+        .def_readonly("password", &IceCredentials::password);
   }
 
 } // namespace python_webrtc

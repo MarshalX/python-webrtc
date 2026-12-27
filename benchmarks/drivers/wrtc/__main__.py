@@ -44,8 +44,8 @@ class Driver(base.Driver):
 
     async def create(self, pc: int, role: str, *, trickle: bool, ordered: bool, audio: bool, codec: str) -> Created:
         """Creates a connection, and a data channel (and the audio track, if asked) for the offerer."""
-        if codec.startswith('H264') and sys.platform != 'darwin':
-            # VideoToolbox on macOS; elsewhere Cisco's OpenH264 binary, fetched once
+        has_videotoolbox = sys.platform == 'darwin'
+        if codec.startswith('H264') and not has_videotoolbox:
             await webrtc.openh264.install(print_notice=False)
         self._codecs[pc] = codec
 
@@ -59,7 +59,7 @@ class Driver(base.Driver):
             init = webrtc.RTCDataChannelInit(ordered=ordered)
             self._watch_channel(pc, peer.create_data_channel(DATA_CHANNEL_LABEL, init))
             if audio:
-                peer.add_track(self._audio_source().track)
+                peer.add_track(self._shared_tone().track)
         else:
             peer.on('datachannel', lambda event: self._watch_channel(pc, event.channel))
 
@@ -113,7 +113,6 @@ class Driver(base.Driver):
         transceiver.set_codec_preferences(media.codecs(self._codecs[pc]))
 
         parameters = transceiver.sender.get_parameters()
-        # the encoder keeps the size and drops frames instead, as fixed-size receivers compare better
         parameters.degradation_preference = 'maintain-resolution'
         await transceiver.sender.set_parameters(parameters)
         return {}
@@ -121,7 +120,7 @@ class Driver(base.Driver):
     async def audio_send(self, pc: int, *, path: str) -> Message:
         """Sends the process's tone."""
         del path
-        self._peers[pc].add_track(self._audio_source().track)
+        self._peers[pc].add_track(self._shared_tone().track)
         return {}
 
     async def sent_bytes(self, pc: int) -> int:
@@ -148,7 +147,7 @@ class Driver(base.Driver):
             task.add_done_callback(self._readers.discard)
 
     async def _read(self, pc: int, track: webrtc.MediaStreamTrack) -> None:
-        tally, numbered = self.tallies[pc], self.numbered[pc]
+        tally, numbered = self.tallies[pc], self.reads_frame_numbers[pc]
         init = webrtc.MediaStreamTrackProcessorInit(track, max_buffer_size=2)
         reader = webrtc.MediaStreamTrackProcessor(init).readable.get_reader()
 
@@ -164,7 +163,7 @@ class Driver(base.Driver):
             if isinstance(item, (webrtc.AudioData, webrtc.VideoFrame)):
                 item.close()
 
-    def _audio_source(self) -> media.ToneSource:
+    def _shared_tone(self) -> media.ToneSource:
         if self._audio is None:
             self._audio = media.ToneSource()
         return self._audio
@@ -173,7 +172,7 @@ class Driver(base.Driver):
         peer = self._peers[pc]
         await peer.set_local_description(description)
         if not self._trickle[pc]:
-            await _gathered(peer)
+            await _candidates_gathered(peer)
         local = peer.local_description
         if local is None:
             msg = 'no local description'
@@ -206,8 +205,7 @@ class Driver(base.Driver):
             channel.on('open', lambda _: self.opened(pc, wrapper))
 
 
-async def _gathered(peer: webrtc.RTCPeerConnection) -> None:
-    """Waits until the connection gathered its candidates."""
+async def _candidates_gathered(peer: webrtc.RTCPeerConnection) -> None:
     gathered = asyncio.get_running_loop().create_future()
 
     def on_change(_: webrtc.Event) -> None:

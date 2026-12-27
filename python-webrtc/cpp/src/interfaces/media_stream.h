@@ -15,19 +15,19 @@
 #include <vector>
 
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include "../utils/mailbox.h"
+#include "../utils/binding.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "media_stream_track.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 
 namespace python_webrtc {
 
-  // Emits addtrack and removetrack when libwebrtc changes the tracks of a remote stream
   class MediaStream : public webrtc::ObserverInterface, public NativeObject<MediaStream>, public Emitter<MediaStream> {
   public:
     static constexpr const char *kName = "MediaStream";
@@ -40,12 +40,10 @@ namespace python_webrtc {
     MediaStream(const MediaStream &) = delete;
     MediaStream &operator=(const MediaStream &) = delete;
 
-    // ObserverInterface, on the signaling thread
-    void OnChanged() override;
+    void OnChanged() override RTC_RUN_ON(_factory->signalingThread());
 
     static void Init(pybind11::module &m);
 
-    // A new stream of these tracks (new MediaStream() in a browser)
     static std::shared_ptr<MediaStream> Create(const std::vector<std::shared_ptr<MediaStreamTrack>> &tracks);
 
     static Registry<MediaStream, webrtc::MediaStreamInterface> &registry();
@@ -67,23 +65,19 @@ namespace python_webrtc {
   private:
     using Tracks = std::vector<webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface>>;
 
-    // on the signaling thread
-    Tracks TracksOnSignalingThread();
+    Tracks TracksOnSignalingThread() RTC_RUN_ON(_factory->signalingThread());
 
     Tracks tracks();
 
-    // wrappers of the current tracks of the stream; the stream owns them, so their state outlives Python references
-    std::vector<std::shared_ptr<MediaStreamTrack>> SyncTracks();
+    std::vector<std::shared_ptr<MediaStreamTrack>> WrapTracks();
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::MediaStreamInterface> _stream;
 
-    // the rest is only used on the signaling thread
-    // libwebrtc's tracks when last notified, or as Python changed them; held, as it may drop one unnoticed
-    Tracks _known;
-    // tracks libwebrtc's stream refuses: it has another one with their libwebrtc id, which a track and what
-    // its receivers get share
-    Tracks _sharingId;
+    // libwebrtc: a stream may drop a track unnoticed, so the known ones are held
+    Tracks _known RTC_GUARDED_BY(_factory->signalingThread());
+    // libwebrtc: a stream refuses a track with the id of another, which a track and what its receivers get share
+    Tracks _refusedForSharedId RTC_GUARDED_BY(_factory->signalingThread());
   };
 
 } // namespace python_webrtc

@@ -183,8 +183,12 @@ ignore = [
 logger-objects = ["webrtc.aiortc._utils.logger"]
 
 [tool.ruff.lint.per-file-ignores]
-# camelCase aliases of the W3C names; spec internal slots shared between the classes of the package
-"python-webrtc/python/webrtc/**" = ["N815", "N816", "SLF001"]
+"python-webrtc/python/webrtc/**" = ["N815", "N816"]  # camelCase aliases of the W3C names
+# spec internal slots shared between the classes of the package; pipecat/ uses the library as its users do
+"python-webrtc/python/webrtc/{__init__,enums,exceptions,loopback,openh264}.py" = ["SLF001"]
+"python-webrtc/python/webrtc/{aiortc,interfaces,models,runtime,streams,utils}/**" = ["SLF001"]
+# the docs name exceptions as users do, webrtc.X, and not after the module that defines them; test_docstrings.py checks it
+"python-webrtc/python/webrtc/{interfaces,models}/**" = ["DOC501"]
 "python-webrtc/python/webrtc/interfaces/rtc_peer_connection.py" = ["PLR0904"]  # the W3C interface
 "python-webrtc/python/webrtc/pipecat/__init__.py" = ["RUF067"]  # names the extra when it's missing
 # the framework's signatures, with positional flags
@@ -192,11 +196,11 @@ logger-objects = ["webrtc.aiortc._utils.logger"]
 # aiortc's names and signatures; its docs document the API
 "python-webrtc/python/webrtc/aiortc/**" = ["D1", "RUF067", "PLC0414", "N802", "N803", "FBT001", "FBT002", "PLR0913", "PLR0917"]
 # user callbacks error the stream, as the specification says; handler errors go to the loop's exception handler
-"python-webrtc/python/webrtc/{streams.py,utils/events.py}" = ["BLE001"]
+"python-webrtc/python/webrtc/{streams/*.py,runtime/handlers.py}" = ["BLE001"]
 # native leak counters and queues have no public API; chaos replays a seeded random
 "tests/**" = ["S101", "D1", "PLR2004", "S404", "S603", "SLF001", "S311"]
 "tests/test_package.py" = ["S102"]  # runs the facade's code with its imports shuffled
-"tests/test_robustness_exit_handlers.py" = ["PLC0415"]  # imports the library once an exit handler is registered
+"tests/robustness/test_exit_handlers.py" = ["PLC0415"]  # imports the library once an exit handler is registered
 "examples/**" = ["T201"]
 "benchmarks/**" = ["T201", "S404", "S603"]
 "benchmarks/drivers/**" = ["PLR0913"]  # the handlers take the arguments of the commands
@@ -204,6 +208,10 @@ logger-objects = ["webrtc.aiortc._utils.logger"]
 "scripts/**" = ["T201", "D1", "S404", "S603", "S607"]  # debuggers and system tools are found on PATH
 "docs/**" = ["INP001", "T201"]
 "docs/source/conf.py" = ["A001", "FBT001", "PLR0917"]  # the names and signatures Sphinx expects
+
+[tool.ruff.lint.flake8-type-checking]
+# the annotations of the public methods name its types, and typing.get_type_hints() needs them at run time
+exempt-modules = ["typing", "typing_extensions", "webrtc.runtime.handlers"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -253,8 +261,8 @@ project-excludes = [
     "python-webrtc/python/webrtc/aiortc/utils.py", "python-webrtc/python/webrtc/aiortc/clock.py",
     "python-webrtc/python/webrtc/aiortc/_ice_servers.py",
 ]
-# tests/fuzz runs with its directory on PYTHONPATH (.github/scripts/fuzz.sh)
-search-path = ["python-webrtc/python", "stubs", ".", "tests/fuzz"]
+# tests/fuzz runs with its directory on PYTHONPATH (.github/scripts/fuzz.sh), scripts/*.py with theirs
+search-path = ["python-webrtc/python", "stubs", ".", "tests/fuzz", "scripts"]
 python-version = "3.9"
 python-platform = "all"
 python-interpreter-path = ".venv/bin/python"
@@ -295,3 +303,28 @@ errors = { unused-call-result = false }
 [[tool.pyrefly.sub-config]]
 matches = "scripts/**"
 errors = { unused-call-result = false }
+
+# the layers of the package, the top one first: a module imports only from the layers below its own
+[tool.importlinter]
+root_package = "webrtc"
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Layers"
+type = "layers"
+containers = ["webrtc"]
+exhaustive = true
+layers = ["aiortc | pipecat", "interfaces | openh264 | loopback", "models", "streams", "runtime", "exceptions", "enums | utils"]
+
+[[tool.importlinter.contracts]]
+name = "Adapters use the facade"
+type = "forbidden"
+source_modules = ["webrtc.aiortc", "webrtc.pipecat"]
+forbidden_modules = ["webrtc.interfaces", "webrtc.models", "webrtc.streams", "webrtc.runtime", "webrtc.exceptions", "webrtc.enums"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "No cycles"
+type = "acyclic_siblings"
+ancestors = ["webrtc", "webrtc.**"]
+ignored_imports = ["webrtc.aiortc.rtcicetransport -> webrtc.aiortc.sdp"]  # sdp.py is copied from aiortc

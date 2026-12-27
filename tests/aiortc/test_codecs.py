@@ -24,7 +24,7 @@ from tests.aiortc.test_media import (
     received_tracks,
     recv_video,
 )
-from tests.helpers import wait_until
+from tests.helpers.waiting import wait_until
 from webrtc.aiortc import (
     AudioStreamTrack,
     RTCPeerConnection,
@@ -103,12 +103,11 @@ async def test_failed_remote_description_keeps_the_added_parameters_hidden(monke
     try:
         caller.addTrack(VideoStreamTrack())
         await negotiate(caller, callee)
-        # the rejected description adds nothing, so it must not replace what the applied one added
         monkeypatch.undo()
-        rejected = local_description(callee).sdp.replace('a=fingerprint:', 'a=x-fingerprint:')
+        rejected_and_adding_nothing = local_description(callee).sdp.replace('a=fingerprint:', 'a=x-fingerprint:')
 
         with pytest.raises(webrtc.InvalidAccessError):
-            await caller.setRemoteDescription(RTCSessionDescription(rejected, 'offer'))
+            await caller.setRemoteDescription(RTCSessionDescription(rejected_and_adding_nothing, 'offer'))
 
         remote = caller.remoteDescription
         applied = caller._native.remote_description
@@ -193,7 +192,7 @@ async def test_no_orientation_extension() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_keyframe() -> None:
+async def test_send_keyframe_makes_the_encoder_send_one() -> None:
     """_send_keyframe() makes the encoder send a key frame."""
     caller, callee = new_pair()
     tracks = received_tracks(callee)

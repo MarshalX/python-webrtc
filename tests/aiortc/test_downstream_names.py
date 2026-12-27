@@ -26,9 +26,9 @@ from typing import TYPE_CHECKING, Callable
 import pytest
 
 import webrtc
-from tests.aiortc.test_media import CONFIGURATION, write_media
-from tests.isolation import isolated
-from webrtc.aiortc import RTCIceServer, RTCPeerConnection, RTCRtpTransceiver, install_alias
+from tests.aiortc.test_media import CONFIGURATION_WITHOUT_STUN, write_media
+from tests.helpers.isolation import isolated
+from webrtc.aiortc import RTCIceServer, RTCPeerConnection, RTCRtpTransceiver, RTCSessionDescription, install_alias
 from webrtc.aiortc.contrib.media import MediaPlayer, MediaRelay
 from webrtc.aiortc.jitterbuffer import JitterBuffer, JitterFrame
 from webrtc.aiortc.rtcicetransport import STUN_REGEX, TURN_REGEX, connection_kwargs, parse_stun_turn_uri
@@ -57,14 +57,11 @@ class Mode(enum.Enum):
 class Expected(enum.Enum):
     WORKS = 'works'
     NO_OP = 'settable no-op'
-    #: the dependent checks with hasattr or getattr first, and skips the use
-    GUARDED = 'absent, guarded'
-    #: guarded too, and the layer can't offer it honestly
-    UNSUPPORTED = 'unsupported'
+    GUARDED = 'absent, and skipped by a dependent that checks with hasattr or getattr'
+    UNSUPPORTED = 'guarded, and impossible to offer honestly'
 
 
-#: stands for the running loop
-RUNNING_LOOP = object()
+RUNNING_LOOP_PLACEHOLDER = object()
 
 
 @dataclass(frozen=True)
@@ -160,7 +157,14 @@ NAMES = [
 ]
 
 ATTRIBUTES = [
-    Attribute('RTCPeerConnection', '_loop', Mode.WRITE, Expected.WORKS, f'{ROBOFLOW_WORKER}:217@f79bf9f', RUNNING_LOOP),
+    Attribute(
+        'RTCPeerConnection',
+        '_loop',
+        Mode.WRITE,
+        Expected.WORKS,
+        f'{ROBOFLOW_WORKER}:217@f79bf9f',
+        RUNNING_LOOP_PLACEHOLDER,
+    ),
     Attribute(
         'RTCPeerConnection',
         'emit',
@@ -258,7 +262,7 @@ def lookup(owner: object, dotted: str) -> object:
 
 @contextlib.asynccontextmanager
 async def connection() -> AsyncGenerator[RTCPeerConnection]:
-    pc = RTCPeerConnection(CONFIGURATION)
+    pc = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
     try:
         yield pc
     finally:
@@ -348,21 +352,27 @@ def attribute_id(row: Attribute) -> str:
 
 
 @pytest.mark.parametrize('row', NAMES, ids=name_id)
-def test_name(row: Name) -> None:
+def test_a_name_downstream_code_imports_exists(row: Name) -> None:
     module = importlib.import_module(f'webrtc.{row.module}')
 
     if row.name is not None:
         lookup(module, row.name)
 
 
+def test_the_connection_module_has_the_session_description() -> None:
+    module = importlib.import_module('webrtc.aiortc.rtcpeerconnection')
+
+    assert module.RTCSessionDescription is RTCSessionDescription
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('row', ATTRIBUTES, ids=attribute_id)
-async def test_attribute(row: Attribute) -> None:
+async def test_an_attribute_downstream_code_uses_works_as_recorded(row: Attribute) -> None:
     async with OWNERS[row.owner]() as owner:
         if row.expected in {Expected.GUARDED, Expected.UNSUPPORTED}:
             assert not hasattr(owner, row.attribute)
         elif row.mode is Mode.WRITE:
-            value = asyncio.get_running_loop() if row.value is RUNNING_LOOP else row.value
+            value = asyncio.get_running_loop() if row.value is RUNNING_LOOP_PLACEHOLDER else row.value
             setattr(owner, row.attribute, value)
             assert getattr(owner, row.attribute) is value
         elif row.mode is Mode.CALL:
@@ -409,8 +419,8 @@ def test_jitter_buffer_assembles_a_frame_of_many_packets() -> None:
     for sequence_number in range(301):
         timestamp = 0 if sequence_number < 300 else 3000
         packet = RtpPacket(payload_type=96, sequence_number=sequence_number, timestamp=timestamp)
-        # the depayloader sets it in a receiver
-        packet._data = b'x'  # pyrefly: ignore[missing-attribute]
+        depayloaded = b'x'
+        packet._data = depayloaded  # pyrefly: ignore[missing-attribute]
         pli, frame = buffer.add(packet)
         assert not pli
         if frame is not None:

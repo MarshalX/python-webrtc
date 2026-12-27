@@ -16,9 +16,9 @@ from itertools import starmap
 from typing import ClassVar, NamedTuple, Union
 
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.exceptions import NotSupportedError
-from webrtc.models.dictionary import Dictionary
+from webrtc.runtime.native_object import WebRTCObject
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 
@@ -36,7 +36,7 @@ class RTCCertificateExpiration(Dictionary):
     expires: int | None = None
 
 
-# the members are required, but expires keyword-only after them, which dataclasses can't do before 3.10
+# cpython: before 3.10, dataclasses have no keyword-only fields, like expires after the required ones
 @dataclass(init=False)
 class Algorithm(RTCCertificateExpiration):
     """A key algorithm by its WebCrypto name, for :meth:`webrtc.RTCPeerConnection.generate_certificate`.
@@ -95,6 +95,8 @@ class RsaHashedKeyGenParams(Algorithm):
     public_exponent: bytes
     hash: str | Algorithm
 
+    _nested_types: ClassVar = {'hash': Algorithm}
+
     def __init__(
         self,
         name: str,
@@ -108,8 +110,6 @@ class RsaHashedKeyGenParams(Algorithm):
         self.modulus_length = modulus_length
         self.public_exponent = public_exponent
         self.hash = hash
-
-    _dictionaries: ClassVar = {'hash': Algorithm}
 
     #: Alias for :attr:`modulus_length`
     modulusLength: ClassVar[Alias[int]] = alias('modulus_length')
@@ -147,7 +147,7 @@ def _ecdsa_params(algorithm: Algorithm) -> _KeyParams:
     if curve != 'P-256':
         msg = f'the {curve} curve is not supported, only P-256 is'
         raise NotSupportedError(msg)
-    return _KeyParams('ecdsa', 0, 0)
+    return _KeyParams('ecdsa', modulus_length=0, public_exponent=0)
 
 
 def _rsa_params(algorithm: Algorithm) -> _KeyParams:
@@ -164,19 +164,18 @@ def _rsa_params(algorithm: Algorithm) -> _KeyParams:
     return _KeyParams('rsa', algorithm.modulus_length, public_exponent)
 
 
-_KEY_PARAMS = {'ECDSA': _ecdsa_params, 'RSASSA-PKCS1-V1_5': _rsa_params}
+_KEY_PARAMS_BY_ALGORITHM = {'ECDSA': _ecdsa_params, 'RSASSA-PKCS1-V1_5': _rsa_params}
 
 
 def _key_params(algorithm: AlgorithmIdentifier) -> _KeyParams:
-    """The key parameters for an algorithm."""
     if isinstance(algorithm, str):
         algorithm = Algorithm(algorithm)
 
-    key_params = _KEY_PARAMS.get(algorithm.name.upper())
-    if key_params is None:
+    params_of = _KEY_PARAMS_BY_ALGORITHM.get(algorithm.name.upper())
+    if params_of is None:
         msg = f'the {algorithm.name!r} algorithm is not supported, ECDSA and RSASSA-PKCS1-v1_5 are'
         raise NotSupportedError(msg)
-    return key_params(algorithm)
+    return params_of(algorithm)
 
 
 class RTCCertificate(WebRTCObject[wrtc.RTCCertificate]):
@@ -190,23 +189,18 @@ class RTCCertificate(WebRTCObject[wrtc.RTCCertificate]):
     __slots__ = ()
 
     _class = wrtc.RTCCertificate
-    _plain_data = True
-    # a value, compared by its native object
-    _canonical: ClassVar[bool] = False
+    _one_wrapper_per_native_object: ClassVar[bool] = False
 
     @classmethod
     async def _generate(cls, algorithm: AlgorithmIdentifier) -> RTCCertificate:
-        # see RTCPeerConnection.generate_certificate
-        key_type, modulus_length, exponent = _key_params(algorithm)
+        params = _key_params(algorithm)
         expires = algorithm.expires if isinstance(algorithm, Algorithm) else None
-        valid = expires is None or (type(expires) is int and expires >= 0)
-        if not valid:
+        if expires is not None and (type(expires) is not int or expires < 0):
             msg = f'expires must be an unsigned 64-bit integer, not {expires!r}'
             raise TypeError(msg)
 
-        native = await asyncio.get_running_loop().run_in_executor(
-            None, wrtc.RTCCertificate.generate, key_type, modulus_length, exponent, expires
-        )
+        loop = asyncio.get_running_loop()
+        native = await loop.run_in_executor(None, wrtc.RTCCertificate.generate, *params, expires)
         if native is None:
             msg = 'the key could not be generated with these parameters'
             raise NotSupportedError(msg)
@@ -222,7 +216,8 @@ class RTCCertificate(WebRTCObject[wrtc.RTCCertificate]):
         return float(self._native_obj.expires)
 
     def _expired(self) -> bool:
-        return self.expires <= time.time() * 1000
+        now_in_milliseconds = time.time() * 1000
+        return self.expires <= now_in_milliseconds
 
     def get_fingerprints(self) -> list[RTCDtlsFingerprint]:
         """Returns the fingerprints of the certificate, as the remote peer sees them in the SDP.

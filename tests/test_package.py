@@ -19,7 +19,7 @@ from unittest import mock
 
 import pytest
 
-from tests.isolation import isolated
+from tests.helpers.isolation import isolated
 
 
 @isolated
@@ -31,7 +31,7 @@ def test_facade_import_order_does_not_matter() -> None:
     tree = ast.parse(pathlib.Path(spec.origin).read_text(encoding='utf-8'))
     submodules = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.level > 0]
     rest = [node for node in tree.body if node not in submodules]
-    first = [node for node in rest if isinstance(node, (ast.Expr, ast.ImportFrom, ast.Import))]
+    first = [node for node in rest if isinstance(node, (ast.ImportFrom, ast.Import))]
     last = [node for node in rest if node not in first]
 
     for seed in range(20):

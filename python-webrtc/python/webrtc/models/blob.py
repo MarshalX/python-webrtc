@@ -18,26 +18,25 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar, Union
 
-import webrtc  # the streams come after the models in the package
 from webrtc.enums import EndingType, EndingTypeValue
-from webrtc.models.dictionary import Dictionary
+from webrtc.streams import ReadableStream
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.strings import usv_string
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import Iterable
 
-    from webrtc.streams import ReadableStream, ReadableStreamDefaultController
+    from webrtc.streams import ReadableStreamDefaultController
 
 #: A part of a new :obj:`Blob`. It can be a :obj:`str`, a bytes-like object or another :obj:`Blob`.
 BlobPart = Union[str, bytes, bytearray, memoryview, 'Blob']
 _T = TypeVar('_T')
 
-# the printable ASCII range of a MIME type
-_MIN_TYPE_CHAR = 0x20
-_MAX_TYPE_CHAR = 0x7E
-# the bytes a stream of a blob reads at once
-_CHUNK_SIZE = 65536
+_PRINTABLE_ASCII = range(0x20, 0x7F)
+_STREAM_CHUNK_SIZE = 65536
+_UTF8_WITHOUT_BOM = 'utf-8-sig'
+_REPLACE_INVALID_BYTES = 'replace'
 
 
 def _done(value: _T) -> asyncio.Future[_T]:
@@ -47,27 +46,24 @@ def _done(value: _T) -> asyncio.Future[_T]:
 
 
 def _content_type(value: str) -> str:
-    """The type of a blob: lowercased, or empty if it has characters outside of U+0020-U+007E."""
     value = str(value)
-    printable = all(_MIN_TYPE_CHAR <= ord(c) <= _MAX_TYPE_CHAR for c in value)
+    printable = all(ord(char) in _PRINTABLE_ASCII for char in value)
     return value.lower() if printable else ''
 
 
-def _native_endings(text: str) -> str:
-    """Converts every CR LF, CR and LF to the line ending of the platform."""
+def _with_platform_line_endings(text: str) -> str:
     return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', os.linesep)
 
 
 def _clamped_index(index: int, size: int) -> int:
-    """An index of :meth:`Blob.slice`, counted from the end if negative and clamped to the bytes."""
-    if index < 0:
+    counts_from_end = index < 0
+    if counts_from_end:
         return max(size + index, 0)
     return min(index, size)
 
 
 def _decode(data: builtins.bytes) -> str:
-    # UTF-8 decode: a leading BOM is dropped and invalid bytes become U+FFFD
-    return data.decode('utf-8-sig', 'replace')
+    return data.decode(_UTF8_WITHOUT_BOM, _REPLACE_INVALID_BYTES)
 
 
 @dataclass
@@ -87,16 +83,14 @@ class BlobPropertyBag(Dictionary):
     endings: EndingType | EndingTypeValue = EndingType.transparent
 
 
-class _Source:
-    """The underlying source of a stream of a blob, which reads it a chunk at a time."""
-
+class _BlobSource:
     def __init__(self, data: builtins.bytes, *, text: bool) -> None:
         self._data = data
         self._offset = 0
-        self._decoder = codecs.getincrementaldecoder('utf-8-sig')('replace') if text else None
+        self._decoder = codecs.getincrementaldecoder(_UTF8_WITHOUT_BOM)(_REPLACE_INVALID_BYTES) if text else None
 
     def pull(self, controller: ReadableStreamDefaultController[bytes | str]) -> None:
-        chunk = self._data[self._offset : self._offset + _CHUNK_SIZE]
+        chunk = self._data[self._offset : self._offset + _STREAM_CHUNK_SIZE]
         self._offset += len(chunk)
         final = self._offset >= len(self._data)
 
@@ -140,7 +134,7 @@ class Blob:
             elif isinstance(part, str):
                 text = usv_string(part)
                 if native:
-                    text = _native_endings(text)
+                    text = _with_platform_line_endings(text)
                 chunks.append(text.encode())
             else:
                 chunks.append(bytes(memoryview(part)))
@@ -221,7 +215,7 @@ class Blob:
         Returns:
             :obj:`webrtc.ReadableStream` of :obj:`bytes`: The stream.
         """
-        return webrtc.ReadableStream(_Source(self._bytes, text=False))
+        return ReadableStream(_BlobSource(self._bytes, text=False))
 
     def text_stream(self) -> ReadableStream[str]:
         """Returns a stream of :obj:`str` chunks, decoded from the bytes the same way :meth:`text` does.
@@ -231,9 +225,8 @@ class Blob:
         Returns:
             :obj:`webrtc.ReadableStream` of :obj:`str`: The stream.
         """
-        return webrtc.ReadableStream(_Source(self._bytes, text=True))
+        return ReadableStream(_BlobSource(self._bytes, text=True))
 
-    # the bytes() method hides the builtin in the class
     def __bytes__(self) -> builtins.bytes:
         return self._bytes
 

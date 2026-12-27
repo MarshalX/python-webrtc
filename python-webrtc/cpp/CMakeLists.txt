@@ -30,6 +30,11 @@ if(MSVC)
 else()
   target_compile_options(${MODULE} PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  target_compile_options(${MODULE} PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wthread-safety>)
+  # os: Apple's libc++ annotates its mutexes and locks only on request
+  target_compile_definitions(${MODULE} PRIVATE _LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
+endif()
 
 # Instruments the extension (not the prebuilt libwebrtc), e.g. -DWRTC_SANITIZE=address,undefined with Clang.
 # The interpreter isn't instrumented, so the sanitizer runtime has to be preloaded (see .github/scripts/sanitizers.sh).

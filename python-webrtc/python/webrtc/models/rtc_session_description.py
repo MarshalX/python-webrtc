@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.models.rtc_session_description_init import RTCSessionDescriptionInit
+from webrtc.runtime.native_object import WebRTCObject
 
 if TYPE_CHECKING:
     import webrtc
@@ -41,9 +41,7 @@ class RTCSessionDescription(WebRTCObject[wrtc.RTCSessionDescription]):
     __slots__ = ()
 
     _class = wrtc.RTCSessionDescription
-    _plain_data = True
-    # a value: the setters replace the native object
-    _canonical: ClassVar[bool] = False
+    _one_wrapper_per_native_object: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -74,7 +72,7 @@ class RTCSessionDescription(WebRTCObject[wrtc.RTCSessionDescription]):
 
     @type.setter
     def type(self, value: webrtc.RTCSdpType | webrtc.RTCSdpTypeValue) -> None:
-        self._replace(RTCSessionDescriptionInit(value, self.sdp))
+        self._replace_native_object(RTCSessionDescriptionInit(value, self.sdp))
 
     @property
     def sdp(self) -> str:
@@ -86,10 +84,9 @@ class RTCSessionDescription(WebRTCObject[wrtc.RTCSessionDescription]):
 
     @sdp.setter
     def sdp(self, value: str) -> None:
-        self._replace(RTCSessionDescriptionInit(self.type, value))
+        self._replace_native_object(RTCSessionDescriptionInit(self.type, value))
 
-    def _replace(self, init: RTCSessionDescriptionInit) -> None:
-        # the connection shares the native object
+    def _replace_native_object(self, init: RTCSessionDescriptionInit) -> None:
         self._init_native(wrtc.RTCSessionDescription(init._to_native()))
 
     #: Alias for :attr:`to_json`

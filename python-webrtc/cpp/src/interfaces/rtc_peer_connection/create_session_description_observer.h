@@ -12,7 +12,7 @@
 #include <memory>
 #include <utility>
 
-#include "../../utils/mailbox.h"
+#include "../../utils/completion.h"
 #include "rtc_peer_connection.h"
 
 namespace webrtc {
@@ -21,24 +21,21 @@ namespace webrtc {
 
 namespace python_webrtc {
 
-  // hands the description to `created` for the implicit description of setLocalDescription
   class CreateSessionDescriptionObserver : public webrtc::CreateSessionDescriptionObserver {
   public:
-    CreateSessionDescriptionObserver(std::weak_ptr<RTCPeerConnection> peerConnection,
-                                     std::shared_ptr<Completion> completion,
-                                     std::function<void(const RTCSessionDescription &)> created = nullptr)
-        : _peerConnection(std::move(peerConnection)), _completion(std::move(completion)), _created(std::move(created)) {
-    }
+    CreateSessionDescriptionObserver(std::weak_ptr<RTCPeerConnection> peerConnection, Completion completion,
+                                     std::function<void(const RTCSessionDescription &)> onCreated = nullptr)
+        : _peerConnection(std::move(peerConnection)), _completion(std::move(completion)),
+          _onCreated(std::move(onCreated)) {}
 
     void OnSuccess(webrtc::SessionDescriptionInterface *description) override;
 
     void OnFailure(webrtc::RTCError error) override;
 
   private:
-    // the connection may be gone by the time the description is created
     std::weak_ptr<RTCPeerConnection> _peerConnection;
-    std::shared_ptr<Completion> _completion;
-    std::function<void(const RTCSessionDescription &)> _created;
+    Completion _completion;
+    std::function<void(const RTCSessionDescription &)> _onCreated;
   };
 
 } // namespace python_webrtc

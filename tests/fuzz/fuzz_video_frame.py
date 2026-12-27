@@ -21,11 +21,10 @@ with atheris.instrument_imports():
     import webrtc
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 FORMATS = list(webrtc.VideoPixelFormat)
-# what the specification lets these raise, and BufferError for read-only buffers; anything else is a bug
-EXPECTED = (TypeError, ValueError, BufferError, webrtc.NotSupportedError, webrtc.InvalidStateError)
+ALLOWED_ERRORS = (TypeError, ValueError, BufferError, webrtc.NotSupportedError, webrtc.InvalidStateError)
 
 loop = asyncio.new_event_loop()
 
@@ -138,7 +137,7 @@ def test_one_input(data: bytes) -> None:
     try:
         frame = webrtc.VideoFrame(inp.buffer(inp.small(1 << 15)), init)
         exercise(inp, frame)
-    except EXPECTED:
+    except ALLOWED_ERRORS:
         pass
 
 

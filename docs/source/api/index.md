@@ -39,7 +39,7 @@ The `DOMException` names of the specifications.
 :::
 
 :::{grid-item-card} {octicon}`bell;1em;sd-mr-1` EventTarget
-:link: events
+:link: event_target
 :link-type: doc
 
 Registering and removing event handlers, and what they keep alive.
@@ -75,9 +75,11 @@ interfaces/index
 models/index
 enums
 exceptions
-events
+event_target
+event
+dictionary
 streams
 openh264
 loopback
-base
+native_object
 ```

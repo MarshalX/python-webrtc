@@ -12,9 +12,7 @@ See https://wrtc.marshal.dev/guides/pipecat/.
 
 from __future__ import annotations
 
-import asyncio
 import functools
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from loguru import logger
@@ -29,24 +27,20 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport
-
-# private, pinned by the names test: the sampling stays the same as other transports'
 from pipecat.transports.video_in_sampler import (
-    _capture_framerate,  # ruff: ignore[import-private-name]
-    _VideoInSamplers,  # ruff: ignore[import-private-name]
+    _capture_framerate,  # ruff: ignore[import-private-name] - samples as other transports do
+    _VideoInSamplers,  # ruff: ignore[import-private-name] - samples as other transports do
 )
-from pipecat.utils.shared import acquires, releases
 
 import webrtc
-from webrtc.pipecat._media import AudioPacer, AudioReader, VideoWriter, read_track, video_image
-from webrtc.pipecat.connection import (
-    AUDIO_TRANSCEIVER_INDEX,
-    SCREEN_VIDEO_TRANSCEIVER_INDEX,
-    VIDEO_TRANSCEIVER_INDEX,
-    SmallWebRTCConnection,
-)
+from webrtc.pipecat._audio import AudioReader
+from webrtc.pipecat._client import CAM_VIDEO_SOURCE, MIC_AUDIO_SOURCE, SCREEN_VIDEO_SOURCE, Callbacks, _Client
+from webrtc.pipecat._tracks import read_track
+from webrtc.pipecat._video import video_image
+from webrtc.pipecat.connection import SmallWebRTCConnection  # ruff: ignore[typing-only-first-party-import]
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Awaitable, Callable
 
     from pipecat.frames.frames import (
@@ -64,197 +58,8 @@ if TYPE_CHECKING:
     from pipecat.processors.frame_processor import FrameProcessorSetup
     from pipecat.transports.base_transport import TransportParams
 
-CAM_VIDEO_SOURCE = 'camera'
-SCREEN_VIDEO_SOURCE = 'screenVideo'
-MIC_AUDIO_SOURCE = 'microphone'
-
-# the samplers are keyed by participant, and there's one
-_PEER_ID = 'peer'
-_SOURCES_BY_RECEIVER = {
-    AUDIO_TRANSCEIVER_INDEX: MIC_AUDIO_SOURCE,
-    VIDEO_TRANSCEIVER_INDEX: CAM_VIDEO_SOURCE,
-    SCREEN_VIDEO_TRANSCEIVER_INDEX: SCREEN_VIDEO_SOURCE,
-}
+_ONLY_PARTICIPANT_ID = 'peer'
 _VIDEO_SOURCES = (CAM_VIDEO_SOURCE, SCREEN_VIDEO_SOURCE)
-
-
-@dataclass
-class _Callbacks:
-    on_client_connected: Callable[[SmallWebRTCConnection], Awaitable[None]]
-    on_client_disconnected: Callable[[SmallWebRTCConnection], Awaitable[None]]
-    on_app_message: Callable[[object, str], Awaitable[None]]
-    on_track_status: Callable[[str, bool], Awaitable[None]]
-
-
-class _Client:
-    """The client behind a connection, shared by the input and the output."""
-
-    def __init__(self, connection: SmallWebRTCConnection, callbacks: _Callbacks) -> None:
-        self.connection = connection
-        self._callbacks = callbacks
-        self._params: TransportParams | None = None
-        self.audio_in_sample_rate = 0
-        self.audio_out_sample_rate = 0
-
-        # a restart replaces it, and the tracks with it
-        self._pc: webrtc.RTCPeerConnection | None = None
-        self._closing = False
-        self._tracks: dict[str, webrtc.MediaStreamTrack | None] = dict.fromkeys(_SOURCES_BY_RECEIVER.values())
-        self._enabled = dict.fromkeys(_SOURCES_BY_RECEIVER.values(), True)
-        self._tracks_changed = asyncio.Event()
-        self._audio_out: AudioPacer | None = None
-        self._video_out: VideoWriter | None = None
-        # app messages wait for on_client_connected
-        self._connecting = asyncio.Lock()
-        # closed fired before this was made, so the bot learns it once it connects
-        self._left_before = connection.closed
-
-        connection.add_event_handler('connected', self._on_connected)
-        connection.add_event_handler('closed', self._on_closed)
-        connection.add_event_handler('track-started', self._on_track_started)
-        connection.add_event_handler('track-status', self._on_track_status)
-        connection.add_event_handler('app-message', self._on_app_message)
-
-    async def setup(self, params: TransportParams, setup: FrameProcessorSetup) -> None:
-        self._params = params
-        self.audio_in_sample_rate = params.audio_in_sample_rate or setup.audio_in_sample_rate
-        self.audio_out_sample_rate = params.audio_out_sample_rate or setup.audio_out_sample_rate
-
-    # both the input and the output call these; the first connects, the last disconnects
-    @acquires('connection')
-    async def connect(self) -> None:
-        logger.info('Connecting to the client of {}', self.connection.pc_id)
-        await self.connection.connect()
-        if self._left_before:
-            self._left_before = False
-            await self._on_closed(self.connection)
-
-    @releases('connection')
-    async def disconnect(self) -> None:
-        if not self._closing:
-            logger.info('Disconnecting from the client of {}', self.connection.pc_id)
-            self._closing = True
-            await self.connection.disconnect()
-        await self._close_outputs()
-
-    def can_send(self) -> bool:
-        return self.connection.is_connected() and not self._closing
-
-    def is_enabled(self, source: str) -> bool:
-        """Whether the client offered a source and hasn't turned it off."""
-        return self._tracks[source] is not None and self._enabled[source]
-
-    async def live_track(self, source: str, *, ended: webrtc.MediaStreamTrack | None = None) -> webrtc.MediaStreamTrack:
-        """Waits for a live track of a source other than ``ended``, whose state may not say ended yet."""
-        while True:
-            changed = self._tracks_changed
-            track = self._tracks[source]
-            if track is not None and track is not ended and track.ready_state == webrtc.MediaStreamTrackState.live:
-                return track
-            _ = await changed.wait()
-
-    async def write_audio(self, frame: OutputAudioRawFrame) -> bool:
-        pacer = self._audio_out
-        if pacer is None or not self.can_send():
-            return False
-        return await pacer.write(frame.audio, frame.num_channels)
-
-    def interrupt_audio(self) -> None:
-        if self._audio_out is not None:
-            self._audio_out.interrupt()
-
-    async def write_video(self, frame: OutputImageRawFrame) -> bool:
-        writer = self._video_out
-        if writer is None or not self.can_send():
-            return False
-        return await writer.write(frame)
-
-    def send_message(self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame) -> None:
-        if self._closing:
-            logger.debug('Disconnecting, dropping a message to the client: {}', frame.message)
-            return
-        self.connection.send_app_message(frame.message)
-
-    async def _on_connected(self, connection: SmallWebRTCConnection) -> None:
-        pc = connection.pc
-        # the same peer connection recovered, and the client stayed
-        if self._params is None or self._closing or pc is self._pc:
-            return
-
-        async with self._connecting:
-            # as below, while an earlier one was handled
-            if self._closing or connection.closed or pc is not connection.pc:
-                return
-            logger.debug('The client of {} connected', connection.pc_id)
-            self._pc = pc
-            # the client announces the new connection's tracks again
-            self._enabled = dict.fromkeys(self._enabled, True)
-            self._take_tracks(self._params)
-            await self._send_outputs(self._params)
-            # the client may have left, or the bot disconnected, meanwhile
-            if self._pc is pc and not self._closing and not connection.closed:
-                await self._callbacks.on_client_connected(connection)
-
-    async def _on_track_started(self, connection: SmallWebRTCConnection, _track: webrtc.MediaStreamTrack) -> None:
-        # a renegotiation that added a source
-        if self._params is not None and connection.pc is self._pc and not self._closing:
-            self._take_tracks(self._params)
-
-    async def _on_closed(self, connection: SmallWebRTCConnection) -> None:
-        logger.debug('The connection {} closed', connection.pc_id)
-        self._pc = None
-        self._set_tracks(dict.fromkeys(self._tracks))
-        await self._close_outputs()
-        if not self._closing:
-            await self._callbacks.on_client_disconnected(connection)
-
-    async def _on_track_status(self, _connection: SmallWebRTCConnection, receiver_index: int, enabled: bool) -> None:
-        source = _SOURCES_BY_RECEIVER.get(receiver_index)
-        if source is None:
-            return
-        self._enabled[source] = enabled
-        await self._callbacks.on_track_status(source, enabled)
-
-    async def _on_app_message(self, connection: SmallWebRTCConnection, message: object) -> None:
-        async with self._connecting:
-            await self._callbacks.on_app_message(message, connection.pc_id)
-
-    def _take_tracks(self, params: TransportParams) -> None:
-        """Takes the current peer connection's tracks of the sources the bot reads."""
-        tracks: dict[str, webrtc.MediaStreamTrack | None] = dict.fromkeys(self._tracks)
-        if params.audio_in_enabled:
-            tracks[MIC_AUDIO_SOURCE] = self.connection.audio_input_track()
-        if params.video_in_enabled:
-            tracks[CAM_VIDEO_SOURCE] = self.connection.video_input_track()
-            tracks[SCREEN_VIDEO_SOURCE] = self.connection.screen_video_input_track()
-        self._set_tracks(tracks)
-
-    def _set_tracks(self, tracks: dict[str, webrtc.MediaStreamTrack | None]) -> None:
-        self._tracks = tracks
-        changed, self._tracks_changed = self._tracks_changed, asyncio.Event()
-        changed.set()
-
-    async def _send_outputs(self, params: TransportParams) -> None:
-        """Sends the bot's audio and video on the current peer connection."""
-        # created before the first wait, so a close during it closes both
-        if params.audio_out_enabled and self._audio_out is None:
-            self._audio_out = AudioPacer(self.audio_out_sample_rate, auto_silence=params.audio_out_auto_silence)
-        if params.video_out_enabled and self._video_out is None:
-            self._video_out = VideoWriter()
-
-        audio_out, video_out = self._audio_out, self._video_out
-        if audio_out is not None:
-            await self.connection.replace_audio_track(audio_out.track)
-        if video_out is not None:
-            await self.connection.replace_video_track(video_out.track)
-
-    async def _close_outputs(self) -> None:
-        audio_out, self._audio_out = self._audio_out, None
-        video_out, self._video_out = self._video_out, None
-        if audio_out is not None:
-            await audio_out.close()
-        if video_out is not None:
-            video_out.close()
 
 
 class SmallWebRTCInputTransport(BaseInputTransport):
@@ -290,7 +95,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
     async def cleanup(self) -> None:
         """Stops reading and disconnects, if it hasn't yet."""
         await super().cleanup()
-        await self._teardown()
+        await self._stop_reading_and_release_client()
 
     async def start(self, frame: StartFrame) -> None:
         """Starts reading the microphone.
@@ -310,7 +115,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
             frame: The end frame.
         """
         await super().stop(frame)
-        await self._teardown()
+        await self._stop_reading_and_release_client()
 
     async def cancel(self, frame: CancelFrame) -> None:
         """Stops reading and disconnects right away.
@@ -319,7 +124,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
             frame: The cancel frame.
         """
         await super().cancel(frame)
-        await self._teardown()
+        await self._stop_reading_and_release_client()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Processes a frame, answering image requests.
@@ -355,9 +160,9 @@ class SmallWebRTCInputTransport(BaseInputTransport):
             await self._answer_image_requests([frame], f"The client isn't sending {frame.video_source} video.")
             return
 
-        if not self._video_samplers.is_capturing(_PEER_ID, frame.video_source):
-            self._video_samplers.capture(_PEER_ID, frame.video_source, None)
-        _ = self._video_samplers.add_request(_PEER_ID, frame.video_source, frame)
+        if not self._video_samplers.is_capturing(_ONLY_PARTICIPANT_ID, frame.video_source):
+            self._video_samplers.capture(_ONLY_PARTICIPANT_ID, frame.video_source, None)
+        _ = self._video_samplers.add_request(_ONLY_PARTICIPANT_ID, frame.video_source, frame)
         self._start_video(frame.video_source)
 
     async def capture_participant_media(self, source: str = CAM_VIDEO_SOURCE, framerate: int | None = None) -> None:
@@ -372,7 +177,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
                 self._start_audio()
             return
         if source in _VIDEO_SOURCES:
-            self._video_samplers.capture(_PEER_ID, source, framerate)
+            self._video_samplers.capture(_ONLY_PARTICIPANT_ID, source, framerate)
             self._start_video(source)
 
     async def stop_video(self, video_source: str) -> None:
@@ -381,7 +186,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
         Args:
             video_source: ``'camera'`` or ``'screenVideo'``.
         """
-        requests = self._video_samplers.take_requests(_PEER_ID, video_source)
+        requests = self._video_samplers.take_requests(_ONLY_PARTICIPANT_ID, video_source)
         await self._answer_image_requests(requests, f'The client turned off its {video_source} video.')
 
     async def remove_all_video(self) -> None:
@@ -405,7 +210,6 @@ class SmallWebRTCInputTransport(BaseInputTransport):
         track: webrtc.MediaStreamTrack | None = None
         try:
             while True:
-                # a restart brings a new track
                 track = await self._client.live_track(MIC_AUDIO_SOURCE, ended=track)
                 await reader.read(track, push)
         except Exception:  # ruff: ignore[blind-except]
@@ -424,7 +228,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
     async def _handle_video_frame(self, source: str, frame: webrtc.AudioData | webrtc.VideoFrame) -> None:
         if not isinstance(frame, webrtc.VideoFrame) or not self._client.is_enabled(source):
             return
-        due, request = self._video_samplers.sample(_PEER_ID, source)
+        due, request = self._video_samplers.sample(_ONLY_PARTICIPANT_ID, source)
         if not due:
             return
 
@@ -445,8 +249,7 @@ class SmallWebRTCInputTransport(BaseInputTransport):
         for task in tasks:
             await self.cancel_task(task)
 
-    async def _teardown(self) -> None:
-        """Stops reading and releases the client."""
+    async def _stop_reading_and_release_client(self) -> None:
         if self._receive_audio_task is not None:
             await self.cancel_task(self._receive_audio_task)
             self._receive_audio_task = None
@@ -583,7 +386,7 @@ class SmallWebRTCTransport(BaseTransport):
     ) -> None:
         super().__init__(input_name=input_name, output_name=output_name)
         self._params = params
-        callbacks = _Callbacks(
+        callbacks = Callbacks(
             on_client_connected=self._on_client_connected,
             on_client_disconnected=self._on_client_disconnected,
             on_app_message=self._on_app_message,
@@ -685,16 +488,18 @@ class SmallWebRTCTransport(BaseTransport):
         await self._call_event_handler('on_app_message', message, sender)
 
     async def _on_client_connected(self, connection: SmallWebRTCConnection) -> None:
-        # before the handlers, so a handler capturing a source itself wins
         if self._input is not None:
-            for video_source, source_params in self._params.video_in_sources.items():
-                if self._input._supports_video_in_source(video_source):
-                    framerate = 0 if source_params.on_request_only else source_params.framerate
-                    await self._input.capture_participant_media(source=video_source, framerate=framerate)
+            await self._capture_sources_handlers_may_override(self._input)
 
         await self._call_event_handler('on_client_connected', connection)
         if self._input is not None:
             await self._input.push_frame(ClientConnectedFrame())
+
+    async def _capture_sources_handlers_may_override(self, input_transport: SmallWebRTCInputTransport) -> None:
+        for video_source, source_params in self._params.video_in_sources.items():
+            if input_transport._supports_video_in_source(video_source):  # ruff: ignore[private-member-access] the framework's
+                framerate = 0 if source_params.on_request_only else source_params.framerate
+                await input_transport.capture_participant_media(source=video_source, framerate=framerate)
 
     async def _on_client_disconnected(self, connection: SmallWebRTCConnection) -> None:
         if self._input is not None:
@@ -704,3 +509,13 @@ class SmallWebRTCTransport(BaseTransport):
     async def _on_track_status(self, source: str, enabled: bool) -> None:
         if self._input is not None and source != MIC_AUDIO_SOURCE and not enabled:
             await self._input.stop_video(source)
+
+
+__all__ = [
+    'CAM_VIDEO_SOURCE',
+    'MIC_AUDIO_SOURCE',
+    'SCREEN_VIDEO_SOURCE',
+    'SmallWebRTCInputTransport',
+    'SmallWebRTCOutputTransport',
+    'SmallWebRTCTransport',
+]

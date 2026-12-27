@@ -14,11 +14,9 @@ import math
 import pathlib
 from dataclasses import dataclass, field
 
-# the frame number, as bits in blocks of luma at the top left of a frame
-BITS = 16
-BLOCK = 16
-#: the rows and the columns of a block that are read
-BLOCK_CENTER = range(5, 11)
+NUMBER_BITS = 16
+LUMA_BLOCK_SIDE = 16
+SAMPLED_ROWS_AND_COLUMNS = range(5, 11)
 LUMA_ONE = 235
 LUMA_ZERO = 16
 LUMA_THRESHOLD = 125
@@ -35,20 +33,24 @@ def load_raw(path: str, width: int, height: int) -> list[bytes]:
 def numbered(frame: bytes, width: int, number: int) -> bytes:
     """A copy of an I420 frame with the number drawn in its luma."""
     copy = bytearray(frame)
-    for bit in range(BITS):
+    for bit in range(NUMBER_BITS):
         is_one = (number >> bit) & 1 != 0
-        block = bytes([LUMA_ONE if is_one else LUMA_ZERO]) * BLOCK
-        for y in range(BLOCK):
-            start = y * width + bit * BLOCK
-            copy[start : start + BLOCK] = block
+        block = bytes([LUMA_ONE if is_one else LUMA_ZERO]) * LUMA_BLOCK_SIDE
+        for y in range(LUMA_BLOCK_SIDE):
+            start = y * width + bit * LUMA_BLOCK_SIDE
+            copy[start : start + LUMA_BLOCK_SIDE] = block
     return bytes(copy)
 
 
 def read_number(luma: bytes | bytearray, stride: int) -> int:
     """The number drawn in a luma plane, read at the centers of the blocks, away from compression blur."""
     number = 0
-    for bit in range(BITS):
-        samples = [luma[y * stride + bit * BLOCK + x] for y in BLOCK_CENTER for x in BLOCK_CENTER]
+    for bit in range(NUMBER_BITS):
+        samples = [
+            luma[y * stride + bit * LUMA_BLOCK_SIDE + x]
+            for y in SAMPLED_ROWS_AND_COLUMNS
+            for x in SAMPLED_ROWS_AND_COLUMNS
+        ]
         if sum(samples) / len(samples) > LUMA_THRESHOLD:
             number |= 1 << bit
     return number

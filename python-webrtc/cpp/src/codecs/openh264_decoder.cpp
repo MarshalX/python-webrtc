@@ -33,7 +33,7 @@ namespace python_webrtc {
     _decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &traceLevel);
 
     SDecodingParam param{};
-    // a concealed picture is garbage to the viewer, an error makes libwebrtc ask for a key frame
+    // libwebrtc: an error makes it ask for a key frame, a concealed picture would be shown broken
     param.eEcActiveIdc = ERROR_CON_DISABLE;
     param.sVideoProperty.size = sizeof(param.sVideoProperty);
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
@@ -60,8 +60,8 @@ namespace python_webrtc {
     if (state != dsErrorFree) {
       return WEBRTC_VIDEO_CODEC_ERROR;
     }
-    if (info.iBufferStatus != 1) {
-      // parameter sets only, or a frame still waiting for its slices
+    const bool pictureComplete = info.iBufferStatus == 1;
+    if (!pictureComplete) {
       return WEBRTC_VIDEO_CODEC_OK;
     }
 

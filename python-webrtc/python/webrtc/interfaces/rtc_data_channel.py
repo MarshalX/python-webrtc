@@ -15,22 +15,25 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Literal, TypeVar, cast, ov
 from typing_extensions import override
 
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import BinaryType, RTCDataChannelState, RTCPriorityType
-from webrtc.exceptions import _event_error
+from webrtc.interfaces.native_events import BYTES_SENT, event_error
 from webrtc.models.blob import Blob
-from webrtc.models.dictionary import Dictionary
-from webrtc.models.events import Event, MessageEvent, RTCErrorEvent, RTCErrorEventInit
-from webrtc.utils.events import AnyHandler, EventTarget, HandlerDecorator
+from webrtc.models.events import MessageEvent, RTCErrorEvent, RTCErrorEventInit
+from webrtc.runtime.event_target import EventTarget, HandlerDecorator
+from webrtc.runtime.handlers import AnyHandler
+from webrtc.runtime.native_object import WebRTCObject
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 from webrtc.utils.strings import usv_utf8
 
 if TYPE_CHECKING:
     import webrtc
     from webrtc.enums import BinaryTypeValue, RTCPriorityTypeValue
+    from webrtc.runtime.event import Event
 
 #: The largest unsigned short, which bounds the label, the protocol and the retransmission limits of a channel
 MAX_UNSIGNED_SHORT = 65535
+_RESERVED_STREAM_ID = 65535
 
 
 def check_utf8_length(name: str, value: str) -> None:
@@ -80,12 +83,6 @@ class RTCDataChannelInit(Dictionary):
     priority: RTCPriorityType | RTCPriorityTypeValue = RTCPriorityType.low
 
     def _check(self) -> None:
-        """Checks the members, as the specification requires.
-
-        Raises:
-            TypeError: If a member is out of range, or both ``max_packet_life_time`` and ``max_retransmits`` are
-                set, or ``negotiated`` is set without ``id``.
-        """
         check_utf8_length('protocol', self.protocol)
         for name in ('max_packet_life_time', 'max_retransmits', 'id'):
             value = getattr(self, name)
@@ -101,9 +98,8 @@ class RTCDataChannelInit(Dictionary):
         if self.id is None:
             msg = 'a negotiated channel needs an id'
             raise TypeError(msg)
-        # the last stream id is reserved
-        if self.id == MAX_UNSIGNED_SHORT:
-            msg = f'id must be from 0 to {MAX_UNSIGNED_SHORT - 1}, not {self.id}'
+        if self.id == _RESERVED_STREAM_ID:
+            msg = f'id must be from 0 to {_RESERVED_STREAM_ID - 1}, not {self.id}'
             raise TypeError(msg)
 
     #: Alias for :attr:`max_packet_life_time`
@@ -114,6 +110,8 @@ class RTCDataChannelInit(Dictionary):
 
 _DataChannelStateEvent = Literal['open', 'bufferedamountlow', 'closing', 'close']
 _DataChannelEvent = Literal[_DataChannelStateEvent, 'message', 'error']
+_EVENTS_CHANGING_READY_STATE = frozenset({'open', 'closing', 'close'})
+_EVENTS_OF_OPEN_CHANNEL = frozenset({'open', 'message'})
 _R = TypeVar('_R')
 
 
@@ -140,12 +138,7 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
     __slots__ = ()
 
     _class = wrtc.RTCDataChannel
-    # handlers that keep a channel alive in each state, for the events it can still fire, per spec
-    _KEEPING: ClassVar[dict[RTCDataChannelState, frozenset[str]]] = {
-        RTCDataChannelState.connecting: frozenset({'open', 'message', 'error', 'closing', 'close'}),
-        RTCDataChannelState.open: frozenset({'message', 'error', 'closing', 'close'}),
-        RTCDataChannelState.closing: frozenset({'error', 'close'}),
-    }
+    _final_events = frozenset({'close'})
 
     @overload
     def on(self, name: _DataChannelStateEvent, handler: None = None) -> HandlerDecorator[Event]: ...
@@ -181,6 +174,7 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
         Raises:
             ValueError: If the channel has no such event.
             RuntimeError: If called outside of a running event loop.
+            webrtc.InvalidStateError: If the channel is used from another event loop, which is still open.
         """
         return self._add(name, handler, once=False)
 
@@ -218,58 +212,38 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
         Raises:
             ValueError: If the channel has no such event.
             RuntimeError: If called outside of a running event loop.
+            webrtc.InvalidStateError: If the channel is used from another event loop, which is still open.
         """
         return self._add(name, handler, once=True)
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
-        # readyState changes along with the events
-        if name in {'open', 'closing', 'close'}:
+    def _apply_event(self, name: str, *args: object) -> None:
+        if name in _EVENTS_CHANGING_READY_STATE:
             (state,) = cast('tuple[RTCDataChannelState]', args)
             self._native_obj._surfaceState(state)
-        elif name == '_sent':
+        elif name == BYTES_SENT:
             (sent,) = cast('tuple[wrtc._SentBytes]', args)
-            if self._native_obj._decreaseBufferedAmount(sent):
-                # in the same task as the decrease, before anything that arrived meanwhile
+            dropped_to_threshold = self._native_obj._decreaseBufferedAmount(sent)
+            if dropped_to_threshold:
                 self._dispatch('bufferedamountlow')
 
     @override
-    def _activity(self) -> str | None:
-        state = self.ready_state
-        keeping = self._KEEPING.get(state)
-        # the native state follows the connection's close later
-        if keeping is None or not self._open():
-            return None
-        if state == RTCDataChannelState.open and not self._native_obj._openDelivered:
-            # an announced channel reads open before its open event
-            keeping |= {'open'}
-        handled = self.event_names() & keeping
-        if len(handled) > 0:
-            return f'{state.value} with {", ".join(sorted(handled))} handlers'
-        return 'data queued' if self.buffered_amount > 0 else None
-
-    @override
-    def _changes_activity(self, name: str) -> bool:
-        # only a sent message that empties the queue changes activity
-        if name == 'message':
-            return False
-        return name != '_sent' or self.buffered_amount == 0
+    def _over(self) -> bool:
+        return self.ready_state == RTCDataChannelState.closed or not self._open()
 
     @override
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
         native = self._native_obj
-        if name in {'open', 'message'} and native.readyState != RTCDataChannelState.open:
-            # discarded: closed before open, or a message once closing
+        if name in _EVENTS_OF_OPEN_CHANNEL and native.readyState != RTCDataChannelState.open:
             return None
         if name == 'message':
             (data,) = args
-            # binary_type as of delivery, per the specification
             if isinstance(data, bytes) and native.binaryType == BinaryType.blob:
                 data = Blob([data])
             return MessageEvent(name, cast('str | bytes | Blob', data))
         if name == 'error':
             (error,) = cast('tuple[wrtc.RTCCallbackException]', args)
-            return RTCErrorEvent(name, RTCErrorEventInit(_event_error(error)))
+            return RTCErrorEvent(name, RTCErrorEventInit(event_error(error)))
         return super()._create_event(name, *args)
 
     @property
@@ -412,14 +386,7 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
             msg = f'data must be str, bytes-like or Blob, not {type(data).__name__}'
             raise TypeError(msg)
 
-        native = self._native_obj
-        # only the first queued message changes activity ('data queued')
-        if native.bufferedAmount == 0:
-            with self._changing():
-                _ = native.send(message, binary=binary)
-        elif native.send(message, binary=binary):
-            # the queue emptied meanwhile, on another thread
-            self._update()
+        _ = self._native_obj.send(message, binary=binary)
 
     def close(self) -> None:
         """Starts closing the channel, but messages queued before are still sent.
@@ -427,8 +394,7 @@ class RTCDataChannel(WebRTCObject[wrtc.RTCDataChannel], EventTarget[_DataChannel
         It does nothing if the channel is already closing.
         See :mdn:`RTCDataChannel/close`.
         """
-        with self._changing():
-            self._native_obj.close()
+        self._native_obj.close()
 
     #: Alias for :attr:`binary_type`
     binaryType = binary_type

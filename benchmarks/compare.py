@@ -37,8 +37,7 @@ def _load(path: pathlib.Path) -> Run:
     return cast('Run', json.loads(path.read_text(encoding='utf-8')))
 
 
-def _values(suite: str, run: Run) -> dict[Metric, float]:
-    """The charted medians of a suite in a run, none if it didn't run the suite."""
+def _charted_medians(suite: str, run: Run) -> dict[Metric, float]:
     if suite not in run['suites']:
         return {}
     return {
@@ -50,8 +49,7 @@ def _values(suite: str, run: Run) -> dict[Metric, float]:
     }
 
 
-def _number(value: float | None) -> str:
-    """At least three significant digits, without an exponent."""
+def _three_significant_digits(value: float | None) -> str:
     if value is None or value == 0:
         return markdown.number(value, 0)
     magnitude = math.floor(math.log10(abs(value)))
@@ -59,8 +57,7 @@ def _number(value: float | None) -> str:
     return markdown.number(value, digits)
 
 
-def _change(metric: Metric, before: float | None, after: float | None) -> tuple[str, str]:
-    """After over before, and whether that's better, worse or the same."""
+def _ratio_and_verdict(metric: Metric, before: float | None, after: float | None) -> tuple[str, str]:
     if before is None:
         return '-', 'only after'
     if after is None:
@@ -85,17 +82,16 @@ def _row(metric: Metric, before: float | None, after: float | None, *, with_libr
         metric.title,
         metric.case,
         *library,
-        _number(before),
-        _number(after),
-        *_change(metric, before, after),
+        _three_significant_digits(before),
+        _three_significant_digits(after),
+        *_ratio_and_verdict(metric, before, after),
         '↓' if metric.lower_is_better else '↑',
     ]
 
 
-def _suite(suite: str, before: Run, after: Run) -> list[str]:
-    """The table of a suite: a row a metric, case and library in either run, grouped by metric."""
-    old = _values(suite, before)
-    new = _values(suite, after)
+def _suite_table(suite: str, before: Run, after: Run) -> list[str]:
+    old = _charted_medians(suite, before)
+    new = _charted_medians(suite, after)
     metrics = list(dict.fromkeys([*old, *new]))
     titles = list(dict.fromkeys(metric.title for metric in metrics))
     metrics.sort(key=lambda metric: titles.index(metric.title))
@@ -123,7 +119,7 @@ def compare(before: Run, after: Run) -> str:
     ]
     for suite in SUITES:
         if suite in before['suites'] or suite in after['suites']:
-            lines += _suite(suite, before, after)
+            lines += _suite_table(suite, before, after)
     return '\n'.join(lines)
 
 

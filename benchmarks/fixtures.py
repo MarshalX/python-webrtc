@@ -18,8 +18,9 @@ from benchmarks.runner import BENCHMARKS
 
 FIXTURES = BENCHMARKS / 'fixtures'
 SECONDS = 20
-#: raw frames are looped, so a short clip keeps the senders' memory low at 4K
-RAW_FRAMES = 15
+LOOPED_RAW_FRAMES = 15
+ONE_SLICE_A_FRAME = ('-x264-params', 'sliced-threads=0')
+NO_B_FRAMES = ('-bf', '0')
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,9 @@ def _encoder(video: Video, codec: str) -> list[str]:
     profile = 'high' if codec == 'H264-High' else 'baseline'
     return [
         *('-c:v', 'libx264', '-profile:v', profile, '-preset', 'veryfast', '-tune', 'zerolatency'),
-        # one slice a frame, no B-frames: what a WebRTC sender sends
-        *('-x264-params', 'sliced-threads=0', '-bf', '0', '-bufsize', str(video.bitrate), *rate),
+        *ONE_SLICE_A_FRAME,
+        *NO_B_FRAMES,
+        *('-bufsize', str(video.bitrate), *rate),
     ]
 
 
@@ -85,7 +87,7 @@ def encoded(video: Video, codec: str) -> str:
 
 def raw(video: Video) -> str:
     """Raw I420 frames of the video, for the libraries to encode."""
-    seconds = RAW_FRAMES / video.fps
+    seconds = LOOPED_RAW_FRAMES / video.fps
     arguments = [*_testsrc(video, seconds), '-pix_fmt', 'yuv420p', '-f', 'rawvideo']
     return _generate(f'raw-{video.width}x{video.height}.yuv', arguments)
 

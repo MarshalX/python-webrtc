@@ -101,15 +101,13 @@ async def _counts(answerer: Driver, connections: Sequence[Connection]) -> list[C
     return list(await asyncio.gather(*(answerer.count(connection.callee) for connection in connections)))
 
 
-def _rate(before: Sequence[Count], after: Sequence[Count], key: Literal['bytes', 'messages']) -> float:
-    """The sum of the rates of the connections between two counts, a second."""
+def _rate_of_all(before: Sequence[Count], after: Sequence[Count], key: Literal['bytes', 'messages']) -> float:
     return sum((b[key] - a[key]) / (b['t'] - a['t']) for a, b in zip(before, after))
 
 
 async def _measure(offerer: Driver, answerer: Driver, connections: list[Connection], *, timing: Timing) -> FloodRun:
     await asyncio.sleep(timing.warmup)
 
-    # a count a second over the measured seconds, and the CPU of both processes over them
     samples = [await _counts(answerer, connections)]
     offerer.sampler.start()
     answerer.sampler.start()
@@ -121,8 +119,8 @@ async def _measure(offerer: Driver, answerer: Driver, connections: list[Connecti
     pairs = list(zip(samples, samples[1:]))
     first, last = samples[0], samples[-1]
     return {
-        'mbps': [_rate(before, after, 'bytes') * 8 / 1e6 for before, after in pairs],
-        'messages_per_second': [_rate(before, after, 'messages') for before, after in pairs],
+        'mbps': [_rate_of_all(before, after, 'bytes') * 8 / 1e6 for before, after in pairs],
+        'messages_per_second': [_rate_of_all(before, after, 'messages') for before, after in pairs],
         'megabytes': sum(b['bytes'] - a['bytes'] for a, b in zip(first, last)) / 1e6,
         'cpu_seconds': sum(u.cpu_seconds for u in usage),
     }
@@ -133,11 +131,10 @@ async def _flood(
 ) -> FloodRun:
     await asyncio.gather(*(c.open(ordered=cell.ordered) for c in connections))
 
-    # the floods outlast the warmup and the measured seconds
-    seconds = timing.warmup + (timing.measured + 1) * INTERVAL
+    flood_s = timing.warmup + (timing.measured + 1) * INTERVAL
     floods = asyncio.gather(
         *(
-            offerer.flood(c.caller, size=cell.size, seconds=seconds, low=LOW_WATERMARK, high=HIGH_WATERMARK)
+            offerer.flood(c.caller, size=cell.size, seconds=flood_s, low=LOW_WATERMARK, high=HIGH_WATERMARK)
             for c in connections
         )
     )
@@ -180,14 +177,12 @@ async def ping_run(library: str, timing: Timing, log: IO[bytes]) -> PingRun | No
     return {'rtts_ms': pinged['rtts_ms'], 'sent': round(PING_RATE * timing.ping)}
 
 
-def _name(cell: Cell | None) -> str:
-    """Like ``ordered 64 KB x10`` or ``ping``: what ``--case`` matches."""
+def _case_name(cell: Cell | None) -> str:
     return 'ping' if cell is None else cell.name
 
 
-def _cases(options: Options) -> list[tuple[str, Cell | None]]:
-    """The library and the cell (None for the ping) of each selected case, in a random order."""
-    cells = [cell for cell in (*CELLS, None) if options.selects(_name(cell))]
+def _selected_in_random_order(options: Options) -> list[tuple[str, Cell | None]]:
+    cells = [cell for cell in (*CELLS, None) if options.selects(_case_name(cell))]
     cases = [(library, cell) for library in options.libraries for cell in cells for _ in range(options.repeat)]
     random.shuffle(cases)
     return cases
@@ -196,7 +191,7 @@ def _cases(options: Options) -> list[tuple[str, Cell | None]]:
 def cases(options: Options) -> list[str]:
     """The name of every case of a run, selected or not."""
     del options
-    return [_name(cell) for cell in (*CELLS, None)]
+    return [_case_name(cell) for cell in (*CELLS, None)]
 
 
 async def run(options: Options) -> dict[str, Results]:
@@ -210,8 +205,8 @@ async def run(options: Options) -> dict[str, Results]:
         library: {'flood': {cell.name: [] for cell in CELLS}, 'ping': []} for library in options.libraries
     }
 
-    for library, cell in _cases(options):
-        options.progress(f'datachannel: {library} {_name(cell)}')
+    for library, cell in _selected_in_random_order(options):
+        options.progress(f'datachannel: {library} {_case_name(cell)}')
         if cell is None:
             results[library]['ping'].append(await ping_run(library, timing, options.log))
         else:
@@ -238,7 +233,6 @@ def _cpu_ms_per_mb(runs: list[FloodRun]) -> float:
 
 
 def _by_cell(data: dict[str, Results], metric: Callable[[list[FloodRun]], float]) -> dict[str, dict[str, float]]:
-    """The metric of each cell and library."""
     return {cell.name: {name: metric(_runs(result, cell)) for name, result in data.items()} for cell in CELLS}
 
 

@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 from dataclasses import dataclass, field
 from itertools import starmap
 from typing import TYPE_CHECKING, ClassVar, TypeVar
@@ -19,8 +18,9 @@ from typing_extensions import TypedDict
 
 import wrtc
 from webrtc.enums import MediaType, RTCDegradationPreference, RTCPriorityType, RTCRtpTransceiverDirection
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
+from webrtc.utils.webidl import restricted_double_or_boolean, unsigned_long
 
 if TYPE_CHECKING:
     from webrtc.enums import (
@@ -32,20 +32,16 @@ if TYPE_CHECKING:
 
 _NativeCodecT = TypeVar('_NativeCodecT', bound='wrtc.RtpCodec')
 
-# libwebrtc's bitrate priorities for RTCRtpEncodingParameters.priority, doubling per level from low (the default) at 1.0
-_BITRATE_PRIORITY = {
+_BITRATE_PRIORITIES = {
     RTCPriorityType.very_low: 0.5,
     RTCPriorityType.low: 1.0,
     RTCPriorityType.medium: 2.0,
     RTCPriorityType.high: 4.0,
 }
-# libwebrtc stores max_bitrate in an int
 _MAX_NATIVE_BITRATE = 2**31 - 1
 
-
-def _is_unsigned_long(value: object) -> bool:
-    """Whether a value is an [EnforceRange] unsigned long of WebIDL."""
-    return not isinstance(value, bool) and isinstance(value, int) and 0 <= value < 2**32
+# libwebrtc: an fmtp parameter without a value, like the payload types of RED, is stored under an empty name
+_NO_NAME = ''
 
 
 def _parse_fmtp(line: str | None) -> dict[str, str]:
@@ -58,11 +54,10 @@ def _parse_fmtp(line: str | None) -> dict[str, str]:
         if item == '':
             continue
         if '=' in item:
-            key, _, value = item.partition('=')
-            parameters[key.strip()] = value.strip()
+            name, _, value = item.partition('=')
+            parameters[name.strip()] = value.strip()
         else:
-            # a parameter that isn't a name-value pair, like the payload types of RED, has no name in libwebrtc
-            parameters[''] = item
+            parameters[_NO_NAME] = item
     return parameters
 
 
@@ -72,10 +67,10 @@ def _format_fmtp(parameters: dict[str, str]) -> str | None:
     return ';'.join(starmap(_format_fmtp_item, parameters.items()))
 
 
-def _format_fmtp_item(key: str, value: str) -> str:
-    if key == '':
+def _format_fmtp_item(name: str, value: str) -> str:
+    if name == _NO_NAME:
         return value
-    return f'{key}={value}'
+    return f'{name}={value}'
 
 
 class _CodecMembers(TypedDict, closed=True):
@@ -92,14 +87,12 @@ def _channels_or_one(channels: int | None) -> int:
 
 
 def _nearest_priority(bitrate_priority: float) -> RTCPriorityType:
-    """The priority level whose bitrate priority is the closest to a native one."""
-    return min(_BITRATE_PRIORITY, key=lambda level: abs(_BITRATE_PRIORITY[level] - bitrate_priority))
+    return min(_BITRATE_PRIORITIES, key=lambda level: abs(_BITRATE_PRIORITIES[level] - bitrate_priority))
 
 
 def _codec_members(native: wrtc.RtpCodec) -> _CodecMembers:
-    """The members RTCRtpCodec and RTCRtpCodecParameters share."""
+    # spec: clockRate is required, and libwebrtc reports it for every codec
     clock_rate = native.clockRate
-    # libwebrtc sets it for every codec it reports, while the specification requires it
     if clock_rate is None:
         msg = f'{native.mimeType} has no clock rate'
         raise ValueError(msg)
@@ -138,7 +131,6 @@ class RTCRtpCodec(Dictionary):
         return cls(**_codec_members(native))
 
     def _to_native(self, native_class: type[_NativeCodecT]) -> _NativeCodecT:
-        """Creates a native codec of a class: ``wrtc.RtpCodec`` or ``wrtc.RtpCodecCapability``."""
         kind, _, name = self.mime_type.partition('/')
         if name == '':
             msg = f'{self.mime_type!r} is not a valid MIME type of a codec'
@@ -153,7 +145,6 @@ class RTCRtpCodec(Dictionary):
         return native
 
     def _matches(self, other: RTCRtpCodec) -> bool:
-        # codecs match with a case-insensitive MIME type and the same parameters, in any order
         return (
             self.mime_type.lower() == other.mime_type.lower()
             and self.clock_rate == other.clock_rate
@@ -288,7 +279,7 @@ class RTCRtpEncodingParameters(RTCRtpCodingParameters):
     adaptive_ptime: bool = False
     codec: RTCRtpCodec | None = None
 
-    _dictionaries: ClassVar = {'codec': RTCRtpCodec}
+    _nested_types: ClassVar = {'codec': RTCRtpCodec}
 
     @classmethod
     def _from_native(cls, native: wrtc.RtpEncodingParameters) -> RTCRtpEncodingParameters:
@@ -308,17 +299,11 @@ class RTCRtpEncodingParameters(RTCRtpCodingParameters):
         )
 
     def _for_kind(self, kind: MediaType) -> RTCRtpEncodingParameters:
-        """The encoding for a sender of a kind.
-
-        Returns:
-            :obj:`RTCRtpEncodingParameters`: The encoding, without the members of video ones for audio.
-        """
         if kind == MediaType.video:
             return self
         return dataclasses.replace(self, max_framerate=None, scale_resolution_down_by=None)
 
     def _apply(self, native: wrtc.RtpEncodingParameters) -> wrtc.RtpEncodingParameters:
-        """:meth:`_to_native` into an existing native encoding: sets the members that can be changed."""
         self._check_numbers()
 
         bitrate = self.max_bitrate
@@ -326,7 +311,7 @@ class RTCRtpEncodingParameters(RTCRtpCodingParameters):
         native.maxBitrate = min(bitrate, _MAX_NATIVE_BITRATE) if bitrate is not None else None
         native.maxFramerate = self.max_framerate
         native.scaleResolutionDownBy = self.scale_resolution_down_by
-        native.bitratePriority = _BITRATE_PRIORITY[RTCPriorityType(self.priority)]
+        native.bitratePriority = _BITRATE_PRIORITIES[RTCPriorityType(self.priority)]
         native.networkPriority = self.network_priority
         native.scalabilityMode = self.scalability_mode
         native.adaptivePtime = bool(self.adaptive_ptime)
@@ -334,19 +319,12 @@ class RTCRtpEncodingParameters(RTCRtpCodingParameters):
         return native
 
     def _check_numbers(self) -> None:
-        """Checks the WebIDL types: an [EnforceRange] unsigned long and restricted doubles."""
-        bitrate = self.max_bitrate
-        if bitrate is not None and not _is_unsigned_long(bitrate):
-            msg = f'max_bitrate must be an unsigned 32-bit integer, not {bitrate!r}'
-            raise TypeError(msg)
-
-        for name in ('max_framerate', 'scale_resolution_down_by'):
-            value = getattr(self, name)
-            if value is None:
-                continue
-            if not isinstance(value, (int, float)) or not math.isfinite(value):
-                msg = f'{name} must be a finite number, not {value!r}'
-                raise TypeError(msg)
+        if self.max_bitrate is not None:
+            _ = unsigned_long(self.max_bitrate, 'max_bitrate')
+        if self.max_framerate is not None:
+            _ = restricted_double_or_boolean(self.max_framerate, 'max_framerate')
+        if self.scale_resolution_down_by is not None:
+            _ = restricted_double_or_boolean(self.scale_resolution_down_by, 'scale_resolution_down_by')
 
     def _to_native(self) -> wrtc.RtpEncodingParameters:
         native = self._apply(wrtc.RtpEncodingParameters())
@@ -383,7 +361,7 @@ class RTCRtpParameters(Dictionary):
     rtcp: RTCRtcpParameters
     codecs: list[RTCRtpCodecParameters]
 
-    _dictionaries: ClassVar = {
+    _nested_types: ClassVar = {
         'codecs': RTCRtpCodecParameters,
         'header_extensions': RTCRtpHeaderExtensionParameters,
         'rtcp': RTCRtcpParameters,
@@ -437,7 +415,7 @@ class RTCRtpSendParameters(RTCRtpParameters):
     encodings: list[RTCRtpEncodingParameters]
     degradation_preference: RTCDegradationPreference | RTCDegradationPreferenceValue | None = None
 
-    _dictionaries: ClassVar = {
+    _nested_types: ClassVar = {
         'encodings': RTCRtpEncodingParameters,
         'codecs': RTCRtpCodecParameters,
         'header_extensions': RTCRtpHeaderExtensionParameters,
@@ -497,13 +475,13 @@ class RTCRtpCapabilities(Dictionary):
     codecs: list[RTCRtpCodec]
     header_extensions: list[RTCRtpHeaderExtensionCapability]
 
-    _dictionaries: ClassVar = {'codecs': RTCRtpCodec, 'header_extensions': RTCRtpHeaderExtensionCapability}
+    _nested_types: ClassVar = {'codecs': RTCRtpCodec, 'header_extensions': RTCRtpHeaderExtensionCapability}
 
     @classmethod
     def _from_native(cls, native: wrtc.RtpCapabilities) -> RTCRtpCapabilities:
         return cls(
             codecs=[RTCRtpCodec._from_native(c) for c in native.codecs],
-            # only the URIs: the directions are the ones of a transceiver (see get_header_extensions_to_negotiate)
+            # spec: a capability has only a URI, and the directions belong to a transceiver
             header_extensions=[RTCRtpHeaderExtensionCapability(uri=e.uri) for e in native.headerExtensions],
         )
 
@@ -511,11 +489,6 @@ class RTCRtpCapabilities(Dictionary):
     def _supported(
         cls, native_class: type[wrtc.RTCRtpSender | wrtc.RTCRtpReceiver], kind: MediaType | MediaTypeValue
     ) -> RTCRtpCapabilities | None:
-        """The capabilities of ``wrtc.RTCRtpSender`` or ``wrtc.RTCRtpReceiver`` for a kind.
-
-        Returns:
-            :obj:`RTCRtpCapabilities`: The capabilities, :obj:`None` for another kind.
-        """
         native = native_class.getCapabilities(str(kind))
         return cls._from_native(native) if native is not None else None
 
@@ -548,7 +521,7 @@ class RTCSetParameterOptions(Dictionary):
 
     encoding_options: list[RTCEncodingOptions] = field(default_factory=list)
 
-    _dictionaries: ClassVar = {'encoding_options': RTCEncodingOptions}
+    _nested_types: ClassVar = {'encoding_options': RTCEncodingOptions}
 
     #: Alias for :attr:`encoding_options`
     encodingOptions: ClassVar[Alias[list[RTCEncodingOptions]]] = alias('encoding_options')

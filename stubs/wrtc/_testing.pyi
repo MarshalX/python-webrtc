@@ -1,6 +1,6 @@
 from __future__ import annotations
 import typing
-from wrtc import Mailbox, SFrameTransform
+from wrtc import Mailbox, RTCPeerConnection, SFrameTransform
 class GuardedTask:
     def __call__(self) -> None:
         ...
@@ -57,6 +57,8 @@ def sframe_skip_counters(transform: SFrameTransform, next: typing.SupportsInt | 
 def abandoned_sibling_sockets() -> int:
     ...
 def alive_counts() -> dict[str, int]:
+    ...
+def announce_data_channel(connection: RTCPeerConnection, label: str, priority: typing.SupportsInt | typing.SupportsIndex) -> None:
     ...
 def check_blocking_while_attached() -> None:
     ...

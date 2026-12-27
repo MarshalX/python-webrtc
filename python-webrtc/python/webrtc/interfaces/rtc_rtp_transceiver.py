@@ -9,10 +9,18 @@
 
 from __future__ import annotations
 
-import webrtc
+from typing import TYPE_CHECKING
+
 import wrtc
-from webrtc.base import WebRTCObject
+from webrtc.enums import RTCRtpTransceiverDirection
+from webrtc.exceptions import InvalidModificationError
+from webrtc.interfaces.rtc_rtp_receiver import RTCRtpReceiver
+from webrtc.interfaces.rtc_rtp_sender import RTCRtpSender
 from webrtc.models.rtp_parameters import RTCRtpCodec, RTCRtpHeaderExtensionCapability
+from webrtc.runtime.native_object import WebRTCObject
+
+if TYPE_CHECKING:
+    import webrtc
 
 
 class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
@@ -40,7 +48,7 @@ class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
 
         See :mdn:`RTCRtpTransceiver/receiver`.
         """
-        return webrtc.RTCRtpReceiver._wrap(self._native_obj.receiver, connection=self._connection)
+        return RTCRtpReceiver._wrap(self._native_obj.receiver, connection=self._connection)
 
     @property
     def sender(self) -> webrtc.RTCRtpSender:
@@ -48,7 +56,7 @@ class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
 
         See :mdn:`RTCRtpTransceiver/sender`.
         """
-        return webrtc.RTCRtpSender._wrap(self._native_obj.sender, connection=self._connection)
+        return RTCRtpSender._wrap(self._native_obj.sender, connection=self._connection)
 
     @property
     def stopped(self) -> bool:
@@ -76,8 +84,10 @@ class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
     def direction(
         self, new_direction: webrtc.RTCRtpTransceiverDirection | webrtc.RTCRtpTransceiverDirectionValue
     ) -> None:
-        # stopping raises InvalidStateError natively
-        if new_direction == webrtc.RTCRtpTransceiverDirection.stopped and not self._native_obj.stopping:
+        stops_a_running_transceiver = (
+            new_direction == RTCRtpTransceiverDirection.stopped and not self._native_obj.stopping
+        )
+        if stops_a_running_transceiver:
             msg = "direction can not be set to 'stopped', use stop() instead"
             raise TypeError(msg)
         self._native_obj.direction = new_direction
@@ -102,7 +112,6 @@ class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
 
     @property
     def _kind(self) -> webrtc.MediaType:
-        # the kind of the native object, which the receiver's track has too
         return self._native_obj.kind
 
     def set_codec_preferences(self, codecs: list[webrtc.RTCRtpCodec]) -> None:
@@ -131,7 +140,7 @@ class RTCRtpTransceiver(WebRTCObject[wrtc.RTCRtpTransceiver]):
             native = next((n for n in natives if RTCRtpCodec._from_native(n)._matches(codec)), None)
             if native is None:
                 msg = f'{codec.mime_type} is not a {kind} codec that can be negotiated'
-                raise webrtc.InvalidModificationError(msg)
+                raise InvalidModificationError(msg)
             preferences.append(native)
         self._native_obj.setCodecPreferences(preferences)
 

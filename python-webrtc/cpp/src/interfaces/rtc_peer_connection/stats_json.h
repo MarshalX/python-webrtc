@@ -14,7 +14,7 @@
 
 namespace python_webrtc {
 
-  // A report as JSON. libwebrtc's own ToJson() doesn't escape strings, like a label the remote peer chose.
+  // libwebrtc: its own ToJson() doesn't escape strings, like a label the remote peer chose
   std::string StatsToJson(const webrtc::RTCStatsReport &report);
 
 } // namespace python_webrtc

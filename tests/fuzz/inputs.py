@@ -19,12 +19,10 @@ if TYPE_CHECKING:
 T = TypeVar('T')
 Buffer = Union[bytes, bytearray, memoryview]
 
-# where sizes overflow: 16, 24 (the native limit of a frame side), 31, 32 and 64 bits
-EDGES = [0, 1, 2, 3, 4, 7, 8, 15, 16, 255, 256, 2**16 - 1, 2**16, 2**24, 2**24 + 1, 2**31 - 1, 2**31]
-EDGES += [2**32 - 1, 2**32, 2**32 + 1, 2**63 - 1, 2**63, 2**64 - 1, 2**64, 2**65]
+OVERFLOW_EDGES = [0, 1, 2, 3, 4, 7, 8, 15, 16, 255, 256, 2**16 - 1, 2**16, 2**24, 2**24 + 1, 2**31 - 1, 2**31]
+OVERFLOW_EDGES += [2**32 - 1, 2**32, 2**32 + 1, 2**63 - 1, 2**63, 2**64 - 1, 2**64, 2**65]
 FLOATS = [0.0, -0.0, 0.5, 1.5, -1.0, 1e-300, 1e300, float('inf'), float('-inf'), float('nan')]
-# the source buffers of Input.buffer: a copy, strided views and a 2D view
-VIEWS: list[Callable[[bytes], Buffer]] = [
+CONTIGUOUS_STRIDED_AND_2D_VIEWS: list[Callable[[bytes], Buffer]] = [
     bytearray,
     lambda data: memoryview(bytearray(data * 2))[::2],
     lambda data: memoryview(bytearray(data))[::-1],
@@ -54,7 +52,7 @@ class Input:
         """Mostly small, sometimes an edge."""
         mode = self._fdp.ConsumeIntInRange(0, 7)
         if mode == 0:
-            return self.choice(EDGES)
+            return self.choice(OVERFLOW_EDGES)
         if mode == 1:
             return self._fdp.ConsumeIntInRange(0, 2**64 - 1)
         return self.small(limit)
@@ -86,7 +84,7 @@ class Input:
         data = self._fdp.ConsumeBytes(size)
         data += bytes(size - len(data))
         kind = self._fdp.ConsumeIntInRange(0, 7)
-        return VIEWS[kind](data) if kind < len(VIEWS) else data
+        return CONTIGUOUS_STRIDED_AND_2D_VIEWS[kind](data) if kind < len(CONTIGUOUS_STRIDED_AND_2D_VIEWS) else data
 
     def contiguous(self, size: int) -> Buffer:
         """Like buffer, but rarely strided: native functions reject strided views before reading them."""

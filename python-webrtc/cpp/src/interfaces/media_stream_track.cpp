@@ -11,19 +11,20 @@
 #include <rtc_base/crypto_random.h>
 
 #include "../media/relayed_video_track.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
+#include "../utils/parking.h"
 #include "rtc_video_track_source.h"
 
 namespace python_webrtc {
 
   MediaStreamTrack::MediaStreamTrack(std::shared_ptr<PeerConnectionFactory> factory,
                                      webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track)
-      : _factory(std::move(factory)), _track(std::move(track)),
-        _source(SourceControl::Find(_track.get(), _track->id())) {
-    // live until its ended event, unless read unbound
-    _surfacedEnded.Changed(true, false);
+      : _factory(std::move(factory)), _track(std::move(track)), _device(TrackDevice::Find(_track.get())) {
+    _surfacedEnded.ShowUntilFirstEvent(false);
     _factory->signalingThread()->PostTask(Guard([this]() {
+      AssertRunsOn(_factory->signalingThread());
       _track->RegisterObserver(this);
       _observing = true;
       AttachMonitor();
@@ -34,8 +35,8 @@ namespace python_webrtc {
   }
 
   MediaStreamTrack::~MediaStreamTrack() {
-    // after this the track can't notify us anymore: it notifies on the same thread
-    BlockingCallOn(_factory->signalingThread(), [this]() {
+    // race: the track notifies on this thread, so it doesn't call back once this returns
+    BlockingCallOn(_factory->signalingThread(), [this]() RTC_RUN_ON(_factory->signalingThread()) {
       DetachMonitor();
       if (_observing) {
         _track->UnregisterObserver(this);
@@ -85,7 +86,7 @@ namespace python_webrtc {
         .def("_surfaceEnded", &MediaStreamTrack::SurfaceEnded, nogil())
         .def("_setLabel", &MediaStreamTrack::SetLabel, nogil(), pybind11::arg("label"))
         .def("_settings", &MediaStreamTrack::GetSettings)
-        .def("_camera", &MediaStreamTrack::GetCamera, nogil())
+        .def("_camera", &MediaStreamTrack::GetCameraMode, nogil())
         .def("_reconfigureCamera", &MediaStreamTrack::ReconfigureCamera, nogil(), pybind11::arg("width"),
              pybind11::arg("height"), pybind11::arg("frameRate"))
         .def_property("_constraints", nogil_fn(&MediaStreamTrack::GetConstraints),
@@ -94,10 +95,11 @@ namespace python_webrtc {
                       nogil_fn(&MediaStreamTrack::SetContentHint));
   }
 
-  std::optional<uint64_t> MediaStreamTrack::Stop() {
-    _stopped = true;
-    _surfacedEnded.Reset();
-    BlockingCallOn(_factory->signalingThread(), [this]() { StopOnSignalingThread(); });
+  std::optional<MediaStreamTrack::BoundMailboxId> MediaStreamTrack::Stop() {
+    _stoppedByApplication = true;
+    _surfacedEnded.Clear();
+    BlockingCallOn(_factory->signalingThread(),
+                   [this]() RTC_RUN_ON(_factory->signalingThread()) { StopOnSignalingThread(); });
     return Unbind();
   }
 
@@ -110,10 +112,10 @@ namespace python_webrtc {
       _enabled = _track->enabled();
     }
     _ended = true;
-    // sinks get black or silence, clones keep the media
+    // libwebrtc: the sinks of a disabled track get black or silence, while its clones keep the media
     _track->set_enabled(false);
-    if (_source) {
-      _source->Ended(_track.get());
+    if (_device) {
+      _device->Ended(_track.get());
     }
     NotifyEnded();
   }
@@ -143,6 +145,7 @@ namespace python_webrtc {
   }
 
   void MediaStreamTrack::OnChanged() {
+    AssertRunsOn(_factory->signalingThread());
     if (_track->state() == webrtc::MediaStreamTrackInterface::TrackState::kEnded) {
       EndOnSignalingThread();
     }
@@ -152,58 +155,56 @@ namespace python_webrtc {
     if (_ended) {
       return;
     }
-    // ended by the remote peer, by renegotiation or by the connection's close, rather than by stop()
-    const bool emit = !_stopped;
-    if (emit) {
-      // the track is live until its ended event (see Surfaced)
-      _surfacedEnded.Changed(IsBound(), false);
+    const bool firesEnded = !_stoppedByApplication;
+    if (firesEnded) {
+      _surfacedEnded.KeepShowing(IsBound(), false);
     }
     StopOnSignalingThread();
-    if (emit) {
+    if (firesEnded) {
       _heldEnded.Emit([this]() { Emit("ended"); });
     }
   }
 
   void MediaStreamTrack::OnPeerConnectionClosed() {
-    // webrtc-pc close(): disappear is false, so the track ends with its event
-    _surfacedMuted.Reset();
-    BlockingCallOn(_factory->signalingThread(), [this]() { EndOnSignalingThread(); });
+    // spec: close() ends the tracks with "disappear" false, so they fire their ended event
+    _surfacedMuted.Clear();
+    BlockingCallOn(_factory->signalingThread(),
+                   [this]() RTC_RUN_ON(_factory->signalingThread()) { EndOnSignalingThread(); });
   }
 
   void MediaStreamTrack::MarkRemote() {
-    {
-      // a remote track has its own id, rather than the one in the description, which every receiver of it shares
-      const std::scoped_lock lock(_idMutex);
-      if (_id) {
-        // marked once, as [[ReceiverTrack]] is set once
-        return;
-      }
-      _muted = true;
-      _id = webrtc::CreateRandomUuid();
-      _label = _track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind ? "remote audio" : "remote video";
+    const std::scoped_lock lock(_idMutex);
+    const bool alreadyMarked = _remoteId.has_value();
+    if (alreadyMarked) {
+      return;
     }
+    // spec: a remote track is muted until media arrives
+    _muted = true;
+    // libwebrtc: every receiver of a track has the id of the description, so each gets one of its own
+    _remoteId = webrtc::CreateRandomUuid();
+    _label = _track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind ? "remote audio" : "remote video";
   }
 
   bool MediaStreamTrack::IsRemote() {
     const std::scoped_lock lock(_idMutex);
-    return _id.has_value();
+    return _remoteId.has_value();
   }
 
   void MediaStreamTrack::SetMuted(bool muted) {
-    if (_ended) {
-      // an ended track stays as it was
+    if (_ended || _muted == muted) {
       return;
     }
-    const bool previous = _muted.exchange(muted);
-    if (previous != muted) {
-      // a bound track keeps showing the previous value until its event is delivered
-      _surfacedMuted.Changed(IsBound(), previous);
+    _surfacedMuted.KeepShowing(IsBound(), !muted);
+    const bool changed = _muted.exchange(muted) != muted;
+    if (changed) {
+      // race: a pin after this point would let a thread read the new value before its event
+      Parking::StopHereIfHeld(muted ? "track.mute" : "track.unmute");
       Emit(muted ? "mute" : "unmute", muted);
     }
   }
 
   void MediaStreamTrack::SurfaceMuted(bool muted) {
-    _surfacedMuted.Surface(muted);
+    _surfacedMuted.Show(muted);
   }
 
   void MediaStreamTrack::HoldEnded() {
@@ -215,11 +216,11 @@ namespace python_webrtc {
   }
 
   bool MediaStreamTrack::IsStopped() const {
-    return _stopped;
+    return _stoppedByApplication;
   }
 
   void MediaStreamTrack::SurfaceEnded() {
-    _surfacedEnded.Reset();
+    _surfacedEnded.Clear();
     Unbind();
   }
 
@@ -237,7 +238,7 @@ namespace python_webrtc {
 
   std::string MediaStreamTrack::GetId() {
     const std::scoped_lock lock(_idMutex);
-    return _id ? *_id : _track->id();
+    return _remoteId ? *_remoteId : _track->id();
   }
 
   std::string MediaStreamTrack::GetNativeId() {
@@ -266,8 +267,7 @@ namespace python_webrtc {
   }
 
   webrtc::MediaStreamTrackInterface::TrackState MediaStreamTrack::GetReadyState() {
-    // unbound (outside of an event loop), no event is going to surface it: libwebrtc's, on the signaling thread
-    const bool ended = _surfacedEnded.ShownOr(IsBound(), [this]() {
+    const bool ended = _surfacedEnded.Read(IsBound(), [this]() {
       return _ended || _track->state() == webrtc::MediaStreamTrackInterface::TrackState::kEnded;
     });
     return ended ? webrtc::MediaStreamTrackInterface::TrackState::kEnded
@@ -275,78 +275,70 @@ namespace python_webrtc {
   }
 
   bool MediaStreamTrack::GetMuted() {
-    return _surfacedMuted.Shown(IsBound(), _muted);
+    return _surfacedMuted.Read(IsBound(), [this]() { return _muted.load(); });
   }
 
   pybind11::dict MediaStreamTrack::GetSettings() {
-    std::optional<TrackMonitor::Video> video;
-    std::optional<TrackMonitor::Audio> audio;
-    std::optional<std::tuple<int, int, double>> camera;
-    bool microphone = false;
+    std::optional<TrackMonitor::Video> measuredVideo;
+    std::optional<TrackMonitor::Audio> measuredAudio;
+    std::optional<CameraMode> selectedMode;
     {
       const gil_release release;
-      video = _monitor.video();
-      audio = _monitor.audio();
-      camera = GetCamera();
-      if (_source) {
-        const std::scoped_lock lock(_source->mutex);
-        microphone = _source->microphone;
-      }
+      measuredVideo = _monitor.video();
+      measuredAudio = _monitor.audio();
+      selectedMode = GetCameraMode();
     }
     pybind11::dict settings;
     if (_track->kind() == webrtc::MediaStreamTrackInterface::kVideoKind) {
-      if (camera) {
-        auto [width, height, frameRate] = *camera;
+      if (selectedMode) {
+        auto [width, height, frameRate] = *selectedMode;
         settings["width"] = width;
         settings["height"] = height;
         settings["frame_rate"] = frameRate;
         settings["device"] = "camera";
-      }
-      if (video && !camera) {
-        // a camera reports its selected mode, as browsers do; other tracks what their frames measure
-        settings["width"] = video->width;
-        settings["height"] = video->height;
-        if (video->frameRate) {
-          settings["frame_rate"] = *video->frameRate;
+      } else if (measuredVideo) {
+        settings["width"] = measuredVideo->width;
+        settings["height"] = measuredVideo->height;
+        if (measuredVideo->frameRate) {
+          settings["frame_rate"] = *measuredVideo->frameRate;
         }
       }
     } else {
-      if (microphone) {
+      if (_device && _device->IsMicrophone()) {
         settings["device"] = "microphone";
       }
-      if (audio) {
-        settings["sample_rate"] = audio->sampleRate;
-        settings["channel_count"] = audio->channels;
-        settings["sample_size"] = audio->bitsPerSample;
+      if (measuredAudio) {
+        settings["sample_rate"] = measuredAudio->sampleRate;
+        settings["channel_count"] = measuredAudio->channels;
+        settings["sample_size"] = measuredAudio->bitsPerSample;
       }
     }
     return settings;
   }
 
-  std::optional<std::tuple<int, int, double>> MediaStreamTrack::GetCamera() {
-    if (!_source) {
+  std::optional<MediaStreamTrack::CameraMode> MediaStreamTrack::GetCameraMode() {
+    if (!_device) {
       return std::nullopt;
     }
-    const std::scoped_lock lock(_source->mutex);
     int width{};
     int height{};
     double frameRate = NAN;
-    if ((_source->camera == nullptr) || !_source->camera->IsCamera(&width, &height, &frameRate)) {
+    const bool started =
+        _device->WithCamera([&](RTCVideoTrackSource &camera) { return camera.IsCamera(&width, &height, &frameRate); });
+    if (!started) {
       return std::nullopt;
     }
     return std::make_tuple(width, height, frameRate);
   }
 
-  bool MediaStreamTrack::ReconfigureCamera(int width, int height, double frameRate) {
-    if (!_source || _ended) {
+  MediaStreamTrack::Reconfigured MediaStreamTrack::ReconfigureCamera(int width, int height, double frameRate) {
+    if (!_device || _ended) {
       return false;
     }
-    const std::scoped_lock lock(_source->mutex);
-    if (_source->camera == nullptr) {
-      return false;
-    }
-    _source->camera->StartCamera(width, height, frameRate);
-    return true;
+    return _device->WithCamera([&](RTCVideoTrackSource &camera) {
+      camera.StartCamera(width, height, frameRate);
+      return true;
+    });
   }
 
   std::optional<std::string> MediaStreamTrack::GetConstraints() {
@@ -377,7 +369,7 @@ namespace python_webrtc {
   }
 
   void MediaStreamTrack::SetContentHint(const std::string &hint) {
-    // hints of the other kind, and unknown ones, are ignored
+    // spec: a hint of the other kind, or an unknown one, is ignored
     if (_track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {
       if (hint.empty() || hint == "speech" || hint == "speaking" || hint == "music") {
         const std::scoped_lock lock(_contentHintMutex);
@@ -411,13 +403,12 @@ namespace python_webrtc {
           webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>(videoTrack->GetSource()), label);
     }
 
-    if (_source) {
-      // the clone has the same device
-      SourceControl::Register(clonedTrack.get(), clonedTrack->id(), _source);
+    if (_device) {
+      TrackDevice::Register(clonedTrack.get(), _device);
     }
     auto clonedMediaStreamTrack = registry().GetOrCreate(_factory, clonedTrack);
     clonedMediaStreamTrack->SetLabel(GetLabel());
-    // as browsers do, though the spec starts a clone enabled
+    // spec: it starts a clone enabled, but browsers copy the attribute
     clonedMediaStreamTrack->SetEnabled(GetEnabled());
     clonedMediaStreamTrack->SetContentHint(GetContentHint());
     clonedMediaStreamTrack->SetConstraints(GetConstraints());
@@ -435,7 +426,7 @@ namespace python_webrtc {
     if (!video->GetSource()->remote()) {
       return _track;
     }
-    return webrtc::make_ref_counted<RelayedVideoTrack>(std::move(video));
+    return webrtc::make_ref_counted<RelayedVideoTrack>(std::move(video), _factory->workerThread());
   }
 
   MediaStreamTrack::operator webrtc::scoped_refptr<webrtc::AudioTrackInterface>() {

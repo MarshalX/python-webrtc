@@ -19,7 +19,7 @@ from webrtc.aiortc._ice_servers import (
     connection_kwargs as connection_kwargs,
     parse_stun_turn_uri as parse_stun_turn_uri,
 )
-from webrtc.aiortc._utils import _emitter, _ice_state, _ReadOnly
+from webrtc.aiortc._utils import ice_state, new_past_ortc_constructor
 from webrtc.aiortc.rtcconfiguration import RTCIceServer
 
 if TYPE_CHECKING:
@@ -52,12 +52,9 @@ class RTCIceParameters:
 
 
 def _candidate(native: webrtc.RTCIceCandidate) -> RTCIceCandidate:
-    # the vendored module imports this one
-    from webrtc.aiortc.sdp import candidate_from_sdp  # ruff: ignore[import-outside-top-level]
+    from webrtc.aiortc.sdp import candidate_from_sdp  # ruff: ignore[import-outside-top-level] - it imports us
 
-    # the parser takes the attribute's value, without its 'candidate:' prefix
-    value = native.candidate.split(':', 1)[1]
-    candidate = candidate_from_sdp(value)
+    candidate = candidate_from_sdp(native.candidate.removeprefix('candidate:'))
     candidate.sdpMid = native.sdp_mid
     candidate.sdpMLineIndex = native.sdp_m_line_index
     return candidate
@@ -76,7 +73,7 @@ class RTCIceGatherer(AsyncIOEventEmitter):
 
     @classmethod
     def _of(cls, native: webrtc.RTCIceTransport) -> Self:
-        gatherer = _emitter(cls)
+        gatherer = new_past_ortc_constructor(cls)
         gatherer._native = native
         return gatherer
 
@@ -102,18 +99,22 @@ class RTCIceGatherer(AsyncIOEventEmitter):
 class RTCIceTransport(AsyncIOEventEmitter):
     _native: webrtc.RTCIceTransport
     _gatherer: RTCIceGatherer
-    _emitted = 'new'
-    iceGatherer: _ReadOnly[RTCIceGatherer] = _ReadOnly('_gatherer')
+    _emitted: str
 
     def __init__(self, gatherer: RTCIceGatherer) -> None:  # pyrefly: ignore[missing-super-call]
         raise NotImplementedError(_STANDALONE_ICE)
 
     @classmethod
     def _of(cls, native: webrtc.RTCIceTransport) -> Self:
-        transport = _emitter(cls)
+        transport = new_past_ortc_constructor(cls)
         transport._native = native
         transport._gatherer = RTCIceGatherer._of(native)
+        transport._emitted = 'new'
         return transport
+
+    @property
+    def iceGatherer(self) -> RTCIceGatherer:
+        return self._gatherer
 
     def _watch(self) -> None:
         gatherer = self._gatherer
@@ -133,7 +134,7 @@ class RTCIceTransport(AsyncIOEventEmitter):
 
     @property
     def state(self) -> str:
-        return _ice_state(self._native.state)
+        return ice_state(self._native.state)
 
     def getRemoteCandidates(self) -> list[RTCIceCandidate]:
         return [_candidate(c) for c in self._native.get_remote_candidates()]

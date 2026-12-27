@@ -14,8 +14,6 @@
 
 namespace python_webrtc {
 
-  // A stream of a synthetic microphone and camera
-  // (https://github.com/MarshalX/python-webrtc/issues/169, https://github.com/MarshalX/python-webrtc/issues/170)
   std::shared_ptr<MediaStream> GetUserMedia(bool audio, bool video, int width, int height, double frameRate);
 
 } // namespace python_webrtc

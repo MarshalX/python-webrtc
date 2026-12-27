@@ -2,9 +2,13 @@
 
 # pinned to the clang-tidy of .github/scripts/tidy.sh
 CLANG_FORMAT := uvx clang-format==22.1.8
-# pinned so a new release can't break lint; bump together with .github/workflows/ci.yml
+# pinned so a new release can't break lint; bump pyrefly together with .github/workflows/ci.yml
 RUFF := uvx ruff==0.17.1
 PYREFLY := uvx pyrefly==1.3.2
+# reads the sources without importing them
+IMPORT_LINTER := PYTHONPATH=python-webrtc/python uvx --from import-linter==2.18 lint-imports --no-cache
+# outside .venv, whose editable install builds the extension
+PUBLIC_API := uv run --isolated --no-project --with typing_extensions==4.16.0 python scripts/public_api.py
 CPP_SRC = $(shell find python-webrtc/cpp/src -name '*.cpp' -o -name '*.h' -o -name '*.mm')
 
 # editable install; the extension is rebuilt automatically on import after C++ changes
@@ -34,7 +38,7 @@ fuzz:
 		-e WRTC_CACHE_DIR=/tmp/wrtc-fuzz/cache -w /src \
 		quay.io/pypa/manylinux_2_28_x86_64 .github/scripts/fuzz.sh $(T) $(O)
 
-# the unattended bug hunt of scripts/debug/hunt.py, results in build/hunt/REPORT.md: make hunt H=8 [O='--until 07:30']
+# the unattended bug hunt of scripts/debug/hunt, results in build/hunt/REPORT.md: make hunt H=8 [O='--until 07:30']
 hunt:
 	CMAKE_BUILD_PARALLEL_LEVEL=4 uv run --no-sync python -m scripts.debug.hunt --hours $(or $(H),8) $(O)
 
@@ -55,6 +59,10 @@ stacks:
 lint: format-check
 	$(RUFF) check
 	$(RUFF) format --check
+	$(IMPORT_LINTER)
+	python3 scripts/ratchet.py
+	python3 scripts/private_names.py
+	$(PUBLIC_API) --check
 
 typecheck:
 	$(PYREFLY) check

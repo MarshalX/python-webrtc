@@ -8,6 +8,7 @@
 #include "rtc_dtmf_sender.h"
 
 #include "../exceptions.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 
@@ -23,10 +24,10 @@ namespace python_webrtc {
   }
 
   RTCDTMFSender::~RTCDTMFSender() {
-    // callbacks run on the signaling thread, so after this none of them can be running or start again
+    // race: callbacks run on the signaling thread, so none is running or starts once this returns
     BlockingCallOn(_factory->signalingThread(), [this]() {
-      // a newer wrapper of the sender may have taken its single observer slot
-      if (registry().TakeObserver(_dtmf.get(), this)) {
+      const bool stillTheObserver = registry().TakeObserver(_dtmf.get(), this);
+      if (stillTheObserver) {
         _dtmf->UnregisterObserver();
       }
     });
@@ -50,11 +51,12 @@ namespace python_webrtc {
     return registry.Get();
   }
 
-  void RTCDTMFSender::SetTransceiverState(std::function<TransceiverState()> state) {
-    _transceiverState.Set(std::move(state));
+  void RTCDTMFSender::SetTransceiverState(std::function<TransceiverState()> stateShownToPython) {
+    _transceiverState.Set(std::move(stateShownToPython));
   }
 
   void RTCDTMFSender::OnToneChange(const std::string &tone, const std::string &toneBuffer) {
+    AssertRunsOn(_factory->signalingThread());
     uint64_t insertion = 0;
     {
       const std::scoped_lock lock(_bufferMutex);
@@ -87,15 +89,18 @@ namespace python_webrtc {
   }
 
   void RTCDTMFSender::InsertDtmf(const std::string &tones, int duration, int interToneGap) {
-    // the proxies run inline there; nothing may throw through libwebrtc's task
+    // libwebrtc: its proxies run inline on this thread, and nothing may throw through its task
     auto reason = BlockingCallOn(_factory->signalingThread(), [&]() -> std::optional<std::string> {
       auto cannot = CannotSend();
-      if (cannot || (tones.empty() && _dtmf->tones().empty())) {
-        // or nothing to play, nor to cancel
+      if (cannot) {
         return cannot;
       }
+      const bool nothingToPlayOrCancel = tones.empty() && _dtmf->tones().empty();
+      if (nothingToPlayOrCancel) {
+        return std::nullopt;
+      }
       {
-        // tone changes of the tones inserted before don't change the buffer anymore
+        // race: counted first, so that tone changes of the previous tones don't change the buffer anymore
         const std::scoped_lock lock(_bufferMutex);
         ++_insertions;
       }
@@ -104,7 +109,7 @@ namespace python_webrtc {
       }
       const std::scoped_lock lock(_bufferMutex);
       _surfacedBuffer = tones;
-      // a cancel (no tones) ends with an empty tonechange too
+      // spec: a cancel (no tones) ends with an empty tonechange too
       _playing = true;
       return std::nullopt;
     });
@@ -123,11 +128,11 @@ namespace python_webrtc {
     return _dtmf->tones();
   }
 
-  void RTCDTMFSender::SurfaceBuffer(const std::string &buffer, uint64_t insertion, bool ended) {
+  void RTCDTMFSender::SurfaceBuffer(const std::string &bufferLeft, uint64_t insertion, bool ended) {
     const std::scoped_lock lock(_bufferMutex);
-    // a tone played before the last insertDTMF() doesn't change what it set
-    if (insertion == _insertions) {
-      _surfacedBuffer = buffer;
+    const bool playedSinceLastInsertion = insertion == _insertions;
+    if (playedSinceLastInsertion) {
+      _surfacedBuffer = bufferLeft;
       if (ended) {
         _playing = false;
       }

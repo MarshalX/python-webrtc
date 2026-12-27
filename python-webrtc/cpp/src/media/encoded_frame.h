@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include <api/frame_transformer_interface.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
@@ -43,9 +44,9 @@ namespace python_webrtc {
     const bool _video;
     const uint64_t _source;
 
-    // never held while taking the GIL: a thread with it may wait for the lock (Take() comes without it)
+    // race: never held while taking the GIL, as a thread with it may wait for the lock
     std::mutex _mutex;
-    std::unique_ptr<webrtc::TransformableFrameInterface> _frame;
+    std::unique_ptr<webrtc::TransformableFrameInterface> _frame RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

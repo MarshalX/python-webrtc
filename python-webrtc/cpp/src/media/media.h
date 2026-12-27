@@ -12,11 +12,9 @@
 
 namespace python_webrtc {
 
-  // Media the application reads from tracks and writes to them: frames, processors and generators
-  class Media {
-  public:
-    static void Init(pybind11::module &m);
-  };
+  void bindFrames(pybind11::module &m);
+
+  void bindTransforms(pybind11::module &m);
 
 } // namespace python_webrtc
 

@@ -12,8 +12,9 @@ Every public class, enum and exception is importable from this package, like ``w
 
 from __future__ import annotations
 
+import sys
+
 from . import openh264
-from .base import WebRTCObject
 from .enums import (
     AlphaOption,
     AlphaOptionValue,
@@ -140,10 +141,10 @@ from .interfaces.track_generator import (
 from .loopback import allow_loopback, allowLoopback
 from .models.audio_data import AudioData, AudioDataCopyToOptions, AudioDataInit
 from .models.blob import Blob, BlobPropertyBag
+from .models.dom_rect import DOMRectInit, DOMRectReadOnly
 from .models.events import (
     DeviceChangeEvent,
     DeviceChangeEventInit,
-    Event,
     KeyFrameRequestEvent,
     MediaStreamTrackEvent,
     MediaStreamTrackEventInit,
@@ -230,10 +231,10 @@ from .models.rtc_stats import (
     RTCRtpStreamStats,
     RTCSentRtpStreamStats,
     RTCStats,
-    RTCStatsReport,
     RTCTransportStats,
     RTCVideoSourceStats,
 )
+from .models.rtc_stats_report import RTCStatsReport
 from .models.rtp_parameters import (
     RTCEncodingOptions,
     RTCRtcpParameters,
@@ -251,18 +252,20 @@ from .models.rtp_parameters import (
 )
 from .models.rtp_source import RTCRtpContributingSource, RTCRtpSynchronizationSource
 from .models.sframe_transform_options import RTCRtpSFrameEncryptorOptions, SFrameTransformOptions
-from .models.video_frame import (
-    DOMRectInit,
-    DOMRectReadOnly,
+from .models.video_color_space import VideoColorSpace, VideoColorSpaceInit
+from .models.video_frame import VideoFrame
+from .models.video_frame_init import (
     PlaneLayout,
-    VideoColorSpace,
-    VideoColorSpaceInit,
-    VideoFrame,
     VideoFrameBufferInit,
     VideoFrameCopyToOptions,
     VideoFrameInit,
     VideoFrameMetadata,
 )
+from .runtime import loops as loops
+from .runtime.event import Event
+from .runtime.event_target import EventTarget, HandlerDecorator, UniformEventTarget
+from .runtime.handlers import AnyHandler, Handler
+from .runtime.native_object import WebRTCObject
 from .streams import (
     QueuingStrategy,
     ReadableStream,
@@ -279,13 +282,13 @@ from .streams import (
     WritableStreamDefaultController,
     WritableStreamDefaultWriter,
 )
-from .utils import loops as loops  # registers the wake function of the Dispatcher at import
-from .utils.events import EventTarget, HandlerDecorator, UniformEventTarget
+from .utils.type_hints import define_in_submodules
 
 __all__ = [
     'Algorithm',
     'AlphaOption',
     'AlphaOptionValue',
+    'AnyHandler',
     'AudioData',
     'AudioDataCopyToOptions',
     'AudioDataInit',
@@ -314,6 +317,7 @@ __all__ = [
     'Event',
     'EventTarget',
     'FieldTrials',
+    'Handler',
     'HandlerDecorator',
     'InputDeviceInfo',
     'InvalidAccessError',
@@ -545,3 +549,6 @@ __all__ = [
     'media_devices',
     'openh264',
 ]
+
+# ruff: ignore[non-empty-init-module]: every module is loaded only here
+define_in_submodules(sys.modules[__name__])

@@ -15,19 +15,19 @@
 #include <string>
 
 #include <api/dtmf_sender_interface.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
+#include "../utils/binding.h"
 #include "../utils/locked_function.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 #include "transceiver_state.h"
 
 namespace python_webrtc {
 
-  // Sends DTMF tones on an audio sender (webrtc.RTCDTMFSender)
   class RTCDTMFSender : public webrtc::DtmfSenderObserverInterface,
                         public NativeObject<RTCDTMFSender>,
                         public Emitter<RTCDTMFSender> {
@@ -46,23 +46,19 @@ namespace python_webrtc {
 
     static Registry<RTCDTMFSender, webrtc::DtmfSenderInterface> &registry();
 
-    // the state of the sender's transceiver as Python sees it, which tells whether tones can be sent; set by the
-    // sender
-    void SetTransceiverState(std::function<TransceiverState()> state);
+    void SetTransceiverState(std::function<TransceiverState()> stateShownToPython);
 
-    // DtmfSenderObserverInterface, on the signaling thread
-    void OnToneChange(const std::string &tone, const std::string &toneBuffer) override;
+    void OnToneChange(const std::string &tone, const std::string &toneBuffer) override
+        RTC_RUN_ON(_factory->signalingThread());
 
-    // "determine if DTMF can be sent"
+    // spec: "determine if DTMF can be sent"
     void CheckCanSend();
 
     void InsertDtmf(const std::string &tones, int duration, int interToneGap);
 
-    // the tones not played yet, as Python sees them: set by insertDTMF(), shortened along with tonechange events
     std::string GetToneBuffer();
 
-    // the buffer left by a delivered tonechange with no insertDTMF() since; the empty tone ends it
-    void SurfaceBuffer(const std::string &buffer, uint64_t insertion, bool ended);
+    void SurfaceBuffer(const std::string &bufferLeft, uint64_t insertion, bool ended);
 
     bool GetPlaying();
 
@@ -76,9 +72,9 @@ namespace python_webrtc {
     LockedFunction<TransceiverState()> _transceiverState;
 
     std::mutex _bufferMutex;
-    std::optional<std::string> _surfacedBuffer;
-    uint64_t _insertions = 0;
-    bool _playing = false;
+    std::optional<std::string> _surfacedBuffer RTC_GUARDED_BY(_bufferMutex);
+    uint64_t _insertions RTC_GUARDED_BY(_bufferMutex) = 0;
+    bool _playing RTC_GUARDED_BY(_bufferMutex) = false;
   };
 
 } // namespace python_webrtc

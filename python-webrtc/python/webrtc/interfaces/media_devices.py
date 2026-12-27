@@ -10,26 +10,19 @@
 from __future__ import annotations
 
 import copy
-import dataclasses
-from typing import TYPE_CHECKING, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from typing_extensions import override
 
 import wrtc
 from webrtc.enums import MediaDeviceKind
-from webrtc.exceptions import OverconstrainedError
 from webrtc.interfaces.media_stream import MediaStream
-from webrtc.interfaces.media_stream_track import (
-    _CAMERA_CAPABILITIES,
-    _GROUP_ID,
-    _MICROPHONE_CAPABILITIES,
-    CAMERA_DEVICE_ID,
-    MICROPHONE_DEVICE_ID,
-    _camera_mode,
-    _CameraMode,
-    _converted,
-    _keep_constraints,
-    _unsatisfied,
+from webrtc.interfaces.track_constraints import (
+    CameraMode,
+    check_satisfiable,
+    select_camera_mode,
+    store_constraints,
+    with_webidl_numbers,
 )
 from webrtc.models.events import DeviceChangeEvent
 from webrtc.models.media_track_constraints import (
@@ -38,12 +31,22 @@ from webrtc.models.media_track_constraints import (
     MediaTrackSettings,
     MediaTrackSupportedConstraints,
 )
-from webrtc.utils.events import UniformEventTarget
+from webrtc.models.synthetic_devices import (
+    CAMERA_CAPABILITIES,
+    CAMERA_DEVICE_ID,
+    GROUP_ID,
+    MICROPHONE_CAPABILITIES,
+    MICROPHONE_DEVICE_ID,
+)
+from webrtc.runtime.event_target import UniformEventTarget
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
     import webrtc
-    from webrtc.utils.loops import LoopState
+    from webrtc.runtime.loops import LoopState
+
+
+_DEFAULT_CAMERA_MODE = CameraMode(640, 480, 30.0)
 
 
 class MediaDeviceInfo:
@@ -156,47 +159,35 @@ class InputDeviceInfo(MediaDeviceInfo):
     getCapabilities = get_capabilities
 
 
-def _devices() -> list[MediaDeviceInfo]:
-    return [
-        InputDeviceInfo(
-            device_id=MICROPHONE_DEVICE_ID,
-            kind=MediaDeviceKind.audioinput,
-            label='Synthetic microphone',
-            group_id=_GROUP_ID,
-            capabilities=_MICROPHONE_CAPABILITIES,
-        ),
-        InputDeviceInfo(
-            device_id=CAMERA_DEVICE_ID,
-            kind=MediaDeviceKind.videoinput,
-            label='Synthetic camera',
-            group_id=_GROUP_ID,
-            capabilities=_CAMERA_CAPABILITIES,
-        ),
-    ]
+def _synthetic_microphone() -> InputDeviceInfo:
+    return InputDeviceInfo(
+        device_id=MICROPHONE_DEVICE_ID,
+        kind=MediaDeviceKind.audioinput,
+        label='Synthetic microphone',
+        group_id=GROUP_ID,
+        capabilities=MICROPHONE_CAPABILITIES,
+    )
 
 
-def _track_constraints(constraints: webrtc.MediaStreamConstraints, kind: str) -> MediaTrackConstraints | None:
-    """The constraints of a requested kind of track, :obj:`None` if it isn't requested."""
-    value: bool | MediaTrackConstraints = getattr(constraints, kind)
-    if isinstance(value, MediaTrackConstraints):
-        return value
-    return MediaTrackConstraints() if value else None
+def _synthetic_camera() -> InputDeviceInfo:
+    return InputDeviceInfo(
+        device_id=CAMERA_DEVICE_ID,
+        kind=MediaDeviceKind.videoinput,
+        label='Synthetic camera',
+        group_id=GROUP_ID,
+        capabilities=CAMERA_CAPABILITIES,
+    )
 
 
-def _check_satisfiable(constraints: MediaTrackConstraints, device: InputDeviceInfo) -> None:
-    kind = 'audio' if device.kind == MediaDeviceKind.audioinput else 'video'
-    failed = _unsatisfied(constraints, device.get_capabilities(), MediaTrackSettings(), kind=kind)
-    if failed is not None:
-        raise OverconstrainedError(failed, f"The constraint {failed} can't be satisfied")
+def _requested_constraints(*, requested: bool | MediaTrackConstraints) -> MediaTrackConstraints | None:
+    if isinstance(requested, MediaTrackConstraints):
+        return with_webidl_numbers(requested)
+    return MediaTrackConstraints() if requested else None
 
 
-_DEFAULT_CAMERA_MODE = _CameraMode(640, 480, 30.0)
-
-
-def _capture_mode(video: MediaTrackConstraints | None, camera: webrtc.MediaTrackCapabilities) -> _CameraMode:
-    """The width, height and frame rate of the camera: its defaults, within the constraints and its capabilities."""
+def _initial_camera_mode(video: MediaTrackConstraints | None) -> CameraMode:
     constraints = video if video is not None else MediaTrackConstraints()
-    return _camera_mode(constraints, camera, MediaTrackSettings(), current=_DEFAULT_CAMERA_MODE)
+    return select_camera_mode(constraints, CAMERA_CAPABILITIES, MediaTrackSettings(), current=_DEFAULT_CAMERA_MODE)
 
 
 class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent]):
@@ -205,6 +196,9 @@ class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent
     No hardware is opened. The microphone plays quiet noise and the camera draws a moving pattern. To send real
     media, write it to a :obj:`webrtc.VideoTrackGenerator` or :obj:`webrtc.MediaStreamTrackGenerator`.
 
+    Unlike other objects, it can be used from several event loops at once, but only keeps the handlers of the loop
+    that registered one last.
+
     See :mdn:`MediaDevices`.
 
     Events:
@@ -212,22 +206,21 @@ class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent
             devices are fixed.
     """
 
-    __slots__ = ('__weakref__', '_devices', '_handlers', '_supported')
+    __slots__ = ('__weakref__', '_camera', '_handlers', '_microphone', '_supported')
 
     def __init__(self) -> None:
         self._handlers = None
-        # the devices never change
-        self._devices = _devices()
-        self._supported = [field.name for field in dataclasses.fields(MediaTrackSupportedConstraints)]
-
-    @override
-    def _attach(self) -> bool:
-        # no native object: nothing to bind
-        return False
+        self._microphone = _synthetic_microphone()
+        self._camera = _synthetic_camera()
+        self._supported = MediaTrackSupportedConstraints()
 
     @override
     def _state(self) -> LoopState | None:
         return None
+
+    @override
+    def _state_or_join(self, running: LoopState) -> LoopState:
+        return running
 
     async def enumerate_devices(self) -> list[webrtc.MediaDeviceInfo]:
         """Lists the synthetic microphone and camera. Labels are included and no permission prompt is shown.
@@ -237,7 +230,7 @@ class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent
         Returns:
             :obj:`list` of :obj:`webrtc.MediaDeviceInfo`: The devices, all of them :obj:`webrtc.InputDeviceInfo`.
         """
-        return list(self._devices)
+        return [self._microphone, self._camera]
 
     def get_supported_constraints(self) -> webrtc.MediaTrackSupportedConstraints:
         """Returns the constraints the library recognizes, which are all of them.
@@ -247,7 +240,7 @@ class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent
         Returns:
             :obj:`webrtc.MediaTrackSupportedConstraints`: The constraints, with every member set to :obj:`True`.
         """
-        return MediaTrackSupportedConstraints(**dict.fromkeys(self._supported, True))
+        return copy.copy(self._supported)
 
     async def get_user_media(self, constraints: webrtc.MediaStreamConstraints | None = None) -> webrtc.MediaStream:
         """Returns a stream with a track of the synthetic microphone, the synthetic camera, or both.
@@ -272,30 +265,28 @@ class MediaDevices(UniformEventTarget[Literal['devicechange'], DeviceChangeEvent
                 are clamped to the capabilities.
         """
         constraints = constraints if constraints is not None else MediaStreamConstraints()
-        audio = _track_constraints(constraints, 'audio')
-        video = _track_constraints(constraints, 'video')
+        audio = _requested_constraints(requested=constraints.audio)
+        video = _requested_constraints(requested=constraints.video)
         if audio is None and video is None:
             msg = 'audio or video must be requested'
             raise TypeError(msg)
 
-        microphone, camera = cast('list[InputDeviceInfo]', self._devices)
-        audio = _converted(audio) if audio is not None else None
-        video = _converted(video) if video is not None else None
-        for requested, device in ((audio, microphone), (video, camera)):
-            if requested is not None:
-                _check_satisfiable(requested, device)
+        if audio is not None:
+            check_satisfiable(audio, MICROPHONE_CAPABILITIES, MediaTrackSettings(), kind='audio')
+        if video is not None:
+            check_satisfiable(video, CAMERA_CAPABILITIES, MediaTrackSettings(), kind='video')
 
-        mode = _capture_mode(video, camera.get_capabilities())
+        mode = _initial_camera_mode(video)
         native_stream = wrtc.getUserMedia(
             audio is not None, video is not None, mode.width, mode.height, mode.frame_rate
         )
         stream = MediaStream._wrap(native_stream)
         for track in stream.get_audio_tracks():
-            track._native_obj._setLabel(microphone.label)
-            _keep_constraints(track._native_obj, audio)
+            track._native_obj._setLabel(self._microphone.label)
+            store_constraints(track._native_obj, audio)
         for track in stream.get_video_tracks():
-            track._native_obj._setLabel(camera.label)
-            _keep_constraints(track._native_obj, video)
+            track._native_obj._setLabel(self._camera.label)
+            store_constraints(track._native_obj, video)
         return stream
 
     #: Alias for :meth:`enumerate_devices`

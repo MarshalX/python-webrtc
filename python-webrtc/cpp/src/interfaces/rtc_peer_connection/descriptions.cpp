@@ -7,29 +7,29 @@
 
 #include "rtc_peer_connection.h"
 
-#include <algorithm>
-#include <map>
-#include <tuple>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
-#include <api/rtp_parameters.h>
-#include <media/base/media_constants.h>
 #include <pc/rtp_sender.h>
 #include <pc/rtp_sender_proxy.h>
 #include <pc/session_description.h>
 
-#include "../../media/sframe_transform.h"
+#include "../../utils/libwebrtc_thread.h"
 #include "../../utils/parking.h"
 #include "../peer_connection_factory.h"
-#include "../rtc_rtp_receiver.h"
 #include "create_session_description_observer.h"
+#include "held_operation_events.h"
 #include "sdp.h"
 #include "set_session_description_observer.h"
+#include "sframe_packetization.h"
 
 namespace python_webrtc {
-
-  // the snapshots Python didn't apply (like while it has no loop) aren't going to be
-  static constexpr size_t kMaxPendingSnapshots = 32;
 
   namespace {
     bool isNegotiated(webrtc::PeerConnectionInterface &pc, const std::string &mid) {
@@ -39,11 +39,8 @@ namespace python_webrtc {
       return has(pc.current_local_description()) || has(pc.current_remote_description());
     }
 
-    // Rolls a local offer back. That deletes the channels of the media sections it takes back, but their senders would
-    // keep the SSRC they sent with. The next remote offer gives them a new channel, which has no such stream until the
-    // answer: a track set in between would abort the process. Reset before, as the rollback restores the encodings.
-    void rollBack(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                  webrtc::scoped_refptr<webrtc::SetLocalDescriptionObserverInterface> observer) {
+    // libwebrtc: a rollback leaves senders the SSRC of a deleted channel, and a track set before the next answer fails
+    void forgetSsrcsOfUnnegotiatedSenders(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc) {
       for (const auto &transceiver : pc->GetTransceivers()) {
         const auto mid = transceiver->mid();
         if (mid && !isNegotiated(*pc, *mid)) {
@@ -52,179 +49,53 @@ namespace python_webrtc {
           static_cast<Sender *>(sender.get())->internal()->SetSsrc(0);
         }
       }
+    }
+
+    void rollBackLocalOffer(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
+                            webrtc::scoped_refptr<webrtc::SetLocalDescriptionObserverInterface> observer) {
+      // libwebrtc: the rollback restores the encodings, so the SSRCs go first
+      forgetSsrcsOfUnnegotiatedSenders(pc);
       pc->SetLocalDescription(webrtc::CreateSessionDescription(webrtc::SdpType::kRollback, ""), std::move(observer));
     }
 
-  } // namespace
+    using SignalingState = RTCPeerConnection::SignalingState;
+    using Description = std::unique_ptr<webrtc::SessionDescriptionInterface>;
 
-  class RTCPeerConnection::HeldOperationEvents {
-  public:
-    HeldOperationEvents(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                        std::vector<std::shared_ptr<RTCIceTransport>> iceTransports,
-                        const std::shared_ptr<RTCPeerConnection> &connection, bool holdGathering)
-        : _connection(connection), _gatheringHeld(holdGathering) {
-      connection->_heldTransportStates.Hold();
-      if (holdGathering) {
-        connection->_heldGathering.Hold();
-      }
-      for (auto &iceTransport : iceTransports) {
-        if (!iceTransport->IsHeld()) {
-          iceTransport->Hold();
-          _iceTransports.push_back(std::move(iceTransport));
-        }
-      }
-      for (const auto &transceiver : pc->GetTransceivers()) {
-        auto track = MediaStreamTrack::registry().Find(transceiver->receiver()->track().get());
-        if (track) {
-          track->HoldEnded();
-          _tracks.emplace_back(std::move(track));
-        }
-      }
-    }
-
-    // also when the operation fails before it starts
-    ~HeldOperationEvents() { Release(); }
-
-    HeldOperationEvents(const HeldOperationEvents &) = delete;
-    HeldOperationEvents &operator=(const HeldOperationEvents &) = delete;
-
-    void Release() {
-      const std::scoped_lock lock(_mutex);
-      for (const auto &track : _tracks) {
-        track->ReleaseEnded();
-      }
-      _tracks.clear();
-      for (const auto &iceTransport : _iceTransports) {
-        iceTransport->Release();
-      }
-      _iceTransports.clear();
-      if (auto connection = _connection.lock()) {
-        connection->_heldTransportStates.Release();
-        if (_gatheringHeld) {
-          connection->_heldGathering.Release();
-        }
-      }
-      _connection.reset();
-    }
-
-  private:
-    std::mutex _mutex;
-    std::vector<std::shared_ptr<MediaStreamTrack>> _tracks;
-    std::vector<std::shared_ptr<RTCIceTransport>> _iceTransports;
-    // whose transport states and local gathering are held
-    std::weak_ptr<RTCPeerConnection> _connection;
-    bool _gatheringHeld;
-  };
-
-  namespace {
-
-    bool canSetLocal(webrtc::SdpType type, RTCPeerConnection::SignalingState state) {
-      using SignalingState = RTCPeerConnection::SignalingState;
+    bool canSetLocal(webrtc::SdpType type, SignalingState state) {
       if (type == webrtc::SdpType::kOffer) {
         return state == SignalingState::kStable || state == SignalingState::kHaveLocalOffer;
       }
       if (type == webrtc::SdpType::kRollback) {
-        // webrtc-pc rejects a rollback of a provisional answer
+        // spec: a provisional answer can't be rolled back
         return state == SignalingState::kHaveLocalOffer;
       }
       return state == SignalingState::kHaveRemoteOffer || state == SignalingState::kHaveLocalPrAnswer;
     }
 
-    bool isSFrame(const std::shared_ptr<RtpTransform> &transform) {
-      return dynamic_cast<const SFrameTransform *>(transform.get()) != nullptr;
-    }
-
-    bool sframeVideo(const webrtc::RtpTransceiverInterface &transceiver) {
-      if (transceiver.media_type() != webrtc::MediaType::VIDEO || transceiver.stopping()) {
-        return false;
+    bool canSetRemote(webrtc::SdpType type, SignalingState state) {
+      if (type == webrtc::SdpType::kAnswer || type == webrtc::SdpType::kPrAnswer) {
+        return state == SignalingState::kHaveLocalOffer || state == SignalingState::kHaveRemotePrAnswer;
       }
-      auto sender = RTCRtpSender::registry().Find(transceiver.sender().get());
-      auto receiver = RTCRtpReceiver::registry().Find(transceiver.receiver().get());
-      return (sender && isSFrame(sender->GetTransform())) || (receiver && isSFrame(receiver->GetTransform()));
+      if (type == webrtc::SdpType::kRollback) {
+        return state == SignalingState::kHaveRemoteOffer;
+      }
+      // spec: an offer rolls a local one back first, even if it turns out to be invalid
+      return true;
     }
 
     bool isImplicit(const std::optional<RTCSessionDescriptionInit> &init) {
       return !init || (init->sdp.empty() && init->type != webrtc::SdpType::kRollback);
     }
 
-    bool hasSFrameVideo(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc) {
-      return std::ranges::any_of(pc->GetTransceivers(),
-                                 [](const auto &transceiver) { return sframeVideo(*transceiver); });
-    }
-
-    using Transceiver = webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>;
-
-    // in an offer, transceivers without a mid take the free sections in order, as libwebrtc assigns them
-    std::map<std::string, Transceiver> transceiversByMid(const std::vector<Transceiver> &transceivers,
-                                                         const webrtc::SessionDescription &description, bool offer) {
-      std::map<std::string, Transceiver> byMid;
-      std::vector<Transceiver> unassigned;
-      for (const auto &transceiver : transceivers) {
-        if (auto mid = transceiver->mid()) {
-          byMid.emplace(*mid, transceiver);
-        } else if (!transceiver->stopping()) {
-          unassigned.push_back(transceiver);
-        }
-      }
-      if (!offer) {
-        return byMid;
-      }
-      auto next = unassigned.begin();
-      for (const auto &content : description.contents()) {
-        const auto *media = content.media_description();
-        if (next == unassigned.end()) {
-          break;
-        }
-        if (content.rejected || byMid.contains(content.mid()) || media == nullptr ||
-            (media->type() != webrtc::MediaType::AUDIO && media->type() != webrtc::MediaType::VIDEO)) {
-          continue;
-        }
-        if (media->type() != (*next)->media_type()) {
-          break;
-        }
-        byMid.emplace(content.mid(), *next++);
-      }
-      return byMid;
-    }
-
-    bool hasDependencyDescriptor(const webrtc::MediaContentDescription &media) {
-      return std::ranges::any_of(media.rtp_header_extensions(), [](const webrtc::RtpExtension &extension) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay): libwebrtc's URIs are char arrays
-        return extension.uri == webrtc::RtpExtension::kDependencyDescriptorUri;
-      });
-    }
-
-    bool isRaw(const webrtc::Codec &codec) {
-      return codec.packetization == webrtc::kPacketizationParamRaw;
-    }
-
-    bool offeredRaw(const webrtc::SessionDescriptionInterface *offer, const std::string &mid,
-                    const webrtc::Codec &codec) {
-      const auto *content = offer != nullptr ? offer->description()->GetContentByName(mid) : nullptr;
-      if (content == nullptr || content->media_description() == nullptr) {
-        return false;
-      }
-      return std::ranges::any_of(content->media_description()->codecs(), [&](const webrtc::Codec &offered) {
-        return offered.id == codec.id && isRaw(offered);
-      });
-    }
-
-    void setCreated(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc, webrtc::SdpType type,
-                    const std::string &sdp, const webrtc::scoped_refptr<SetLocalDescriptionObserver> &observer,
-                    Completion &completion) {
-      std::optional<RTCCallbackException> error;
-      auto description = parseDescription(RTCSessionDescriptionInit(type, sdp), error);
-      if (error) {
+    void parseAndSetLocal(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc, webrtc::SdpType type,
+                          const std::string &sdp, const webrtc::scoped_refptr<SetLocalDescriptionObserver> &observer,
+                          const Completion &completion) {
+      auto parsed = parseDescription(RTCSessionDescriptionInit(type, sdp));
+      if (const auto *error = std::get_if<RTCCallbackException>(&parsed)) {
         completion.Fail(*error);
         return;
       }
-      pc->SetLocalDescription(std::move(description), observer);
-    }
-
-    std::vector<const webrtc::SessionDescriptionInterface *>
-    liveDescriptions(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc) {
-      return {pc->current_local_description(), pc->current_remote_description(), pc->pending_local_description(),
-              pc->pending_remote_description()};
+      pc->SetLocalDescription(std::get<Description>(std::move(parsed)), observer);
     }
 
   } // namespace
@@ -245,8 +116,7 @@ namespace python_webrtc {
       return;
     }
 
-    auto observer = webrtc::make_ref_counted<CreateSessionDescriptionObserver>(
-        weak_from_this(), std::make_shared<Completion>(std::move(completion)));
+    auto observer = webrtc::make_ref_counted<CreateSessionDescriptionObserver>(weak_from_this(), std::move(completion));
 
     auto options = webrtc::PeerConnectionInterface::RTCOfferAnswerOptions();
     options.ice_restart = iceRestart;
@@ -262,121 +132,100 @@ namespace python_webrtc {
       return;
     }
 
-    auto observer = webrtc::make_ref_counted<CreateSessionDescriptionObserver>(
-        weak_from_this(), std::make_shared<Completion>(std::move(completion)));
+    auto observer = webrtc::make_ref_counted<CreateSessionDescriptionObserver>(weak_from_this(), std::move(completion));
     pc->CreateAnswer(observer.get(), webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
-  }
-
-  void RTCPeerConnection::PrepareCreatedDescription(webrtc::SessionDescriptionInterface &description) {
-    auto pc = connection();
-    if (!pc) {
-      return;
-    }
-    const bool offer = description.GetType() == webrtc::SdpType::kOffer;
-    const auto *remoteOffer = offer ? nullptr : pc->remote_description();
-    for (const auto &[mid, transceiver] : transceiversByMid(pc->GetTransceivers(), *description.description(), offer)) {
-      auto *content = description.description()->GetContentByName(mid);
-      if (content == nullptr || content->rejected || !sframeVideo(*transceiver)) {
-        continue;
-      }
-      auto *media = content->media_description();
-      // only the dependency descriptor tells key frames of raw packetization
-      if (!hasDependencyDescriptor(*media)) {
-        continue;
-      }
-      auto codecs = media->codecs();
-      for (auto &codec : codecs) {
-        if (codec.IsMediaCodec() && (offer || offeredRaw(remoteOffer, mid, codec))) {
-          codec.packetization = std::string(webrtc::kPacketizationParamRaw);
-        }
-      }
-      media->set_codecs(codecs);
-    }
   }
 
   void RTCPeerConnection::SaveCreatedDescription(const RTCSessionDescriptionInit &description) {
     const std::scoped_lock lock(_createdMutex);
-    (description.type == webrtc::SdpType::kOffer ? _lastOffer : _lastAnswer) = description.sdp;
+    (description.type == webrtc::SdpType::kOffer ? _lastCreatedOffer : _lastCreatedAnswer) = description.sdp;
   }
 
-  std::function<void(webrtc::RTCError)>
-  RTCPeerConnection::DescriptionCompletion(std::shared_ptr<Completion> completion,
-                                           const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                                           DescriptionKind kind) {
-    const bool remote = kind == DescriptionKind::kRemote;
-    // a local description starts gathering, the candidates come after it
-    auto held = std::make_shared<HeldOperationEvents>(pc, IceTransports(), shared_from_this(), !remote);
-    if (remote) {
-      SnapshotRemoteStreams(pc);
-    }
-    return [weak = weak_from_this(), completion = std::move(completion), held, remote](webrtc::RTCError error) {
+  std::shared_ptr<RTCPeerConnection::HeldOperationEvents>
+  RTCPeerConnection::HoldEvents(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
+                                DescriptionKind kind) {
+    const bool startsGathering = kind == DescriptionKind::kLocal;
+    return std::make_shared<HeldOperationEvents>(pc, WrappedIceTransports(), shared_from_this(), startsGathering);
+  }
+
+  RTCPeerConnection::DescriptionCallback
+  RTCPeerConnection::FinishThenRelease(DescriptionKind kind, Completion completion,
+                                       std::shared_ptr<HeldOperationEvents> held) {
+    return [weak = weak_from_this(), kind, completion = std::move(completion),
+            held = std::move(held)](webrtc::RTCError error) {
       auto self = weak.lock();
-      if (!self || self->IsClosed()) {
-        completion->Fail(RTCCallbackException(closedError(remote ? "setRemoteDescription" : "setLocalDescription")));
-      } else if (error.ok()) {
-        const auto current = self->connection();
-        self->_remoteDescribed = current && current->remote_description() != nullptr;
-        if (remote) {
-          // a new remote description may reuse the address of the one the end of candidates was for
-          const std::scoped_lock lock(self->_remoteEndOfCandidatesMutex);
-          self->_remoteEndOfCandidates.clear();
-          self->_remoteEndOfCandidatesDescription = nullptr;
-        }
-        // the descriptions as the operation left them, before candidates gathered later
-        const auto snapshot = self->SnapshotDescriptions();
-        self->_completionSnapshot = snapshot;
-        const auto sctp = self->SctpTransportsOf(self->connection());
-        auto created = self->WrapTransports(sctp);
-        self->UpdateMaxMessageSize(sctp);
-        self->MarkIceRolesKnown();
-        self->EmitDeferredSignaling(snapshot);
-        if (remote) {
-          self->RecordRemoteDescriptionCandidates();
-          // before the operation resolves, as the track events of a description are
-          self->FireRemoteStreamChanges();
-        }
-        completion->Succeed();
-        // their gathering events come after the operation
-        for (const auto &iceTransport : created) {
-          iceTransport->CreatedByDescription();
-        }
+      if (self && !self->IsClosed()) {
+        AssertRunsOn(self->_factory->signalingThread());
+        self->FinishDescription(kind, completion, std::move(error));
       } else {
-        self->EmitDeferredSignaling(std::nullopt);
-        completion->Fail(RTCCallbackException(std::move(error)));
+        const bool remote = kind == DescriptionKind::kRemote;
+        completion.Fail(RTCCallbackException(closedError(remote ? "setRemoteDescription" : "setLocalDescription")));
       }
-      Parking::At("description.completed");
+      Parking::StopHereIfHeld("description.completed");
       held->Release();
     };
+  }
+
+  void RTCPeerConnection::FinishDescription(DescriptionKind kind, const Completion &completion,
+                                            webrtc::RTCError error) {
+    if (error.ok()) {
+      OnDescriptionApplied(kind, completion);
+      return;
+    }
+    EmitDeferredSignaling(std::nullopt);
+    completion.Fail(RTCCallbackException(std::move(error)));
+  }
+
+  void RTCPeerConnection::OnDescriptionApplied(DescriptionKind kind, const Completion &completion) {
+    const bool remote = kind == DescriptionKind::kRemote;
+    const auto current = connection();
+    _remoteDescribed = current && current->remote_description() != nullptr;
+    if (remote) {
+      _remoteEndOfCandidates.Forget();
+    }
+    const auto snapshotBeforeCompletion = SnapshotDescriptions();
+    _descriptionViews.SetCompletedOperation(snapshotBeforeCompletion);
+    const auto sctp = SctpTransportsOf(connection());
+    auto created = WrapTransports(sctp);
+    UpdateMaxMessageSize(sctp);
+    MarkIceRolesKnown();
+    EmitDeferredSignaling(snapshotBeforeCompletion);
+    if (remote) {
+      RecordRemoteDescriptionCandidates();
+      // spec: the track events of a description fire before its operation resolves
+      FireRemoteStreamChanges();
+    }
+    completion.Succeed();
+    // spec: new transports start gathering once the operation has resolved
+    for (const auto &iceTransport : created) {
+      iceTransport->ShowNewThenEmitGathering();
+    }
   }
 
   void RTCPeerConnection::SetLocalDescription(std::shared_ptr<Mailbox> mailbox, uint64_t token,
                                               const std::optional<RTCSessionDescriptionInit> &init) {
     Completion completion(std::move(mailbox), token);
-    // parsed off the signaling thread, its errors reported after the state's
-    ParsedDescription description;
-    std::optional<RTCCallbackException> error;
-    bool modified = false;
+    // spec: the error of a wrong state comes before the ones of the SDP, so the request carries those
+    LocalDescriptionRequest request{.init = init};
     if (init && !isImplicit(init)) {
       if (init->type != webrtc::SdpType::kRollback) {
         const std::scoped_lock lock(_createdMutex);
-        modified = fingerprintChanged(init->type == webrtc::SdpType::kOffer ? _lastOffer : _lastAnswer, init->sdp);
+        request.fingerprintChanged = fingerprintChanged(
+            init->type == webrtc::SdpType::kOffer ? _lastCreatedOffer : _lastCreatedAnswer, init->sdp);
       }
-      description = parseDescription(*init, error);
+      request.parsed = parseDescription(*init);
     }
 
-    _factory->signalingThread()->PostTask([weak = weak_from_this(), completion = std::move(completion), init,
-                                           description = std::move(description), error = std::move(error),
-                                           modified]() mutable {
-      if (auto self = weak.lock()) {
-        self->ApplyLocalDescription(std::move(completion), init, std::move(description), error, modified);
-      }
-    });
+    _factory->signalingThread()->PostTask(
+        [weak = weak_from_this(), completion = std::move(completion), request = std::move(request)]() mutable {
+          if (auto self = weak.lock()) {
+            AssertRunsOn(self->_factory->signalingThread());
+            self->ApplyLocalDescription(std::move(completion), std::move(request));
+          }
+        });
   }
 
-  void RTCPeerConnection::ApplyLocalDescription(Completion completion,
-                                                const std::optional<RTCSessionDescriptionInit> &init,
-                                                ParsedDescription description,
-                                                const std::optional<RTCCallbackException> &error, bool modified) {
+  void RTCPeerConnection::ApplyLocalDescription(Completion completion, LocalDescriptionRequest request) {
     _deferSignaling = false;
     auto pc = connection();
     auto state = pc ? pc->signaling_state() : SignalingState::kClosed;
@@ -384,6 +233,7 @@ namespace python_webrtc {
       completion.Fail(RTCCallbackException(closedError("setLocalDescription")));
       return;
     }
+    const auto &init = request.init;
     if (init && !canSetLocal(init->type, state)) {
       completion.Fail(RTCCallbackException(
           webrtc::RTCErrorType::INVALID_STATE,
@@ -393,72 +243,74 @@ namespace python_webrtc {
     }
 
     if (isImplicit(init)) {
-      // without a type, an answer in the states that wait for one, an offer otherwise
-      const bool waitsForAnswer =
-          state == SignalingState::kHaveRemoteOffer || state == SignalingState::kHaveLocalPrAnswer;
-      const auto implicitType = waitsForAnswer ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer;
-      auto type = init ? init->type : implicitType;
-      auto shared = std::make_shared<Completion>(std::move(completion));
-      auto complete = DescriptionCompletion(shared, pc, DescriptionKind::kLocal);
-      const bool created = type == webrtc::SdpType::kOffer ||
-                           (type == webrtc::SdpType::kAnswer && state == SignalingState::kHaveRemoteOffer);
-      _deferSignaling = true;
-      if (created && hasSFrameVideo(pc)) {
-        // libwebrtc's own implicit description can't get raw packetization
-        SetCreatedDescription(pc, type, std::move(complete), shared);
-      } else if (created) {
-        // libwebrtc creates the offer or the answer the signaling state calls for
-        pc->SetLocalDescription(webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete)));
-      } else {
-        SetImplicitAnswer(pc, type, std::move(complete), shared);
-      }
+      SetImplicitDescription(pc, init, state, completion);
       return;
     }
 
-    if (modified) {
+    if (request.fingerprintChanged) {
       completion.Fail(RTCCallbackException(
           webrtc::RTCErrorType::INVALID_MODIFICATION,
           "Failed to execute 'setLocalDescription' on 'RTCPeerConnection': The SDP does not match the previously "
           "generated SDP for this type"));
       return;
     }
-    if (error) {
+    if (const auto *error = std::get_if<RTCCallbackException>(&request.parsed)) {
       completion.Fail(*error);
       return;
     }
     _deferSignaling = init && init->type != webrtc::SdpType::kRollback;
-    auto complete =
-        DescriptionCompletion(std::make_shared<Completion>(std::move(completion)), pc, DescriptionKind::kLocal);
-    auto observer = webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete));
+    auto observer = webrtc::make_ref_counted<SetLocalDescriptionObserver>(
+        FinishThenRelease(DescriptionKind::kLocal, std::move(completion), HoldEvents(pc, DescriptionKind::kLocal)));
     if (state == SignalingState::kHaveLocalOffer && init && init->type == webrtc::SdpType::kRollback) {
-      rollBack(pc, std::move(observer));
+      rollBackLocalOffer(pc, std::move(observer));
       return;
     }
-    pc->SetLocalDescription(std::move(description), std::move(observer));
+    pc->SetLocalDescription(std::get<Description>(std::move(request.parsed)), std::move(observer));
+  }
+
+  void RTCPeerConnection::SetImplicitDescription(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
+                                                 const std::optional<RTCSessionDescriptionInit> &init,
+                                                 SignalingState state, const Completion &completion) {
+    const bool waitsForAnswer =
+        state == SignalingState::kHaveRemoteOffer || state == SignalingState::kHaveLocalPrAnswer;
+    const auto implicitType = waitsForAnswer ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer;
+    auto type = init ? init->type : implicitType;
+    auto complete = FinishThenRelease(DescriptionKind::kLocal, completion, HoldEvents(pc, DescriptionKind::kLocal));
+    const bool libwebrtcCanCreateIt = type == webrtc::SdpType::kOffer ||
+                                      (type == webrtc::SdpType::kAnswer && state == SignalingState::kHaveRemoteOffer);
+    _deferSignaling = true;
+    if (libwebrtcCanCreateIt && needsRawPacketization(pc)) {
+      // libwebrtc: its own implicit description can't get raw packetization
+      CreateAndSetDescription(pc, type, std::move(complete), completion);
+    } else if (libwebrtcCanCreateIt) {
+      pc->SetLocalDescription(webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete)));
+    } else {
+      SetImplicitAnswer(pc, type, std::move(complete), completion);
+    }
   }
 
   void RTCPeerConnection::SetImplicitAnswer(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                                            webrtc::SdpType type, std::function<void(webrtc::RTCError)> complete,
-                                            const std::shared_ptr<Completion> &completion) {
+                                            webrtc::SdpType type, DescriptionCallback complete,
+                                            const Completion &completion) {
     std::string lastAnswer;
     {
       const std::scoped_lock lock(_createdMutex);
-      lastAnswer = _lastAnswer;
+      lastAnswer = _lastCreatedAnswer;
     }
     if (!lastAnswer.empty()) {
-      setCreated(pc, type, lastAnswer, webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete)),
-                 *completion);
+      parseAndSetLocal(pc, type, lastAnswer, webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete)),
+                       completion);
       return;
     }
-    SetCreatedDescription(pc, type, std::move(complete), completion);
+    CreateAndSetDescription(pc, type, std::move(complete), completion);
   }
 
-  void RTCPeerConnection::SetCreatedDescription(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                                                webrtc::SdpType type, std::function<void(webrtc::RTCError)> complete,
-                                                const std::shared_ptr<Completion> &completion) {
+  void RTCPeerConnection::CreateAndSetDescription(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
+                                                  webrtc::SdpType type, DescriptionCallback complete,
+                                                  const Completion &completion) {
     auto observer = webrtc::make_ref_counted<SetLocalDescriptionObserver>(std::move(complete));
     auto apply = [pc, observer, type, completion](const RTCSessionDescription &created) {
-      setCreated(pc, type, created.init().sdp, observer, *completion);
+      parseAndSetLocal(pc, type, created.init().sdp, observer, completion);
     };
     auto createdObserver =
         webrtc::make_ref_counted<CreateSessionDescriptionObserver>(weak_from_this(), completion, std::move(apply));
@@ -472,281 +324,73 @@ namespace python_webrtc {
   void RTCPeerConnection::SetRemoteDescription(std::shared_ptr<Mailbox> mailbox, uint64_t token,
                                                const RTCSessionDescriptionInit &init) {
     Completion completion(std::move(mailbox), token);
-    std::optional<RTCCallbackException> error;
-    auto description = parseDescription(init, error);
-    if (description) {
-      removeBlockedCandidates(*description);
+    auto parsed = parseDescription(init);
+    if (const auto *description = std::get_if<Description>(&parsed)) {
+      removeBlockedCandidates(**description);
     }
-    _factory->signalingThread()->PostTask([weak = weak_from_this(), completion = std::move(completion),
-                                           type = init.type, description = std::move(description),
-                                           error = std::move(error)]() mutable {
+    auto request = std::make_shared<RemoteDescriptionRequest>(
+        RemoteDescriptionRequest{.type = init.type, .parsed = std::move(parsed), .completion = std::move(completion)});
+    _factory->signalingThread()->PostTask([weak = weak_from_this(), request = std::move(request)]() mutable {
       if (auto self = weak.lock()) {
-        self->ApplyRemoteDescription(std::move(completion), type, std::move(description), error);
+        AssertRunsOn(self->_factory->signalingThread());
+        self->ApplyRemoteDescription(std::move(request));
       }
     });
   }
 
-  void RTCPeerConnection::ApplyRemoteDescription(Completion completion, webrtc::SdpType type,
-                                                 ParsedDescription description,
-                                                 const std::optional<RTCCallbackException> &error) {
+  void RTCPeerConnection::ApplyRemoteDescription(std::shared_ptr<RemoteDescriptionRequest> request) {
     _deferSignaling = false;
     auto pc = connection();
     auto state = pc ? pc->signaling_state() : SignalingState::kClosed;
     if (state == SignalingState::kClosed) {
-      completion.Fail(RTCCallbackException(closedError("setRemoteDescription")));
+      request->completion.Fail(RTCCallbackException(closedError("setRemoteDescription")));
       return;
     }
 
-    // the state's errors come before the SDP's
-    const bool answer = type == webrtc::SdpType::kAnswer || type == webrtc::SdpType::kPrAnswer;
-    const bool rollback = type == webrtc::SdpType::kRollback;
-    if ((answer && state != SignalingState::kHaveLocalOffer && state != SignalingState::kHaveRemotePrAnswer) ||
-        (rollback && state != SignalingState::kHaveRemoteOffer)) {
-      completion.Fail(RTCCallbackException(
+    if (!canSetRemote(request->type, state)) {
+      request->completion.Fail(RTCCallbackException(
           webrtc::RTCErrorType::INVALID_STATE,
           "Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': Called in wrong state: " +
               std::string(webrtc::PeerConnectionInterface::AsString(state))));
       return;
     }
 
-    // shared by the rollback and the application of the description
-    auto shared = std::make_shared<Completion>(std::move(completion));
-    auto complete = std::make_shared<const std::function<void(webrtc::RTCError)>>(
-        DescriptionCompletion(shared, pc, DescriptionKind::kRemote));
-    auto parsed = std::make_shared<ParsedDescription>(std::move(description));
-    auto apply = [this, parsed, error, complete, shared,
-                  rollback](const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc) {
-      if (error) {
-        shared->Fail(*error);
-        return;
-      }
-      _deferSignaling = !rollback;
-      pc->SetRemoteDescription(std::move(*parsed),
-                               webrtc::make_ref_counted<SetRemoteDescriptionObserver>(
-                                   [complete](webrtc::RTCError error) { (*complete)(std::move(error)); }));
-    };
+    auto held = HoldEvents(pc, DescriptionKind::kRemote);
+    _remoteStreamChanges.StartOperation(pc->GetTransceivers());
+    auto complete = FinishThenRelease(DescriptionKind::kRemote, request->completion, std::move(held));
 
-    if (type == webrtc::SdpType::kOffer && state == SignalingState::kHaveLocalOffer) {
-      // an offer in have-local-offer rolls the local one back first (perfect negotiation),
-      // even if the offer turns out to be invalid
-      auto rollbackObserver = webrtc::make_ref_counted<SetLocalDescriptionObserver>(
-          [weak = weak_from_this(), apply, complete](webrtc::RTCError rollbackError) {
-            auto self = weak.lock();
-            auto pc = self ? self->connection() : nullptr;
-            if (!rollbackError.ok()) {
-              (*complete)(std::move(rollbackError));
-            } else if (!pc) {
-              (*complete)(closedError("setRemoteDescription"));
-            } else {
-              self->RecordIceParametersAfterRollback();
-              apply(pc);
-            }
-          });
-      rollBack(pc, rollbackObserver);
+    const bool rollsBackLocalOffer =
+        request->type == webrtc::SdpType::kOffer && state == SignalingState::kHaveLocalOffer;
+    if (!rollsBackLocalOffer) {
+      SetRemoteDescriptionOn(*pc, *request, std::move(complete));
       return;
     }
-
-    apply(pc);
+    rollBackLocalOffer(pc, webrtc::make_ref_counted<SetLocalDescriptionObserver>(
+                               [weak = weak_from_this(), request = std::move(request),
+                                complete = std::move(complete)](webrtc::RTCError rollbackError) {
+                                 auto self = weak.lock();
+                                 auto pc = self ? self->connection() : nullptr;
+                                 if (!rollbackError.ok()) {
+                                   complete(std::move(rollbackError));
+                                 } else if (!pc) {
+                                   complete(closedError("setRemoteDescription"));
+                                 } else {
+                                   AssertRunsOn(self->_factory->signalingThread());
+                                   self->RecordIceParametersAfterRollback();
+                                   self->SetRemoteDescriptionOn(*pc, *request, complete);
+                                 }
+                               }));
   }
 
-  RTCPeerConnection::DescriptionView
-  RTCPeerConnection::ReadDescription(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                                     DescriptionKind kind) {
-    DescriptionView view;
-    switch (kind) {
-    case DescriptionKind::kLocal:
-      view.description = pc->local_description();
-      break;
-    case DescriptionKind::kRemote:
-      view.description = pc->remote_description();
-      break;
-    case DescriptionKind::kCurrentLocal:
-      view.description = pc->current_local_description();
-      break;
-    case DescriptionKind::kCurrentRemote:
-      view.description = pc->current_remote_description();
-      break;
-    case DescriptionKind::kPendingLocal:
-      view.description = pc->pending_local_description();
-      break;
-    case DescriptionKind::kPendingRemote:
-      view.description = pc->pending_remote_description();
-      break;
-    }
-    if (view.description == nullptr) {
-      return view;
-    }
-    auto &init = view.init.emplace(RTCSessionDescriptionInit::Wrap(view.description));
-    const bool local = kind == DescriptionKind::kLocal || kind == DescriptionKind::kCurrentLocal ||
-                       kind == DescriptionKind::kPendingLocal;
-    if (local && pc->ice_gathering_state() == IceGatheringState::kIceGatheringComplete) {
-      init.sdp = addEndOfCandidates(init.sdp);
-    } else if (!local && view.description == pc->remote_description()) {
-      // the end of remote candidates, from addIceCandidate
-      const std::scoped_lock lock(_remoteEndOfCandidatesMutex);
-      if (_remoteEndOfCandidatesDescription == view.description && !_remoteEndOfCandidates.empty()) {
-        init.sdp = addEndOfCandidates(init.sdp, &_remoteEndOfCandidates);
-      }
-    }
-    return view;
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetDescription(DescriptionKind kind) {
-    // close() keeps the descriptions
-    auto pc = connection();
-    if (!pc) {
-      pc = closedConnection();
-    }
-    if (!pc) {
-      return nullptr;
-    }
-
-    DescriptionView view;
-    std::vector<const webrtc::SessionDescriptionInterface *> live;
-    bool shown = false;
-    bool read = false;
-    uint64_t generation = 0;
-    const bool bound = IsBound();
-    const auto mailbox = MailboxId();
-    {
-      // the descriptions as the last event that changed them left them, until the next one
-      const std::scoped_lock lock(_descriptionsMutex);
-      generation = _descriptionsGeneration;
-      auto &cached = _liveDescriptions[static_cast<size_t>(kind)];
-      if (bound && _shown && _shownGeneration == generation) {
-        view = _shown->kinds[static_cast<size_t>(kind)];
-        live = _shown->live;
-        shown = true;
-      } else if (bound && cached && cached->generation == generation && cached->mailbox == mailbox) {
-        view = cached->view;
-        live = cached->live;
-        read = true;
-      }
-    }
-    if (!shown && !read) {
-      // the description is owned by the peer connection and must be read on the signaling thread
-      BlockingCallOn(_factory->signalingThread(), [&]() {
-        view = ReadDescription(pc, kind);
-        live = liveDescriptions(pc);
-      });
-      if (bound) {
-        // kept until an event changes the descriptions again
-        const std::scoped_lock lock(_descriptionsMutex);
-        _liveDescriptions[static_cast<size_t>(kind)] =
-            LiveDescription{.mailbox = mailbox, .generation = generation, .view = view, .live = live};
-      }
-    }
-
-    const std::scoped_lock lock(_descriptionsMutex);
-    // while events are delivered, a description only changes with them; without events it's always current
-    auto &cached = _descriptionsCachedGeneration[static_cast<size_t>(kind)];
-    const bool refresh = shown || !IsBound() || cached != _descriptionsGeneration;
-    cached = _descriptionsGeneration;
-    return FindOrCreateDescription(view, live, refresh);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::FindOrCreateDescription(
-      const DescriptionView &view, const std::vector<const webrtc::SessionDescriptionInterface *> &live, bool refresh) {
-    // descriptions that aren't set anymore are forgotten, so a new one at the same address is a new object
-    std::vector<std::pair<const webrtc::SessionDescriptionInterface *, std::shared_ptr<RTCSessionDescription>>> kept;
-    std::shared_ptr<RTCSessionDescription> result;
-    for (auto &entry : _descriptions) {
-      if (std::ranges::find(live, entry.first) == live.end()) {
-        continue;
-      }
-      const auto &init = entry.second->init();
-      if (view.init && entry.first == view.description && init.type == view.init->type &&
-          (!refresh || init.sdp == view.init->sdp)) {
-        result = entry.second;
-      }
-      kept.push_back(std::move(entry));
-    }
-    // set with the description
-    if (view.init && !result) {
-      result = std::make_shared<RTCSessionDescription>(*view.init);
-      kept.emplace_back(view.description, result);
-    }
-    std::swap(_descriptions, kept);
-    return result;
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetLocalDescription() {
-    return GetDescription(DescriptionKind::kLocal);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetRemoteDescription() {
-    return GetDescription(DescriptionKind::kRemote);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetCurrentLocalDescription() {
-    return GetDescription(DescriptionKind::kCurrentLocal);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetCurrentRemoteDescription() {
-    return GetDescription(DescriptionKind::kCurrentRemote);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetPendingLocalDescription() {
-    return GetDescription(DescriptionKind::kPendingLocal);
-  }
-
-  std::shared_ptr<RTCSessionDescription> RTCPeerConnection::GetPendingRemoteDescription() {
-    return GetDescription(DescriptionKind::kPendingRemote);
-  }
-
-  uint64_t RTCPeerConnection::SnapshotDescriptions() {
-    auto pc = connection();
-    if (!pc) {
-      return 0;
-    }
-    if (!IsBound()) {
-      const std::scoped_lock lock(_descriptionsMutex);
-      _shown.reset();
-      return 0;
-    }
-    DescriptionsSnapshot snapshot;
-    auto view = [&snapshot](DescriptionKind kind) -> DescriptionView & {
-      return snapshot.kinds[static_cast<size_t>(kind)];
-    };
-    for (auto kind : {DescriptionKind::kCurrentLocal, DescriptionKind::kCurrentRemote, DescriptionKind::kPendingLocal,
-                      DescriptionKind::kPendingRemote}) {
-      view(kind) = ReadDescription(pc, kind);
-      snapshot.live.push_back(view(kind).description);
-    }
-    // the pending description if there's one, else the current one (webrtc-pc)
-    for (auto [kind, pending, current] :
-         {std::tuple(DescriptionKind::kLocal, DescriptionKind::kPendingLocal, DescriptionKind::kCurrentLocal),
-          std::tuple(DescriptionKind::kRemote, DescriptionKind::kPendingRemote, DescriptionKind::kCurrentRemote)}) {
-      view(kind) = view(pending).description != nullptr ? view(pending) : view(current);
-    }
-    for (const auto &transceiver : pc->GetTransceivers()) {
-      snapshot.transceivers.push_back({.sender = RTCRtpSender::registry().GetOrCreate(_factory, transceiver->sender()),
-                                       .state = TransceiverState::Of(*transceiver)});
-    }
-    const std::scoped_lock lock(_descriptionsMutex);
-    auto id = ++_lastSnapshot;
-    _snapshots.emplace(id, std::move(snapshot));
-    while (_snapshots.size() > kMaxPendingSnapshots) {
-      _snapshots.erase(_snapshots.begin());
-    }
-    return id;
-  }
-
-  void RTCPeerConnection::ApplyDescriptions(std::optional<uint64_t> snapshot) {
-    const std::scoped_lock lock(_descriptionsMutex);
-    auto it = _snapshots.find(snapshot.value_or(_completionSnapshot));
-    if (it == _snapshots.end()) {
+  void RTCPeerConnection::SetRemoteDescriptionOn(webrtc::PeerConnectionInterface &pc, RemoteDescriptionRequest &request,
+                                                 DescriptionCallback complete) {
+    if (const auto *error = std::get_if<RTCCallbackException>(&request.parsed)) {
+      request.completion.Fail(*error);
       return;
     }
-    // shown until the next event that changes them
-    _shown = std::move(it->second);
-    _shownGeneration = _descriptionsGeneration;
-    _snapshots.erase(_snapshots.begin(), std::next(it));
-  }
-
-  void RTCPeerConnection::RefreshDescriptions() {
-    const std::scoped_lock lock(_descriptionsMutex);
-    ++_descriptionsGeneration;
+    _deferSignaling = request.type != webrtc::SdpType::kRollback;
+    pc.SetRemoteDescription(std::get<Description>(std::move(request.parsed)),
+                            webrtc::make_ref_counted<SetRemoteDescriptionObserver>(std::move(complete)));
   }
 
 } // namespace python_webrtc

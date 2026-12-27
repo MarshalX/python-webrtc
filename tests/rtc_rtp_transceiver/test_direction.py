@@ -13,10 +13,10 @@ from __future__ import annotations
 import pytest
 
 import webrtc
-from tests.helpers import generate_answer
+from tests.helpers.negotiation import generate_answer
 
 
-def test_1(pc: webrtc.RTCPeerConnection) -> None:
+def test_a_set_direction_is_the_direction(pc: webrtc.RTCPeerConnection) -> None:
     """Setting direction should change transceiver.direction."""
     transceiver = pc.add_transceiver(webrtc.MediaType.audio)
 
@@ -29,7 +29,7 @@ def test_1(pc: webrtc.RTCPeerConnection) -> None:
     assert transceiver.current_direction is None, 'Expect transceiver.currentDirection to not change'
 
 
-def test_2(pc: webrtc.RTCPeerConnection) -> None:
+def test_setting_the_same_direction_has_no_effect(pc: webrtc.RTCPeerConnection) -> None:
     """Setting direction with same direction should have no effect."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.sendonly)
     transceiver = pc.add_transceiver(webrtc.MediaType.audio, init)
@@ -42,7 +42,7 @@ def test_2(pc: webrtc.RTCPeerConnection) -> None:
 
 
 @pytest.mark.asyncio
-async def test_3(pc: webrtc.RTCPeerConnection) -> None:
+async def test_a_set_direction_does_not_change_the_current_direction(pc: webrtc.RTCPeerConnection) -> None:
     """Setting direction should change transceiver.direction independent of transceiver.currentDirection."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.recvonly)
     transceiver = pc.add_transceiver(webrtc.MediaType.audio, init)

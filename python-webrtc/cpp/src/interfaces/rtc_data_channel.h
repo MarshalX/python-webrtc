@@ -20,16 +20,17 @@
 
 #include <api/data_channel_interface.h>
 #include <rtc_base/copy_on_write_buffer.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
 #include "../enums/enums.h"
+#include "../utils/binding.h"
 #include "../utils/locked_function.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "../utils/surfaced.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 
 namespace python_webrtc {
 
@@ -55,24 +56,21 @@ namespace python_webrtc {
 
     webrtc::scoped_refptr<webrtc::DataChannelInterface> channel() { return _channel; }
 
-    // DataChannelObserver on the network thread, skipping libwebrtc's hop to the signaling thread
+    // libwebrtc: it calls the observer on the network thread then, without a hop to the signaling thread
     bool IsOkToCallOnTheNetworkThread() override { return true; }
 
-    void OnStateChange() override;
+    void OnStateChange() override RTC_RUN_ON(_factory->workerThread());
 
-    void OnMessage(const webrtc::DataBuffer &buffer) override;
+    void OnMessage(const webrtc::DataBuffer &buffer) override RTC_RUN_ON(_factory->workerThread());
 
-    void OnBufferedAmountChange(uint64_t sentDataSize) override;
+    void OnBufferedAmountChange(uint64_t sentDataSize) override RTC_RUN_ON(_factory->workerThread());
 
     void OnAnnounced();
 
-    // a connection being closed fires no events of its channels
     void OnPeerConnectionClosed();
 
-    // the largest message the remote peer takes, from the SCTP transport of the connection
     void SetMaxMessageSizeGetter(std::function<std::optional<double>()> getter);
 
-    // on the signaling thread
     void SetClosedCallback(std::function<void()> callback);
 
     std::string GetLabel();
@@ -91,7 +89,6 @@ namespace python_webrtc {
 
     webrtc::Priority GetPriority();
 
-    // see Surfaced
     DataState GetReadyState();
 
     void SurfaceState(DataState state);
@@ -104,21 +101,20 @@ namespace python_webrtc {
 
     void SetBufferedAmountLowThreshold(uint64_t threshold);
 
-    // what binary messages are delivered as: "arraybuffer" or "blob"
     std::string GetBinaryType();
 
     void SetBinaryType(const std::string &binaryType);
 
-    // whether bufferedAmount dropped to the threshold
-    bool DecreaseBufferedAmount(uint64_t sent);
+    using DroppedToThreshold = bool;
 
-    // whether the message is the only one queued: the channel's activity changes only then; data is copied
-    bool Send(std::string_view data, bool binary);
+    DroppedToThreshold DecreaseBufferedAmount(uint64_t sent);
+
+    using IsOnlyQueuedMessage = bool;
+
+    IsOnlyQueuedMessage Send(std::string_view data, bool binary);
 
     void Close();
 
-    // bytes libwebrtc sent: Python takes them as it handles the event, else bufferedAmount drops by them when the event
-    // is dropped
     class SentBytes {
     public:
       SentBytes(std::weak_ptr<RTCDataChannel> channel, uint64_t size);
@@ -136,35 +132,28 @@ namespace python_webrtc {
 
   private:
     void SendNow(webrtc::DataBuffer buffer);
-    void SendOutgoing();
+    void SendOutgoingInOneTask() RTC_RUN_ON(_factory->workerThread());
 
-    void SetStateLocked(DataState state);
+    void SetStateLocked(DataState state) RTC_EXCLUSIVE_LOCKS_REQUIRED(_closeMutex);
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::DataChannelInterface> _channel;
 
     std::atomic<uint64_t> _bufferedAmountLowThreshold{0};
-    // binaryType is "blob" rather than "arraybuffer"
-    std::atomic<bool> _binaryTypeBlob{false};
-    // bytes passed to send() and not reported sent yet, as Python sees it: it grows in send()
-    // and drops when the event of sent bytes is delivered (see DecreaseBufferedAmount)
+    std::atomic<bool> _deliversBlobs{false};
     std::atomic<uint64_t> _bufferedAmount{0};
-    // under _closeMutex
-    DataState _lastState = DataState::kConnecting;
-    // sent before libwebrtc opens an announced channel; under _closeMutex
-    std::deque<webrtc::DataBuffer> _held;
-    // sent in one network-thread task: a task per message makes the network thread wait on its queue's lock
+    std::atomic<bool> _connectionClosed{false};
+    DataState _lastState RTC_GUARDED_BY(_closeMutex) = DataState::kConnecting;
+    std::deque<webrtc::DataBuffer> _heldUntilOpen RTC_GUARDED_BY(_closeMutex);
     std::mutex _outgoingMutex;
-    std::vector<webrtc::DataBuffer> _outgoing;
+    std::vector<webrtc::DataBuffer> _outgoing RTC_GUARDED_BY(_outgoingMutex);
 
     Surfaced<DataState> _surfacedState;
-    // closing locally sets the state to closing right away, without a closing event; guards the state changes
-    // that depend on it
     std::mutex _closeMutex;
-    bool _closeRequested = false;
-    bool _openDelivered = false;
-    // closed while messages were held
-    bool _closeOnceOpen = false;
+    // spec: close() shows the closing state right away, without a closing event
+    bool _closeRequested RTC_GUARDED_BY(_closeMutex) = false;
+    bool _openDelivered RTC_GUARDED_BY(_closeMutex) = false;
+    bool _closeOnceOpen RTC_GUARDED_BY(_closeMutex) = false;
 
     LockedFunction<std::optional<double>()> _maxMessageSizeGetter;
     LockedFunction<void()> _closedCallback;

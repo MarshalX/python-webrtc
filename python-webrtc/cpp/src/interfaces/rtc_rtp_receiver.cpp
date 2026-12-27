@@ -14,6 +14,7 @@
 #include <pybind11/stl.h>
 
 #include "../enums/enums.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "rtc_peer_connection/rtc_peer_connection.h"
@@ -24,7 +25,6 @@ namespace python_webrtc {
                                  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver)
       : _factory(std::move(factory)), _receiver(std::move(receiver)),
         _track(MediaStreamTrack::registry().GetOrCreate(_factory, _receiver->track())) {
-    // the track of a receiver is a remote one
     _track->MarkRemote();
     _factory->signalingThread()->PostTask(Guard([this]() {
       _receiver->SetObserver(this);
@@ -33,20 +33,22 @@ namespace python_webrtc {
   }
 
   RTCRtpReceiver::~RTCRtpReceiver() {
-    // callbacks run on the signaling thread, so after this none of them can be running or start again
+    // race: callbacks run on the signaling thread, so none is running or starts once this returns
     BlockingCallOn(_factory->signalingThread(), [this]() {
-      // a newer wrapper of the receiver may have taken its single observer slot
-      if (registry().TakeObserver(_receiver.get(), this)) {
+      const bool stillTheObserver = registry().TakeObserver(_receiver.get(), this);
+      if (stillTheObserver) {
         _receiver->SetObserver(nullptr);
       }
     });
   }
 
   void RTCRtpReceiver::OnFirstPacketReceived(webrtc::MediaType /*mediaType*/) {
+    AssertRunsOn(_factory->signalingThread());
     _track->SetMuted(false);
   }
 
   void RTCRtpReceiver::OnFirstPacketReceivedAfterReceptiveChange(webrtc::MediaType mediaType) {
+    AssertRunsOn(_factory->signalingThread());
     OnFirstPacketReceived(mediaType);
   }
 
@@ -55,8 +57,8 @@ namespace python_webrtc {
         .def_property_readonly("_id", &RTCRtpReceiver::Id)
         .def_property_readonly("track", nogil_fn(&RTCRtpReceiver::GetTrack))
         .def_property_readonly("transport", nogil_fn(&RTCRtpReceiver::GetTransport))
-        .def_property("jitterBufferTarget", nogil_fn(&RTCRtpReceiver::GetJitterBufferTarget),
-                      nogil_fn(&RTCRtpReceiver::SetJitterBufferTarget))
+        .def_property("jitterBufferTarget", nogil_fn(&RTCRtpReceiver::GetJitterBufferTargetMs),
+                      nogil_fn(&RTCRtpReceiver::SetJitterBufferTargetMs))
         .def("getParameters", &RTCRtpReceiver::GetParameters, nogil())
         .def("getStats", &RTCRtpReceiver::GetStats, nogil(), pybind11::arg("mailbox"), pybind11::arg("token"))
         .def_static("getCapabilities", &RTCRtpReceiver::GetCapabilities, nogil(), pybind11::arg("kind"))
@@ -115,19 +117,19 @@ namespace python_webrtc {
     return parameters;
   }
 
-  std::optional<double> RTCRtpReceiver::GetJitterBufferTarget() {
+  std::optional<double> RTCRtpReceiver::GetJitterBufferTargetMs() {
     const std::scoped_lock lock(_mutex);
-    return _jitterBufferTarget;
+    return _jitterBufferTargetMs;
   }
 
-  void RTCRtpReceiver::SetJitterBufferTarget(std::optional<double> target) {
+  void RTCRtpReceiver::SetJitterBufferTargetMs(std::optional<double> targetMs) {
     {
       const std::scoped_lock lock(_mutex);
-      _jitterBufferTarget = target;
+      _jitterBufferTargetMs = targetMs;
     }
-    // milliseconds in Python, seconds in libwebrtc
     constexpr double msPerSecond = 1000;
-    _receiver->SetJitterBufferMinimumDelay(target ? std::optional<double>(*target / msPerSecond) : std::nullopt);
+    const auto targetSeconds = targetMs ? std::optional<double>(*targetMs / msPerSecond) : std::nullopt;
+    _receiver->SetJitterBufferMinimumDelay(targetSeconds);
   }
 
   void RTCRtpReceiver::GetStats(std::shared_ptr<Mailbox> mailbox, uint64_t token) {
@@ -142,12 +144,11 @@ namespace python_webrtc {
 
   std::vector<RTCRtpReceiver::Source> RTCRtpReceiver::GetSources() {
     std::vector<Source> sources;
-    // libwebrtc times the packets with its monotonic clock
-    auto offset = static_cast<double>(webrtc::TimeUTCMillis() - webrtc::TimeMillis());
+    const auto monotonicToUnixMs = static_cast<double>(webrtc::TimeUTCMillis() - webrtc::TimeMillis());
     for (const auto &source : _receiver->GetSources()) {
       auto level = source.audio_level();
       sources.emplace_back(source.source_type() == webrtc::RtpSourceType::SSRC, source.source_id(),
-                           static_cast<double>(source.timestamp().ms()) + offset, source.rtp_timestamp(),
+                           static_cast<double>(source.timestamp().ms()) + monotonicToUnixMs, source.rtp_timestamp(),
                            level ? std::optional<int>(*level) : std::nullopt);
     }
     return sources;
@@ -162,7 +163,7 @@ namespace python_webrtc {
       if (!self) {
         return;
       }
-      // the source of a remote video track asks the receiver's stream for a key frame (a PLI)
+      // libwebrtc: the source of a remote track asks the receiver's stream for a key frame (a PLI)
       auto track = self->_receiver->track();
       auto *video = dynamic_cast<webrtc::VideoTrackInterface *>(track.get());
       if (video != nullptr && video->GetSource() != nullptr) {

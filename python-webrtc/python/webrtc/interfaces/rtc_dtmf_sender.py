@@ -10,23 +10,26 @@
 from __future__ import annotations
 
 import re
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
+from webrtc.exceptions import InvalidCharacterError
+from webrtc.interfaces.native_events import ToneChange
 from webrtc.models.events import RTCDTMFToneChangeEvent, RTCDTMFToneChangeEventInit
-from webrtc.utils.events import UniformEventTarget
+from webrtc.runtime.event_target import UniformEventTarget
+from webrtc.runtime.native_object import WebRTCObject
+
+if TYPE_CHECKING:
+    import webrtc
 
 _TONES = re.compile(r'[0-9A-Da-d#*,]*')
 
-# the ranges of the duration and the inter-tone gap, in milliseconds
-_MIN_DURATION = 40
-_MAX_DURATION = 6000
-_MIN_INTER_TONE_GAP = 30
-_MAX_INTER_TONE_GAP = 6000
+_MIN_DURATION_MS = 40
+_MAX_DURATION_MS = 6000
+_MIN_INTER_TONE_GAP_MS = 30
+_MAX_INTER_TONE_GAP_MS = 6000
 
 
 class RTCDTMFSender(
@@ -46,21 +49,15 @@ class RTCDTMFSender(
     _class = wrtc.RTCDTMFSender
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
-        tone, tone_buffer, insertion = cast('tuple[str, str, int]', args)
-        # the buffer shrinks with each event; the empty tone ends playout
-        self._native_obj._surfaceBuffer(tone_buffer, insertion, ended=tone == '')
-
-    @override
-    def _activity(self) -> str | None:
-        if not self._open() or not self._native_obj._playing:
-            return None
-        return 'playing tones with handlers' if 'tonechange' in self.event_names() else None
+    def _apply_event(self, name: str, *args: object) -> None:
+        change = ToneChange._make(args)
+        playout_ended = change.tone == ''
+        self._native_obj._surfaceBuffer(change.tones_left, change.insertion, ended=playout_ended)
 
     @override
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
-        tone, _, _ = cast('tuple[str, str, int]', args)
-        return RTCDTMFToneChangeEvent(name, RTCDTMFToneChangeEventInit(tone))
+        change = ToneChange._make(args)
+        return RTCDTMFToneChangeEvent(name, RTCDTMFToneChangeEventInit(change.tone))
 
     def insert_dtmf(self, tones: str, duration: int = 100, inter_tone_gap: int = 70) -> None:
         """Queues tones to play, replacing the ones not played yet.
@@ -82,12 +79,11 @@ class RTCDTMFSender(
         self._native_obj._checkCanSend()
         if _TONES.fullmatch(tones) is None:
             msg = f'{tones!r} has characters that are not DTMF tones'
-            raise webrtc.InvalidCharacterError(msg)
+            raise InvalidCharacterError(msg)
 
-        duration = min(max(int(duration), _MIN_DURATION), _MAX_DURATION)
-        inter_tone_gap = min(max(int(inter_tone_gap), _MIN_INTER_TONE_GAP), _MAX_INTER_TONE_GAP)
-        with self._changing():
-            self._native_obj.insertDTMF(tones.upper(), duration, inter_tone_gap)
+        duration = min(max(int(duration), _MIN_DURATION_MS), _MAX_DURATION_MS)
+        inter_tone_gap = min(max(int(inter_tone_gap), _MIN_INTER_TONE_GAP_MS), _MAX_INTER_TONE_GAP_MS)
+        self._native_obj.insertDTMF(tones.upper(), duration, inter_tone_gap)
 
     @property
     def tone_buffer(self) -> str:

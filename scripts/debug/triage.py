@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import enum
 import hashlib
 import json
 import pathlib
@@ -25,11 +26,39 @@ from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-#: Outcomes of a failed run, the most severe first
-FAILURES = ('crash', 'hang', 'leak', 'memory', 'failure')
 
-#: They keep everything else alive, and what else is left varies from run to run
-LEAK_OWNERS = ('factories', 'RTCPeerConnection')
+class _SavedAsText(str, enum.Enum):
+    def __str__(self) -> str:
+        value: str = self.value
+        return value
+
+
+class Outcome(_SavedAsText):
+    PASSED = 'pass'
+    CRASH = 'crash'
+    HANG = 'hang'
+    LEAK = 'leak'
+    MEMORY = 'memory'
+    FAILURE = 'failure'
+
+
+FAILURES_BY_SEVERITY = (Outcome.CRASH, Outcome.HANG, Outcome.LEAK, Outcome.MEMORY, Outcome.FAILURE)
+
+
+class StopReason(_SavedAsText):
+    """Why the hunt stopped a job: it says it's stuck, printed nothing for long, ran too long, or took much memory."""
+
+    STUCK = 'stuck'
+    SILENT = 'silent'
+    WALL = 'wall'
+    MEMORY = 'memory'
+
+    @property
+    def is_hang(self) -> bool:
+        return self is not StopReason.MEMORY
+
+
+OBJECTS_THAT_KEEP_OTHERS_ALIVE = ('factories', 'RTCPeerConnection')
 
 TOP_FRAMES = 5
 HANG_FRAMES = 6
@@ -80,10 +109,13 @@ class _Thread(TypedDict):
     frames: list[_Frame]
 
 
-class _CrashReport(TypedDict):
-    """The parts of a macOS crash report (.ips) used here."""
+class _MacException(TypedDict):
+    signal: str
 
+
+class _MacCrashReport(TypedDict):
     pid: int
+    exception: _MacException
     faultingThread: int
     threads: list[_Thread]
     usedImages: list[_Image]
@@ -120,38 +152,34 @@ class Evidence:
     pid: int
     output: str
     returncode: int
-    #: Why the runner stopped the run: stuck, silent, wall or memory
-    killed: str | None = None
-    #: The ``<pid>-<tool>.txt`` files of the stacks tool
-    stacks: pathlib.Path | None = None
+    stop_reason: StopReason | None = None
+    stacks_directory: pathlib.Path | None = None
     crash_report: pathlib.Path | None = None
 
 
-def classify(evidence: Evidence) -> str:
-    """The outcome of a run: pass, or one of FAILURES."""
+def classify(evidence: Evidence) -> Outcome:
     ended = _abnormal_end(evidence)
     if ended is not None:
         return ended
     leaked = _leaked(evidence.output)
     if leaked is not None and leaked != []:
-        return 'leak'
+        return Outcome.LEAK
     unfinished_chaos = _CHAOS_START.search(evidence.output) is not None and leaked is None
-    return 'failure' if evidence.returncode != 0 or unfinished_chaos else 'pass'
+    return Outcome.FAILURE if evidence.returncode != 0 or unfinished_chaos else Outcome.PASSED
 
 
-def _abnormal_end(evidence: Evidence) -> str | None:
+def _abnormal_end(evidence: Evidence) -> Outcome | None:
     if _sanitizer(evidence.output) is not None:
-        return 'crash'
-    if evidence.killed is not None:
-        # the runner's own SIGABRT after the stacks isn't a crash
-        return 'memory' if evidence.killed == 'memory' else 'hang'
+        return Outcome.CRASH
+    if evidence.stop_reason is not None:
+        return Outcome.HANG if evidence.stop_reason.is_hang else Outcome.MEMORY
     if evidence.returncode >= 0:
         return None
-    # killed by jetsam or the OOM killer
-    return 'memory' if evidence.returncode == -signal.SIGKILL else 'crash'
+    # os: jetsam and the OOM killer send SIGKILL
+    return Outcome.MEMORY if evidence.returncode == -signal.SIGKILL else Outcome.CRASH
 
 
-def signature(outcome: str, evidence: Evidence) -> str:
+def signature(outcome: Outcome, evidence: Evidence) -> str:
     """The same text for runs that hit the same bug, starting with the outcome."""
     describe = _DESCRIBERS.get(outcome)
     if describe is None:
@@ -173,6 +201,12 @@ def crash_report_pid(path: pathlib.Path) -> int | None:
     return report.get('pid') if report is not None else None
 
 
+def crash_report_signal(path: pathlib.Path) -> str | None:
+    report = _crash_report(path)
+    exception = report.get('exception') if report is not None else None
+    return exception['signal'] if exception is not None else None
+
+
 def normalize(frame: str) -> str:
     """A symbol without what changes between builds and runs: addresses, offsets, parameters, clones."""
     frame = re.sub(r'\[clone [^\]]*\]|\[abi:[^\]]*\]|\(anonymous namespace\)::|\.llvm\.\d+', '', frame)
@@ -185,7 +219,7 @@ def normalize(frame: str) -> str:
             break
         frame = stripped
 
-    # gdb wraps long argument lists to the next line
+    # os: gdb wraps long argument lists to the next line
     frame = re.sub(r'\s*\(.*$|\s+const$|\s+0x[0-9a-f]+\b', '', frame)
     return frame.replace('operator<call>', 'operator()').strip()
 
@@ -211,7 +245,7 @@ def _leaked(output: str) -> list[str] | None:
 def _leak(evidence: Evidence) -> str:
     leaked = _leaked(evidence.output)
     names: list[str] = leaked if leaked is not None else []
-    owners = [name for name in names if name in LEAK_OWNERS]
+    owners = [name for name in names if name in OBJECTS_THAT_KEEP_OTHERS_ALIVE]
     return f'{evidence.job}: {", ".join(owners if owners != [] else names)}'
 
 
@@ -231,9 +265,9 @@ def _sanitizer_stacks(output: str) -> list[list[str]]:
 
 def _sanitizer_symbol(frame: str) -> str:
     symbol = _SANITIZER_LOCATION.sub('', frame).strip()
-    if re.fullmatch(r'0x[0-9a-f]+', symbol) is None:
+    is_address_of_one_run = re.fullmatch(r'0x[0-9a-f]+', symbol) is not None
+    if not is_address_of_one_run:
         return symbol
-    # unsymbolized: the address changes with every run, the module doesn't
     module = _SANITIZER_MODULE.search(frame)
     if module is None:
         return symbol
@@ -250,9 +284,8 @@ def _crash(evidence: Evidence) -> str:
 def _sanitizer_crash(kind: str, output: str) -> str:
     stacks = _sanitizer_stacks(output)
     if kind.startswith('tsan'):
-        # which of the two racing accesses is reported first varies
-        frames = sorted(' | '.join(stack[:TSAN_FRAMES]) for stack in stacks[:2])
-        return f'{kind}: {" || ".join(frames)}'
+        accesses_in_stable_order = sorted(' | '.join(stack[:TSAN_FRAMES]) for stack in stacks[:2])
+        return f'{kind}: {" || ".join(accesses_in_stable_order)}'
     top: list[str] = stacks[0][:TOP_FRAMES] if stacks != [] else []
     return f'{kind}: {" | ".join(top)}'
 
@@ -271,10 +304,10 @@ def _signal_crash(evidence: Evidence) -> str:
     return f'{name}: {" | ".join(frames)}'
 
 
-def _crash_report(path: pathlib.Path) -> _CrashReport | None:
+def _crash_report(path: pathlib.Path) -> _MacCrashReport | None:
     try:
         _header, body = path.read_text(encoding='utf-8').split('\n', 1)
-        report: _CrashReport = json.loads(body)
+        report: _MacCrashReport = json.loads(body)
     except (OSError, ValueError):
         return None
     return report
@@ -290,10 +323,10 @@ def _crash_report_frames(path: pathlib.Path | None) -> list[str]:
     frames = [
         (frame.get('symbol', '???'), images[frame['imageIndex']].get('name', '???')) for frame in faulting['frames']
     ]
-    # the frames above it are faulthandler raising the signal again
     symbols = [symbol for symbol, _image in frames]
     if '_sigtramp' in symbols:
-        frames = frames[symbols.index('_sigtramp') + 1 :]
+        raised_again_by_faulthandler = symbols.index('_sigtramp') + 1
+        frames = frames[raised_again_by_faulthandler:]
     kept = [
         f'{normalize(symbol)} ({image})'
         for symbol, image in frames
@@ -303,17 +336,16 @@ def _crash_report_frames(path: pathlib.Path | None) -> list[str]:
 
 
 def _core_frames(evidence: Evidence) -> list[str]:
-    path = evidence.stacks / f'{evidence.pid}-core.txt' if evidence.stacks is not None else None
+    path = evidence.stacks_directory / f'{evidence.pid}-core.txt' if evidence.stacks_directory is not None else None
     if path is None or not path.exists():
         return []
 
     lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
     matches = (_GDB_FRAME.match(line) for line in lines)
     frames = [match[1] for match in matches if match is not None]
-    # the frames above it are faulthandler raising the signal again
     if _GDB_SIGNAL_FRAME in frames:
-        last_signal = len(frames) - 1 - frames[::-1].index(_GDB_SIGNAL_FRAME)
-        frames = frames[last_signal + 1 :]
+        raised_again_by_faulthandler = len(frames) - frames[::-1].index(_GDB_SIGNAL_FRAME)
+        frames = frames[raised_again_by_faulthandler:]
     symbols = [normalize(frame) for frame in frames]
     return [symbol for symbol in symbols if symbol != '??'][:TOP_FRAMES]
 
@@ -366,9 +398,9 @@ def _blocked_in_library(text: str) -> list[str]:
 
 
 def _debugger_outputs(evidence: Evidence) -> list[pathlib.Path]:
-    if evidence.stacks is None:
+    if evidence.stacks_directory is None:
         return []
-    paths = [path for path in evidence.stacks.glob('*.txt') if path.stem.endswith(('-lldb', '-gdb'))]
+    paths = [path for path in evidence.stacks_directory.glob('*.txt') if path.stem.endswith(('-lldb', '-gdb'))]
     return sorted(paths, key=lambda path: (not path.name.startswith(f'{evidence.pid}-'), path.name))
 
 
@@ -382,19 +414,17 @@ def _hang(evidence: Evidence) -> str:
         if blocked != []:
             return f'native: {" | ".join(blocked)}'
 
-    # without the library's symbols, chaos names the step better than its Python frames
-    stuck = _CHAOS_STUCK.findall(evidence.output)
-    if stuck != []:
-        return f'stuck: {stuck[-1]}'
+    steps_named_by_chaos = _CHAOS_STUCK.findall(evidence.output)
+    if steps_named_by_chaos != []:
+        return f'stuck: {steps_named_by_chaos[-1]}'
 
-    python = _python_hang_frames(evidence.output)
+    python = _innermost_own_frame_of_each_thread(evidence.output)
     if python != []:
         return f'python: {" | ".join(python[:HANG_FRAMES])}'
     return evidence.job
 
 
-def _python_hang_frames(output: str) -> list[str]:
-    """The innermost frame outside the standard library of each Python thread."""
+def _innermost_own_frame_of_each_thread(output: str) -> list[str]:
     found: set[str] = set()
     for frames in _python_threads(output):
         ours = next(((file, function) for file, function in frames if not _in_stdlib(file)), None)
@@ -416,7 +446,12 @@ def _failure(evidence: Evidence) -> str:
     return f'{evidence.job} exit {evidence.returncode}'
 
 
-_DESCRIBERS: dict[str, Callable[[Evidence], str]] = {'crash': _crash, 'hang': _hang, 'leak': _leak, 'failure': _failure}
+_DESCRIBERS: dict[Outcome, Callable[[Evidence], str]] = {
+    Outcome.CRASH: _crash,
+    Outcome.HANG: _hang,
+    Outcome.LEAK: _leak,
+    Outcome.FAILURE: _failure,
+}
 
 
 def main() -> None:
@@ -431,11 +466,11 @@ def main() -> None:
         pid=info['pid'],
         output=(bundle / 'output.txt').read_text(encoding='utf-8', errors='replace'),
         returncode=info['returncode'],
-        killed=info['reason'],
-        stacks=bundle / 'stacks',
+        stop_reason=StopReason(info['reason']) if info['reason'] is not None else None,
+        stacks_directory=bundle / 'stacks',
         crash_report=report if report.exists() else None,
     )
-    print(signature(info['outcome'], evidence))
+    print(signature(Outcome(info['outcome']), evidence))
 
 
 if __name__ == '__main__':

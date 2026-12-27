@@ -112,33 +112,33 @@ class Report(UserDict[str, object]):
     pass
 
 
-def test_snake_case() -> None:
+def test_snake_case_splits_acronyms_and_words() -> None:
     assert snake_case('insertDTMF') == 'insert_dtmf'
     assert snake_case('toJSON') == 'to_json'
     assert snake_case('sdpMLineIndex') == 'sdp_m_line_index'
 
 
-def test_python_name() -> None:
+def test_a_python_keyword_gets_an_underscore() -> None:
     assert python_name('from') == 'from_'
     assert python_name('frame') == 'frame'
 
 
-def test_missing_definitions() -> None:
+def test_a_definition_python_lacks_is_missing() -> None:
     found = differences()
     assert found['Unused'] == ['missing interface']
     assert found['Color'] == ['missing enum']
     assert found['Point'] == ['missing dictionary']
 
 
-def test_enum_values() -> None:
+def test_extra_and_missing_enum_values_are_found() -> None:
     assert differences(Color=Color)['Color'] == ["extra value 'blue'", "missing value 'green'"]
 
 
-def test_dictionary() -> None:
+def test_a_member_that_should_be_required_is_found() -> None:
     assert differences(Options=Options)['Options'] == ['name: should be required']
 
 
-def test_interface() -> None:
+def test_each_kind_of_difference_of_an_interface_is_found() -> None:
     assert differences(Thing=Thing, Color=Color)['Thing'] == [
         'add(items): should be optional',
         'add(items): should be variadic',
@@ -153,7 +153,7 @@ def test_interface() -> None:
     ]
 
 
-def test_type_and_rename() -> None:
+def test_wrong_types_and_renamed_arguments_are_found() -> None:
     class Other:
         color: str
 
@@ -168,7 +168,7 @@ def test_type_and_rename() -> None:
     assert 'create: should be static' in found['Thing']
 
 
-def test_maplike() -> None:
+def test_a_partial_maplike_lacks_its_keys() -> None:
     class Partial:
         def __getitem__(self, key: str) -> object: ...
 
@@ -221,7 +221,7 @@ def test_positional_only_parameters_match_by_position() -> None:
     assert differences(Stream=Renamed)['Stream'] == ['toJSON(): should return a dict']
 
 
-def test_async_iterable() -> None:
+def test_a_class_without_aiter_is_not_async_iterable() -> None:
     class Plain:
         def to_json(self) -> dict[str, object]:
             return dict(vars(self))

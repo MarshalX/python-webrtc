@@ -35,7 +35,7 @@ export LD_PRELOAD
 # let ASan see the allocations of Python objects too
 export PYTHONMALLOC=malloc
 # CPython doesn't free everything at exit, which LeakSanitizer can't tell from real leaks.
-# Leaks of the wrappers are covered by tests/test_lifetime.py.
+# Leaks of the wrappers are covered by tests/lifetime.
 export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=0:strict_init_order=1:detect_stack_use_after_return=0"
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
 ASAN_SYMBOLIZER_PATH="$(command -v llvm-symbolizer)"

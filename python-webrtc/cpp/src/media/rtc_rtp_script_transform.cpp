@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <pybind11/native_enum.h>
 #include <pybind11/stl.h>
 
 #include "../utils/buffer.h"
@@ -19,15 +20,14 @@
 
 namespace python_webrtc {
 
-  RTCRtpScriptTransform::~RTCRtpScriptTransform() {
-    {
-      const std::scoped_lock lock(_mutex);
-      _queue.clear();
-      _bridge = nullptr;
-    }
-  }
+  RTCRtpScriptTransform::~RTCRtpScriptTransform() = default;
 
   void RTCRtpScriptTransform::Init(pybind11::module &m) {
+    pybind11::native_enum<KeyFrameResult>(m, "_KeyFrameResult", "enum.Enum")
+        .value("requested", KeyFrameResult::kRequested)
+        .value("invalid_state", KeyFrameResult::kInvalidState)
+        .value("not_found", KeyFrameResult::kNotFound)
+        .finalize();
     DefineBinding(
         pybind11::class_<RTCRtpScriptTransform, RtpTransform, Binding, std::shared_ptr<RTCRtpScriptTransform>>(
             m, "RTCRtpScriptTransform"))
@@ -36,149 +36,99 @@ namespace python_webrtc {
         .def("read", &RTCRtpScriptTransform::Read)
         .def("write", &RTCRtpScriptTransform::Write, pybind11::arg("frame"), pybind11::arg("data"))
         .def("_ackWakeup", &RTCRtpScriptTransform::AckWakeup, nogil())
-        .def_property_readonly("state",
-                               nogil_fn([](RTCRtpScriptTransform &self) { return static_cast<int>(self.GetState()); }))
+        .def_property_readonly("associated", nogil_fn(&RTCRtpScriptTransform::IsAssociated))
+        .def_property_readonly("disassociated", nogil_fn(&RTCRtpScriptTransform::IsDisassociated))
         .def_property_readonly("sourceId", nogil_fn(&RTCRtpScriptTransform::GetSourceId))
-        .def_property_readonly("sourceKind", nogil_fn(&RTCRtpScriptTransform::GetSourceKind))
-        .def(
-            "generateKeyFrame",
-            [](RTCRtpScriptTransform &self, const std::optional<std::string> &rid) {
-              return static_cast<int>(self.GenerateKeyFrame(rid));
-            },
-            nogil(), pybind11::arg("rid"))
+        .def_property_readonly("ofVideoSender", nogil_fn(&RTCRtpScriptTransform::IsOfVideoSender))
+        .def("generateKeyFrame", &RTCRtpScriptTransform::GenerateKeyFrame, nogil(), pybind11::arg("rid"))
         .def("sendKeyFrameRequest", &RTCRtpScriptTransform::SendKeyFrameRequest, nogil());
   }
 
   void RTCRtpScriptTransform::Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) {
-    std::unique_ptr<webrtc::TransformableFrameInterface> dropped;
-    bool wake = false;
-    {
-      const std::scoped_lock lock(_mutex);
-      if (_state != State::kAssociated) {
-        return;
-      }
-      if (_queue.size() >= kMaxQueuedFrames) {
-        dropped = std::move(_queue.front());
-        _queue.pop_front();
-      }
-      _queue.push_back(std::move(frame));
-      wake = ArmWakeLocked();
-    }
-    if (wake) {
+    if (_queue.Push(std::move(frame))) {
       Emit("_ready");
     }
   }
 
   void RTCRtpScriptTransform::Associate(webrtc::scoped_refptr<FrameTransformerBridge> bridge) {
     const std::scoped_lock lock(_mutex);
-    _bridge = std::move(bridge);
-    _state = State::kAssociated;
+    _lastBridge = std::move(bridge);
   }
 
   void RTCRtpScriptTransform::Disassociate() {
-    std::deque<std::unique_ptr<webrtc::TransformableFrameInterface>> dropped;
-    {
-      const std::scoped_lock lock(_mutex);
-      if (_state == State::kDisassociated) {
-        return;
-      }
-      _state = State::kDisassociated;
-      std::swap(dropped, _queue);
-      // the end wakes Python even while a wakeup is pending
-      _wakePending = true;
+    if (_queue.End()) {
+      Emit("_ready");
     }
-    Emit("_ready");
-  }
-
-  bool RTCRtpScriptTransform::ArmWakeLocked() {
-    if (_wakePending) {
-      return false;
-    }
-    _wakePending = true;
-    return true;
   }
 
   void RTCRtpScriptTransform::AckWakeup() {
-    const std::scoped_lock lock(_mutex);
-    _wakePending = false;
+    _queue.AcknowledgeWake();
   }
 
   std::shared_ptr<EncodedFrame> RTCRtpScriptTransform::Read() {
-    std::unique_ptr<webrtc::TransformableFrameInterface> frame;
+    std::optional<decltype(_queue)::Popped> popped;
     uint64_t source = 0;
     {
       const gil_release release;
-      const std::scoped_lock lock(_mutex);
-      if (_queue.empty()) {
-        return nullptr;
-      }
-      frame = std::move(_queue.front());
-      _queue.pop_front();
-      // frames are queued once associated, and the bridge is kept since
-      source = _bridge->Id();
+      popped = _queue.Pop();
+      source = GetSourceId();
     }
-    return EncodedFrame::Create(std::move(frame), source);
+    if (!popped) {
+      return nullptr;
+    }
+    return EncodedFrame::Create(std::move(popped->item), source);
   }
 
   bool RTCRtpScriptTransform::Write(EncodedFrame &frame, std::optional<pybind11::buffer> data) {
-    // the view keeps the octets in place without the GIL (a bytearray can't resize), released once it's back
-    std::optional<pybind11::buffer_info> info;
+    // cpython: a bytearray can't resize while it has a view, so the octets stay in place without the GIL
+    std::optional<pybind11::buffer_info> view;
     std::span<const uint8_t> payload;
     if (data) {
-      payload = BufferSpan(*data, info.emplace());
+      payload = BufferSpan(*data, view.emplace());
     }
     const gil_release release;
-    webrtc::scoped_refptr<FrameTransformerBridge> bridge;
-    {
-      const std::scoped_lock lock(_mutex);
-      if (_state != State::kAssociated) {
-        return false;
-      }
-      bridge = _bridge;
+    const auto bridge = LastBridge();
+    if (!bridge || IsDisassociated()) {
+      return false;
     }
-    // a frame of another sender or receiver (another kind, direction) would be cast to what it isn't by libwebrtc
-    if (frame.Source() != bridge->Id()) {
+    // libwebrtc: it casts a frame to the kind and direction of the bridge without a check
+    const bool ofAnotherSource = frame.Source() != bridge->Id();
+    if (ofAnotherSource) {
       return false;
     }
     auto transformable = frame.Take();
     if (!transformable) {
       return false;
     }
-    if (info) {
+    if (view) {
       transformable->SetData(payload);
     }
     bridge->Output(std::move(transformable));
     return true;
   }
 
-  webrtc::scoped_refptr<FrameTransformerBridge> RTCRtpScriptTransform::Bridge() {
+  webrtc::scoped_refptr<FrameTransformerBridge> RTCRtpScriptTransform::LastBridge() {
     const std::scoped_lock lock(_mutex);
-    return _bridge;
+    return _lastBridge;
   }
 
-  RTCRtpScriptTransform::State RTCRtpScriptTransform::GetState() {
-    const std::scoped_lock lock(_mutex);
-    return _state;
+  bool RTCRtpScriptTransform::IsAssociated() {
+    return LastBridge() && !IsDisassociated();
   }
 
   uint64_t RTCRtpScriptTransform::GetSourceId() {
-    auto bridge = Bridge();
+    auto bridge = LastBridge();
     return bridge ? bridge->Id() : 0;
   }
 
-  std::optional<std::pair<bool, bool>> RTCRtpScriptTransform::GetSourceKind() {
-    auto bridge = Bridge();
-    if (!bridge) {
-      return std::nullopt;
-    }
-    return std::make_pair(bridge->Source().sender, bridge->Source().video);
+  bool RTCRtpScriptTransform::IsOfVideoSender() {
+    auto bridge = LastBridge();
+    return bridge && bridge->Source().sender && bridge->Source().video;
   }
 
   RTCRtpScriptTransform::KeyFrameResult RTCRtpScriptTransform::GenerateKeyFrame(const std::optional<std::string> &rid) {
-    auto bridge = Bridge();
-    // a removed transform keeps its bridge, but no longer has an encoder
-    if (GetState() != State::kAssociated || !bridge || !bridge->Source().sender || !bridge->Source().video ||
-        !bridge->Source().generateKeyFrame) {
+    auto bridge = LastBridge();
+    if (!bridge || !bridge->Source().sender || !bridge->Source().video || !bridge->Source().generateKeyFrame) {
       return KeyFrameResult::kInvalidState;
     }
     std::vector<std::string> rids;
@@ -191,9 +141,8 @@ namespace python_webrtc {
   }
 
   bool RTCRtpScriptTransform::SendKeyFrameRequest() {
-    auto bridge = Bridge();
-    if (GetState() != State::kAssociated || !bridge || bridge->Source().sender || !bridge->Source().video ||
-        !bridge->Source().sendKeyFrameRequest) {
+    auto bridge = LastBridge();
+    if (!bridge || bridge->Source().sender || !bridge->Source().video || !bridge->Source().sendKeyFrameRequest) {
       return false;
     }
     bridge->Source().sendKeyFrameRequest();

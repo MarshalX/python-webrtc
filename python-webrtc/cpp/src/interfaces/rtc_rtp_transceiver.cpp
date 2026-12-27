@@ -8,6 +8,7 @@
 #include "rtc_rtp_transceiver.h"
 
 #include "../exceptions.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "rtc_peer_connection/rtc_peer_connection.h"

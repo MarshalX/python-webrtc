@@ -9,16 +9,19 @@
 
 from __future__ import annotations
 
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import RTCSctpTransportState
-from webrtc.models.events import Event
-from webrtc.utils.events import UniformEventTarget
+from webrtc.interfaces.rtc_dtls_transport import RTCDtlsTransport
+from webrtc.runtime.event import Event
+from webrtc.runtime.event_target import UniformEventTarget
+from webrtc.runtime.native_object import WebRTCObject
+
+if TYPE_CHECKING:
+    import webrtc
 
 
 class RTCSctpTransport(WebRTCObject[wrtc.RTCSctpTransport], UniformEventTarget[Literal['statechange'], Event]):
@@ -35,19 +38,16 @@ class RTCSctpTransport(WebRTCObject[wrtc.RTCSctpTransport], UniformEventTarget[L
     __slots__ = ()
 
     _class = wrtc.RTCSctpTransport
+    _final_events = frozenset({'statechange'})
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
+    def _apply_event(self, name: str, *args: object) -> None:
         state, max_channels = cast('tuple[webrtc.RTCSctpTransportState, int | None]', args)
-        # the state changes along with its event, and the channels it allows
         self._native_obj._surfaceState(state, max_channels)
 
     @override
-    def _activity(self) -> str | None:
-        state = self.state
-        if state == RTCSctpTransportState.closed or not self._open() or len(self.event_names()) == 0:
-            return None
-        return f'{state.value} with handlers'
+    def _over(self) -> bool:
+        return self.state == RTCSctpTransportState.closed or not self._open()
 
     @property
     def transport(self) -> webrtc.RTCDtlsTransport:
@@ -55,7 +55,7 @@ class RTCSctpTransport(WebRTCObject[wrtc.RTCSctpTransport], UniformEventTarget[L
 
         See :mdn:`RTCSctpTransport/transport`.
         """
-        return webrtc.RTCDtlsTransport._wrap(self._native_obj.transport, connection=self._connection)
+        return RTCDtlsTransport._wrap(self._native_obj.transport, connection=self._connection)
 
     @property
     def state(self) -> webrtc.RTCSctpTransportState:

@@ -14,7 +14,7 @@ namespace python_webrtc {
 
   class RTCSessionDescription {
   public:
-    // the init is required, as in the specification: its sdp is empty by default
+    // spec: the init is required, though its sdp is empty by default
     explicit RTCSessionDescription(RTCSessionDescriptionInit init);
 
     static void Init(pybind11::module &m);
@@ -28,7 +28,7 @@ namespace python_webrtc {
     [[nodiscard]] std::string getSdp() const;
 
   private:
-    // not parsed: an invalid description is only rejected when it's set
+    // spec: an invalid description is rejected when it's set, not here
     RTCSessionDescriptionInit _init;
   };
 

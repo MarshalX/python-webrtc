@@ -18,22 +18,22 @@
 
 #include <api/media_stream_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
 #include "../enums/enums.h"
-#include "../media/source_control.h"
+#include "../media/track_device.h"
 #include "../media/track_monitor.h"
+#include "../utils/binding.h"
 #include "../utils/held_events.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "../utils/surfaced.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 
 namespace python_webrtc {
 
-  // Told once when a track ends, by stop() or otherwise
   class TrackEndObserver {
   public:
     virtual ~TrackEndObserver() = default;
@@ -59,11 +59,11 @@ namespace python_webrtc {
 
     static Registry<MediaStreamTrack, webrtc::MediaStreamTrackInterface> &registry();
 
-    // returns the id of the mailbox it was bound to
-    std::optional<uint64_t> Stop();
+    using BoundMailboxId = uint64_t;
 
-    // ObserverInterface
-    void OnChanged() override;
+    std::optional<BoundMailboxId> Stop();
+
+    void OnChanged() override RTC_RUN_ON(_factory->signalingThread());
 
     void OnPeerConnectionClosed();
 
@@ -73,7 +73,7 @@ namespace python_webrtc {
 
     std::string GetId();
 
-    // the id of the libwebrtc track, which the stats refer to
+    // libwebrtc: the stats refer to a track by this id
     std::string GetNativeId();
 
     std::string GetLabel();
@@ -86,7 +86,6 @@ namespace python_webrtc {
 
     bool GetMuted();
 
-    // A remote track is muted until media arrives
     void MarkRemote();
 
     bool IsRemote();
@@ -95,30 +94,30 @@ namespace python_webrtc {
 
     void SetMuted(bool muted);
 
-    // see Surfaced
     void SurfaceMuted(bool muted);
 
     void SurfaceEnded();
 
-    // Keeps the ended event until ReleaseEnded(): an operation that ends the track (like setting a description)
-    // resolves before it, while the other events of the track (like mute) aren't held
+    // spec: an operation that ends the track, like setting a description, resolves before the ended event
     void HoldEnded();
 
     void ReleaseEnded();
 
     std::shared_ptr<MediaStreamTrack> Clone();
 
-    // what the track carries (width, height, frame_rate, sample_rate, channel_count, sample_size) and its device
-    // ("camera", "microphone"), as far as they're known
     pybind11::dict GetSettings();
 
-    // the size and frame rate of the synthetic camera of the track, if it has one
-    std::optional<std::tuple<int, int, double>> GetCamera();
+    using Width = int;
+    using Height = int;
+    using FrameRate = double;
+    using CameraMode = std::tuple<Width, Height, FrameRate>;
 
-    // changes the size and frame rate of the synthetic camera of the track; false if it has none
-    bool ReconfigureCamera(int width, int height, double frameRate);
+    std::optional<CameraMode> GetCameraMode();
 
-    // the constraints applied last, kept by the track as its wrappers come and go
+    using Reconfigured = bool;
+
+    Reconfigured ReconfigureCamera(int width, int height, double frameRate);
+
     std::optional<std::string> GetConstraints();
 
     void SetConstraints(std::optional<std::string> constraints);
@@ -127,7 +126,6 @@ namespace python_webrtc {
 
     void SetContentHint(const std::string &hint);
 
-    // told right away if the track has ended already
     void AddEndObserver(const std::shared_ptr<TrackEndObserver> &observer);
 
     bool ended() { return _ended; }
@@ -145,23 +143,20 @@ namespace python_webrtc {
     explicit operator webrtc::scoped_refptr<webrtc::VideoTrackInterface>();
 
   private:
-    // must be called on the signaling thread, where the track notifies its observers
-    void StopOnSignalingThread();
+    void StopOnSignalingThread() RTC_RUN_ON(_factory->signalingThread());
 
-    void EndOnSignalingThread();
+    void EndOnSignalingThread() RTC_RUN_ON(_factory->signalingThread());
 
     void NotifyEnded();
 
-    // the monitor sees what the track carries, for its settings; on the signaling thread
-    void AttachMonitor();
+    void AttachMonitor() RTC_RUN_ON(_factory->signalingThread());
 
-    void DetachMonitor();
+    void DetachMonitor() RTC_RUN_ON(_factory->signalingThread());
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> _track;
 
-    // accessed on the signaling thread only
-    bool _observing = false;
+    bool _observing RTC_GUARDED_BY(_factory->signalingThread()) = false;
 
     std::atomic<bool> _ended = false;
     std::atomic<bool> _enabled = false;
@@ -171,23 +166,21 @@ namespace python_webrtc {
     HeldEvents _heldEnded;
 
     std::mutex _idMutex;
-    std::optional<std::string> _id;
-    std::string _label;
-    // stop() ends a track without an ended event
-    std::atomic<bool> _stopped = false;
+    std::optional<std::string> _remoteId RTC_GUARDED_BY(_idMutex);
+    std::string _label RTC_GUARDED_BY(_idMutex);
+    std::atomic<bool> _stoppedByApplication = false;
 
-    std::shared_ptr<SourceControl> _source;
+    const std::shared_ptr<TrackDevice> _device;
     TrackMonitor _monitor;
-    // accessed on the signaling thread only
-    bool _monitoring = false;
+    bool _monitoring RTC_GUARDED_BY(_factory->signalingThread()) = false;
     std::mutex _constraintsMutex;
-    std::optional<std::string> _constraints;
-    // audio tracks keep their hint: libwebrtc has none for them
+    std::optional<std::string> _constraints RTC_GUARDED_BY(_constraintsMutex);
+    // libwebrtc: only video tracks have a content hint
     std::mutex _contentHintMutex;
-    std::string _audioContentHint;
+    std::string _audioContentHint RTC_GUARDED_BY(_contentHintMutex);
 
     std::mutex _endObserversMutex;
-    std::vector<std::weak_ptr<TrackEndObserver>> _endObservers;
+    std::vector<std::weak_ptr<TrackEndObserver>> _endObservers RTC_GUARDED_BY(_endObserversMutex);
   };
 
 } // namespace python_webrtc

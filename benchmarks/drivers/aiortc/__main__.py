@@ -24,10 +24,12 @@ from benchmarks.protocol import DATA_CHANNEL_LABEL, Answer, Created, Hello, Mess
 _host_addresses = aioice.ice.get_host_addresses
 
 
-def _with_loopback(*, use_ipv4: bool, use_ipv6: bool) -> list[str]:
-    """The addresses aioice gathers on, and loopback, as the other drivers gather on it too."""
+def _addresses_the_other_drivers_gather_on(*, use_ipv4: bool, use_ipv6: bool) -> list[str]:
     loopback: list[str] = ['127.0.0.1'] if use_ipv4 else []
     return [*loopback, *_host_addresses(use_ipv4=use_ipv4, use_ipv6=use_ipv6)]
+
+
+WITHOUT_STUN = aiortc.RTCConfiguration(iceServers=[])
 
 
 class Driver(base.Driver):
@@ -52,15 +54,14 @@ class Driver(base.Driver):
         self._codecs[pc] = codec
 
         t_start = now()
-        # no STUN server, as for the other libraries
-        peer = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+        peer = aiortc.RTCPeerConnection(WITHOUT_STUN)
         self._peers[pc] = peer
         self._watch(pc, peer)
 
         if role == 'offerer':
             self._watch_channel(pc, peer.createDataChannel(DATA_CHANNEL_LABEL, ordered=ordered))
             if audio:
-                peer.addTrack(self._relay.subscribe(self._audio_source()))
+                peer.addTrack(self._relay.subscribe(self._shared_tone()))
         else:
 
             def on_channel(channel: aiortc.RTCDataChannel) -> None:
@@ -114,7 +115,7 @@ class Driver(base.Driver):
     async def audio_send(self, pc: int, *, path: str) -> Message:
         """Sends the process's tone."""
         del path
-        self._peers[pc].addTrack(self._relay.subscribe(self._audio_source()))
+        self._peers[pc].addTrack(self._relay.subscribe(self._shared_tone()))
         return {}
 
     async def sent_bytes(self, pc: int) -> int:
@@ -124,12 +125,11 @@ class Driver(base.Driver):
 
     async def implementation(self, pc: int) -> str:
         """The PyAV codec aiortc encodes or decodes the connection's video with."""
-        encoder, decoder = media.IMPLEMENTATIONS.get(self._codecs[pc], ('libopus', 'libopus'))
+        encoder, decoder = media.ENCODERS_AND_DECODERS.get(self._codecs[pc], ('libopus', 'libopus'))
         sending = any(t.sender.track is not None for t in self._peers[pc].getTransceivers())
         return encoder if sending else decoder
 
-    def _audio_source(self) -> media.ToneTrack:
-        """The tone, relayed to every connection."""
+    def _shared_tone(self) -> media.ToneTrack:
         if self._audio is None:
             self._audio = media.ToneTrack()
         return self._audio
@@ -137,7 +137,7 @@ class Driver(base.Driver):
     def _receive(self, pc: int, track: aiortc.MediaStreamTrack) -> None:
         self.server.emit(pc, 'track')
         tally = self.tallies.get(pc, frames.Tally())
-        task = asyncio.ensure_future(media.read(track, tally, numbered=self.numbered.get(pc, False)))
+        task = asyncio.ensure_future(media.read(track, tally, numbered=self.reads_frame_numbers.get(pc, False)))
         self._readers.add(task)
         task.add_done_callback(self._readers.discard)
 
@@ -163,6 +163,5 @@ class Driver(base.Driver):
 
 
 if __name__ == '__main__':
-    # between processes, checks on LAN addresses alone often stall, as python-webrtc's do without loopback
-    aioice.ice.get_host_addresses = _with_loopback
+    aioice.ice.get_host_addresses = _addresses_the_other_drivers_gather_on
     base.serve(Driver)

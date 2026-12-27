@@ -20,7 +20,6 @@
 
 namespace python_webrtc {
 
-  // Cisco's OpenH264 binary, loaded at runtime: H.264 is offered only while it's enabled
   class OpenH264 {
   public:
     static bool Enabled();

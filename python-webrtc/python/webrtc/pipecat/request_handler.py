@@ -104,9 +104,9 @@ class ConnectionMode(enum.Enum):
 
 
 def _candidate_init(candidate: IceCandidate) -> webrtc.RTCIceCandidateInit:
-    """The candidate to add; the attribute's ``candidate:`` prefix may be left out."""
     attribute = candidate.candidate
-    if attribute != '' and not attribute.startswith('candidate:'):
+    prefix_left_out = attribute != '' and not attribute.startswith('candidate:')
+    if prefix_left_out:
         attribute = f'candidate:{attribute}'
     return webrtc.RTCIceCandidateInit(
         candidate=attribute, sdp_mid=candidate.sdp_mid, sdp_m_line_index=candidate.sdp_mline_index
@@ -122,6 +122,10 @@ async def _add_candidate(connection: SmallWebRTCConnection, candidate: IceCandid
         await connection.add_ice_candidate(_candidate_init(candidate))
     except (webrtc.OperationError, webrtc.InvalidStateError) as error:
         logger.warning('Skipping candidate {} of {}: {}', candidate, connection.pc_id, error)
+
+
+async def _disconnect_unanswered_client(connection: SmallWebRTCConnection) -> None:
+    await connection.disconnect()
 
 
 class SmallWebRTCRequestHandler:
@@ -153,10 +157,8 @@ class SmallWebRTCRequestHandler:
         self._host = host
         self._connection_mode = connection_mode
         self._connections: dict[str, SmallWebRTCConnection] = {}
-        # the ones whose first offer is being answered
-        self._starting: set[SmallWebRTCConnection] = set()
-        # how often close() ran: an offer from before it doesn't start over
-        self._closes = 0
+        self._answering_first_offer: set[SmallWebRTCConnection] = set()
+        self._times_closed = 0
 
     def update_ice_servers(self, ice_servers: list[IceServer] | None = None) -> None:
         """Sets the STUN and TURN servers of new connections.
@@ -208,8 +210,8 @@ class SmallWebRTCRequestHandler:
 
     async def close(self) -> None:
         """Disconnects every connection."""
-        self._closes += 1
-        connections = {*self._connections.values(), *self._starting}
+        self._times_closed += 1
+        connections = {*self._connections.values(), *self._answering_first_offer}
         self._connections.clear()
         await asyncio.gather(*(connection.disconnect() for connection in connections))
 
@@ -218,12 +220,12 @@ class SmallWebRTCRequestHandler:
         request: SmallWebRTCRequest,
         webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
     ) -> dict[str, str]:
-        self._check_single_connection(request.pc_id)
+        self._refuse_offer_for_another_connection(request.pc_id)
 
         pc_id = request.pc_id
         connection = self._connections.get(pc_id) if _given(pc_id) else None
         if connection is not None:
-            connection = await self._renegotiate(connection, request, webrtc_connection_callback)
+            connection = await self._renegotiate_or_start_over(connection, request, webrtc_connection_callback)
         else:
             connection = await self._new_connection(request, webrtc_connection_callback)
 
@@ -237,30 +239,30 @@ class SmallWebRTCRequestHandler:
 
             answer['sdp'] = smallwebrtc_sdp_munging(answer['sdp'], self._host)
 
-        # a restart gives the connection a new id
-        if pc_id is not None and pc_id != connection.pc_id:
+        has_a_new_id = pc_id != connection.pc_id
+        if pc_id is not None and has_a_new_id:
             _ = self._connections.pop(pc_id, None)
         if connection.pc.connection_state != webrtc.RTCPeerConnectionState.closed:
             self._connections[connection.pc_id] = connection
         return answer
 
-    async def _renegotiate(
+    async def _renegotiate_or_start_over(
         self,
         connection: SmallWebRTCConnection,
         request: SmallWebRTCRequest,
         webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
     ) -> SmallWebRTCConnection:
-        """Returns the connection that answered, a new one after a late restart."""
         logger.info('Renegotiating connection {}', connection.pc_id)
         restart_pc = bool(request.restart_pc)
-        closes = self._closes
+        times_closed_before = self._times_closed
         try:
             await connection.renegotiate(sdp=request.sdp, type=request.type, restart_pc=restart_pc)
         except webrtc.InvalidStateError:
             if not connection.closed:
                 raise
-            # it closed while an earlier offer was answered: a restart starts over, another offer has no connection
-            if not restart_pc or closes != self._closes:
+
+            handler_closed_meanwhile = self._times_closed != times_closed_before
+            if not restart_pc or handler_closed_meanwhile:
                 raise HTTPException(status_code=404, detail='Peer connection not found') from None
             return await self._new_connection(request, webrtc_connection_callback)
         return connection
@@ -270,15 +272,15 @@ class SmallWebRTCRequestHandler:
         request: SmallWebRTCRequest,
         webrtc_connection_callback: Callable[[SmallWebRTCConnection], Awaitable[None]],
     ) -> SmallWebRTCConnection:
-        self._check_single_start()
+        self._refuse_new_connection_while_one_is_open()
         connection = SmallWebRTCConnection(
             ice_servers=self._ice_servers, port_range=self._port_range, tcp_listen=self._tcp_listen
         )
-        self._starting.add(connection)
+        self._answering_first_offer.add(connection)
         try:
             await self._start(connection, request, webrtc_connection_callback)
         finally:
-            self._starting.discard(connection)
+            self._answering_first_offer.discard(connection)
         return connection
 
     async def _start(
@@ -290,13 +292,13 @@ class SmallWebRTCRequestHandler:
         try:
             await connection.initialize(sdp=request.sdp, type=request.type)
         except BaseException:
-            await connection.disconnect()
+            await _disconnect_unanswered_client(connection)
             raise
 
         def forget(closed: SmallWebRTCConnection) -> None:
             logger.info('Connection {} closed', closed.pc_id)
-            # a failed restart closes it with a new id, kept under the earlier one
-            for pc_id in [pc_id for pc_id, kept in self._connections.items() if kept is closed]:
+            current_and_earlier_ids = [pc_id for pc_id, kept in self._connections.items() if kept is closed]
+            for pc_id in current_and_earlier_ids:
                 del self._connections[pc_id]
 
         connection.add_event_handler('closed', forget)
@@ -306,25 +308,22 @@ class SmallWebRTCRequestHandler:
         except Exception as error:  # ruff: ignore[blind-except]
             logger.error('The connection callback failed for {}: {}', connection.pc_id, error)
         except BaseException:
-            # canceled: the client gets no answer
-            await connection.disconnect()
+            await _disconnect_unanswered_client(connection)
             raise
 
-    def _check_single_start(self) -> None:
-        """Refuses a second connection, also to late restarts of the same closed one."""
+    def _refuse_new_connection_while_one_is_open(self) -> None:
         if self._connection_mode != ConnectionMode.SINGLE:
             return
-        # a closed one's callback may still run
-        connections = (*self._starting, *self._connections.values())
+
+        connections = (*self._answering_first_offer, *self._connections.values())
         if any(not connection.closed for connection in connections):
             logger.warning('Another offer is being answered, refusing this one')
             raise HTTPException(status_code=400, detail='Cannot create new connection with existing connection active')
 
-    def _check_single_connection(self, pc_id: str | None) -> None:
+    def _refuse_offer_for_another_connection(self, pc_id: str | None) -> None:
         if self._connection_mode != ConnectionMode.SINGLE:
             return
         if len(self._connections) == 0:
-            # a new connection checks the ones being started
             return
 
         current = next(iter(self._connections.values()))

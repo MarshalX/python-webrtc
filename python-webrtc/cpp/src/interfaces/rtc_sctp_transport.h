@@ -13,13 +13,14 @@
 #include <optional>
 
 #include <api/sctp_transport_interface.h>
+#include <rtc_base/thread_annotations.h>
 
 #include "../enums/enums.h"
+#include "../utils/binding.h"
 #include "../utils/locked_function.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "../utils/surfaced.h"
+#include "registry.h"
 #include "rtc_dtls_transport.h"
 
 namespace python_webrtc {
@@ -44,9 +45,8 @@ namespace python_webrtc {
 
     webrtc::scoped_refptr<webrtc::SctpTransportInterface> transport() { return _transport; }
 
-    void OnStateChange(webrtc::SctpTransportInformation info) override;
+    void OnStateChange(webrtc::SctpTransportInformation info) override RTC_RUN_ON(_factory->workerThread());
 
-    // a closed connection fires no events of its transports, which show their current state
     void OnPeerConnectionClosed();
 
     std::shared_ptr<RTCDtlsTransport> GetTransport();
@@ -55,7 +55,6 @@ namespace python_webrtc {
 
     std::optional<double> GetMaxMessageSize();
 
-    // what the connection computes from its descriptions, until the transport knows it
     void SetMaxMessageSizeGetter(std::function<std::optional<double>()> getter);
 
     std::optional<int> GetMaxChannels();
@@ -63,20 +62,18 @@ namespace python_webrtc {
     void SurfaceState(webrtc::SctpTransportState state, std::optional<int> maxChannels);
 
   private:
-    // on the network thread
-    void Stop();
+    void Stop() RTC_RUN_ON(_factory->workerThread());
 
     webrtc::SctpTransportInformation Information();
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::SctpTransportInterface> _transport;
-    // an sctp transport runs over the same dtls transport for its whole life
+    // libwebrtc: an SCTP transport runs over the same DTLS transport for its whole life
     std::shared_ptr<RTCDtlsTransport> _dtlsTransport;
 
-    // accessed on the network thread only
-    bool _observing = false;
-    webrtc::SctpTransportState _lastState = webrtc::SctpTransportState::kNew;
-    std::optional<int> _lastMaxChannels;
+    bool _observing RTC_GUARDED_BY(_factory->workerThread()) = false;
+    webrtc::SctpTransportState _lastState RTC_GUARDED_BY(_factory->workerThread()) = webrtc::SctpTransportState::kNew;
+    std::optional<int> _lastMaxChannels RTC_GUARDED_BY(_factory->workerThread());
 
     Surfaced<webrtc::SctpTransportState> _surfacedState;
     Surfaced<std::optional<int>> _surfacedMaxChannels;

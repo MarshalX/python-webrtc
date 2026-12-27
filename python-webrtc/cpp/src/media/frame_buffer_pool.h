@@ -19,10 +19,10 @@
 #include <api/video/nv12_buffer.h>
 #include <api/video/video_frame_buffer.h>
 #include <common_video/include/video_frame_buffer_pool.h>
+#include <rtc_base/thread_annotations.h>
 
 namespace python_webrtc {
 
-  // Frame buffers recycled once their frames are gone, for any thread: a new buffer when all of the pool's are in use
   class FrameBufferPool {
   public:
     static constexpr size_t kDefaultSize = 8;
@@ -94,7 +94,7 @@ namespace python_webrtc {
 
   private:
     std::mutex _mutex;
-    webrtc::VideoFrameBufferPool _pool;
+    webrtc::VideoFrameBufferPool _pool RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

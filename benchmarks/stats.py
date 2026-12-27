@@ -54,11 +54,9 @@ def slope(points: Sequence[tuple[float, float]]) -> float:
 class LoopLag:
     """How late the event loop runs a timer: a busy loop (like one blocked on the GIL) delays everything on it."""
 
-    #: how often the timer fires, in seconds
-    INTERVAL = 0.005
+    TIMER_INTERVAL_S = 0.005
 
     def __init__(self) -> None:
-        # compact: a 5 ms probe collects 12000 a minute
         self.lags = array.array('d')
         self._task: asyncio.Task[None] | None = None
 
@@ -66,8 +64,8 @@ class LoopLag:
         loop = asyncio.get_running_loop()
         while True:
             start = loop.time()
-            await asyncio.sleep(self.INTERVAL)
-            self.lags.append(max(0.0, loop.time() - start - self.INTERVAL))
+            await asyncio.sleep(self.TIMER_INTERVAL_S)
+            self.lags.append(max(0.0, loop.time() - start - self.TIMER_INTERVAL_S))
 
     def __enter__(self) -> Self:
         self._task = asyncio.ensure_future(self._probe())

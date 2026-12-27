@@ -198,6 +198,7 @@ async def main(input_peer: str, audio: BinaryIO) -> None:
     sending = asyncio.ensure_future(send_audio_data(generator, audio))
     await pyrogram.idle()
     sending.cancel()
+    pc.close()
     await client.stop()
 
 

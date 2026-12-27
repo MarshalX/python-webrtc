@@ -24,7 +24,7 @@ namespace python_webrtc {
   }
 
   webrtc::PeerConnectionInterface::RTCConfiguration
-  ConfigurationInit::Apply(webrtc::PeerConnectionInterface::RTCConfiguration configuration) const {
+  ConfigurationInit::AppliedOnTopOf(webrtc::PeerConnectionInterface::RTCConfiguration configuration) const {
     configuration.servers = toIceServers(iceServers);
     configuration.type = iceTransportPolicy;
     configuration.bundle_policy = bundlePolicy;

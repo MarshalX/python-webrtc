@@ -13,7 +13,6 @@ import array
 import asyncio
 import collections
 import contextlib
-import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -38,13 +37,15 @@ from pipecat.transports.base_transport import TransportParams, VideoInSourcePara
 from pipecat.workers.runner import WorkerRunner
 
 import webrtc
-from tests.helpers import UdpRelay, reader_of, wait_until, write_frames
+from tests.helpers.media import reader_of, write_frames
+from tests.helpers.timing import seconds
+from tests.helpers.udp_relay import UdpRelay
+from tests.helpers.waiting import wait_until
 from tests.pipecat._audio import dominant_frequency, sine
-from tests.pipecat._client import BrowserClient, add_candidates, connect_client
-from tests.timing import seconds
-from webrtc.pipecat._media import AudioPacer  # ruff: ignore[import-private-name]
+from tests.pipecat._client import BrowserClient, add_candidates, connect_client, connect_through
+from webrtc.pipecat import connection as connection_module
+from webrtc.pipecat._audio import AudioPacer  # ruff: ignore[import-private-name]
 from webrtc.pipecat.connection import (
-    _DISCONNECTED_CLIENT_SECS,  # ruff: ignore[import-private-name]
     SIGNALLING_TYPE,
     SmallWebRTCConnection,
 )
@@ -60,13 +61,10 @@ CHUNK_SAMPLES = 480
 BOT_SAMPLE_RATE = 16000
 CAMERA_SIZE = (320, 240)
 SCREEN_SIZE = (640, 360)
-#: I420 of a red and of a blue, limited range
-RED_YUV = (81, 90, 240)
-BLUE_YUV = (41, 240, 110)
-#: how close a tone heard back is to the one sent, in Hz
-TONE_TOLERANCE = 15
-#: long enough for a few frames of a source to arrive, when checking they don't
-FEW_FRAMES_SECS = 0.5
+LIMITED_RANGE_RED_YUV = (81, 90, 240)
+LIMITED_RANGE_BLUE_YUV = (41, 240, 110)
+TONE_TOLERANCE_HZ = 15
+ENOUGH_SECS_FOR_A_FEW_FRAMES = 0.5
 
 
 def solid_i420(size: tuple[int, int], yuv: tuple[int, int, int]) -> bytes:
@@ -173,7 +171,7 @@ class Listener:
     async def wait_for_tone(self, frequency: float) -> None:
         def heard() -> bool:
             heard = self.frequency()
-            return heard is not None and abs(heard - frequency) < TONE_TOLERANCE
+            return heard is not None and abs(heard - frequency) < TONE_TOLERANCE_HZ
 
         await wait_until(heard, f'{frequency} Hz back', timeout=seconds(15))
 
@@ -265,7 +263,6 @@ class Bot:
 
     async def _on_disconnected(self, _transport: SmallWebRTCTransport, connection: SmallWebRTCConnection) -> None:
         self.disconnected.append(connection)
-        # what a bot does when its client leaves
         await self.worker.cancel()
 
     async def _on_app_message(self, _transport: SmallWebRTCTransport, message: object, sender: str) -> None:
@@ -314,38 +311,9 @@ async def start_client(media: Media, *, tone: float = 440) -> BrowserClient:
     assert client.camera is not None
     assert client.screen is not None
     await media.send_tone(client.microphone, tone)
-    await media.send_video(client.camera, CAMERA_SIZE, RED_YUV)
-    await media.send_video(client.screen, SCREEN_SIZE, BLUE_YUV)
+    await media.send_video(client.camera, CAMERA_SIZE, LIMITED_RANGE_RED_YUV)
+    await media.send_video(client.screen, SCREEN_SIZE, LIMITED_RANGE_BLUE_YUV)
     return client
-
-
-def without_candidates(answer: dict[str, str] | None) -> dict[str, str]:
-    assert answer is not None
-    return {**answer, 'sdp': re.sub(r'^a=candidate:.*\r\n', '', answer['sdp'], flags=re.MULTILINE)}
-
-
-async def connect_through(relay: UdpRelay, connection: SmallWebRTCConnection, client: BrowserClient) -> None:
-    """Connects the client to the bot's answer through the relay only."""
-    await client.accept(without_candidates(connection.get_answer()))
-    await wait_until(lambda: connection.pc.ice_gathering_state == 'complete', 'the bot gathering')
-
-    for_bot, for_client = await relay.bridge(await client.gathered_candidates(), bot_candidates(connection))
-    await connection.add_ice_candidate(candidate_init(for_bot))
-    await client.pc.add_ice_candidate(candidate_init(for_client))
-
-
-def bot_candidates(connection: SmallWebRTCConnection) -> list[webrtc.RTCIceCandidate]:
-    """The candidates of the bot's first media section, which bundles the others."""
-    description = connection.pc.local_description
-    assert description is not None
-    attributes: list[str] = re.findall(r'^a=(candidate:[^\r\n]*)', description.sdp, re.MULTILINE)
-    return [webrtc.RTCIceCandidate(attribute, '0', 0) for attribute in attributes]
-
-
-def candidate_init(candidate: webrtc.RTCIceCandidate) -> webrtc.RTCIceCandidateInit:
-    return webrtc.RTCIceCandidateInit(
-        candidate=candidate.candidate, sdp_mid=candidate.sdp_mid, sdp_m_line_index=candidate.sdp_m_line_index
-    )
 
 
 @contextlib.asynccontextmanager
@@ -364,7 +332,6 @@ async def session(
     await runner.add_workers(bot.worker)
     run = asyncio.ensure_future(runner.run())
     try:
-        # with a relay, the client and the bot reach each other only through it
         if relay is None:
             await client.accept(connection.get_answer())
             await add_candidates(connection, client)
@@ -436,7 +403,7 @@ async def test_app_messages_go_both_ways(problems: list[str]) -> None:
         await running.client.wait_channel_open()
 
         running.client.send({'type': 'hello', 'n': 1})
-        await wait_until(lambda: {'echo': {'type': 'hello', 'n': 1}} in running.client.messages, 'the echo')
+        await wait_until(lambda: {'echo': {'type': 'hello', 'n': 1}} in running.client.received_messages, 'the echo')
 
         assert running.recorder.messages == [{'type': 'hello', 'n': 1}]
         assert running.bot.app_messages == [({'type': 'hello', 'n': 1}, running.connection.pc_id)]
@@ -476,8 +443,7 @@ async def test_a_turned_camera_reaches_the_pipeline_turned(problems: list[str]) 
     async with session() as running:
         camera = running.client.camera
         assert camera is not None
-        # a phone held upright sends its pixels unturned, and the turn with them
-        await running.media.send_video(camera, CAMERA_SIZE, RED_YUV, rotation=90)
+        await running.media.send_video(camera, CAMERA_SIZE, LIMITED_RANGE_RED_YUV, rotation=90)
         width, height = CAMERA_SIZE
 
         def turned() -> list[UserImageRawFrame]:
@@ -494,7 +460,7 @@ async def test_a_source_is_read_only_while_captured(problems: list[str]) -> None
     params = TransportParams(audio_in_enabled=True, video_in_enabled=True)
     async with session(params) as running:
         recorder = running.recorder
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
         assert recorder.images == []
 
         await running.bot.transport.capture_participant_video(running.connection.pc_id, None, 'screenVideo')
@@ -514,14 +480,14 @@ async def test_image_requests_ride_on_the_next_frame(problems: list[str]) -> Non
     )
     async with session(params) as running:
         recorder = running.recorder
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
         assert recorder.images == []
 
         requests = [UserImageRequestFrame(user_id='a', text='describe'), UserImageRequestFrame(user_id='b')]
         for request in requests:
             await running.bot.transport.input().queue_frame(request)
         await wait_until(lambda: len(recorder.images) >= 2, 'the answers')
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
 
         assert [image.request for image in recorder.images] == requests
         assert recorder.images[0].text == 'describe'
@@ -547,12 +513,12 @@ async def test_a_source_turned_off_sends_no_images(problems: list[str]) -> None:
             answers.append(result)
 
         running.client.send(track_status(1, enabled=False))
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
         request = UserImageRequestFrame(user_id='a', video_source='camera', result_callback=answered)
         await running.bot.transport.input().queue_frame(request)
         off = len(recorder.images_of('camera'))
         screen = len(recorder.images_of('screenVideo'))
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
 
         assert len(recorder.images_of('camera')) == off
         assert len(recorder.images_of('screenVideo')) > screen
@@ -561,9 +527,8 @@ async def test_a_source_turned_off_sends_no_images(problems: list[str]) -> None:
         running.client.send(track_status(1, enabled=True))
         await wait_until(lambda: len(recorder.images_of('camera')) > off, 'camera images again')
 
-    # the answer to the request is logged
-    assert len(problems) == 1
-    assert "The client isn't sending camera video." in problems[0]
+    [logged_answer] = problems
+    assert "The client isn't sending camera video." in logged_answer
 
 
 async def center_of_next_frame(track: webrtc.MediaStreamTrack, size: tuple[int, int]) -> tuple[int, int, int]:
@@ -629,7 +594,7 @@ async def test_the_bot_asks_for_a_renegotiation(problems: list[str]) -> None:
 
         running.connection.ask_to_renegotiate()
         renegotiate = {'type': SIGNALLING_TYPE, 'message': {'type': 'renegotiate'}}
-        await wait_until(lambda: renegotiate in running.client.messages, 'the request to renegotiate')
+        await wait_until(lambda: renegotiate in running.client.received_messages, 'the request to renegotiate')
         await offer_to(running.connection, running.client)
 
         listener = running.media.listen(running.client.microphone)
@@ -644,7 +609,6 @@ async def test_a_restart_resumes_the_media(problems: list[str]) -> None:
         old_pc_id = running.connection.pc_id
         restarted = await start_client(running.media, tone=660)
         try:
-            # the browser client offers on its new connection first, then closes the old one
             await offer_to(running.connection, restarted, restart_pc=True)
             await add_candidates(running.connection, restarted)
             running.client.close()
@@ -680,7 +644,7 @@ async def test_an_ended_source_parks_its_reader(problems: list[str]) -> None:
         await wait_until(lambda: screen_track.ready_state == 'ended', 'the screen track ending')
         screen = len(recorder.images_of('screenVideo'))
         camera = len(recorder.images_of('camera'))
-        await asyncio.sleep(FEW_FRAMES_SECS)
+        await asyncio.sleep(ENOUGH_SECS_FOR_A_FEW_FRAMES)
 
         assert len(recorder.images_of('screenVideo')) == screen
         assert len(recorder.images_of('camera')) > camera
@@ -714,7 +678,7 @@ async def test_ending_the_pipeline_tells_the_client(problems: list[str]) -> None
         await running.wait_ended()
 
         peer_left = {'type': SIGNALLING_TYPE, 'message': {'type': 'peerLeft'}}
-        await wait_until(lambda: peer_left in running.client.messages, 'the bot leaving')
+        await wait_until(lambda: peer_left in running.client.received_messages, 'the bot leaving')
         assert running.bot.disconnected == []
         assert running.connection.pc.connection_state == 'closed'
         await no_tasks_left(running)
@@ -769,7 +733,7 @@ async def test_a_connection_that_recovers_keeps_the_client(problems: list[str], 
             pc = running.connection.pc
             loop = asyncio.get_running_loop()
 
-            # the engine notices after some seconds without answers to its checks
+            # libwebrtc: notices after some seconds without answers to its checks
             relay.paused = True
             await wait_until(lambda: pc.connection_state == 'disconnected', 'the drop', timeout=seconds(20))
             dropped = loop.time()
@@ -780,8 +744,8 @@ async def test_a_connection_that_recovers_keeps_the_client(problems: list[str], 
             images = len(running.recorder.images)
             await listener.wait_for_tone(440)
             await wait_until(lambda: len(running.recorder.images) > images, 'images after recovering')
-            # past the time a disconnected client that pings may stay silent
-            await asyncio.sleep(max(dropped + _DISCONNECTED_CLIENT_SECS + 0.5 - loop.time(), 0))
+            silent_client_is_dropped_at = dropped + connection_module._DISCONNECTED_CLIENT_SECS
+            await asyncio.sleep(max(silent_client_is_dropped_at + 0.5 - loop.time(), 0))
             assert running.bot.disconnected == []
             assert running.bot.connected == [running.connection]
             assert running.recorder.connected == 1
@@ -799,18 +763,17 @@ async def test_a_pinging_client_that_vanishes_leaves_before_the_connection_fails
             pc = running.connection.pc
             loop = asyncio.get_running_loop()
 
-            # the client's process dies: nothing comes from it anymore, and nothing closes
             relay.paused = True
             await wait_until(lambda: pc.connection_state == 'disconnected', 'the drop', timeout=seconds(20))
             dropped = loop.time()
             await wait_until(
                 lambda: running.bot.disconnected == [running.connection],
                 'the client to leave',
-                timeout=seconds(_DISCONNECTED_CLIENT_SECS + 2),
+                timeout=seconds(connection_module._DISCONNECTED_CLIENT_SECS + 2),
             )
 
-            # the connection itself fails about 10 s after the drop
-            assert loop.time() - dropped < seconds(_DISCONNECTED_CLIENT_SECS + 1.5)
+            # libwebrtc: the connection itself fails about 10 s after the drop
+            assert loop.time() - dropped < seconds(connection_module._DISCONNECTED_CLIENT_SECS + 1.5)
             assert pc.connection_state == 'closed'
     finally:
         relay.close()
@@ -827,8 +790,7 @@ async def test_a_pinging_client_that_restarts_after_its_disconnect_keeps_the_bot
             relay.paused = True
             await wait_until(lambda: pc.connection_state == 'disconnected', 'the drop', timeout=seconds(20))
 
-            # the framework's JavaScript client offers a new connection 5 s after its own disconnect
-            await asyncio.sleep(5)
+            await asyncio.sleep(connection_module._JS_CLIENT_RECONNECT_DELAY_SECS)
             restarted = await start_client(running.media, tone=660)
             try:
                 await offer_to(running.connection, restarted, restart_pc=True)
@@ -903,13 +865,12 @@ async def test_a_client_leaving_while_the_bot_connects_only_disconnects(
     bot = Bot(connection, params)
     replace_audio_track = connection.replace_audio_track
 
-    async def leave_after(track: webrtc.MediaStreamTrack | None) -> None:
-        # the client leaves between the bot's audio and video
+    async def leave_between_audio_and_video(track: webrtc.MediaStreamTrack | None) -> None:
         await replace_audio_track(track)
         client.close()
         await wait_until(lambda: connection.pc.connection_state == 'closed', 'the client to leave')
 
-    monkeypatch.setattr(connection, 'replace_audio_track', leave_after)
+    monkeypatch.setattr(connection, 'replace_audio_track', leave_between_audio_and_video)
     try:
         offer = await client.offer()
         await connection.initialize(sdp=offer['sdp'], type=offer['type'])

@@ -11,32 +11,32 @@ from __future__ import annotations
 
 import asyncio
 import math
-from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.exceptions import InvalidRangeError
-from webrtc.interfaces.rtc_rtp_sender import _set_transform
-from webrtc.models.rtc_stats import RTCStatsReport
+from webrtc.interfaces.media_stream_track import MediaStreamTrack
+from webrtc.interfaces.rtc_dtls_transport import RTCDtlsTransport
+from webrtc.interfaces.sframe_transform import RTCRtpSFrameDecryptor
+from webrtc.interfaces.transform_attachment import set_transform, wrapped_transform
+from webrtc.models.native_rtp_source import NativeRtpSource
+from webrtc.models.rtc_stats_report import RTCStatsReport
 from webrtc.models.rtp_parameters import RTCRtpCapabilities, RTCRtpReceiveParameters
 from webrtc.models.rtp_source import RTCRtpContributingSource, RTCRtpSynchronizationSource
-from webrtc.utils.loops import call_native_batched
+from webrtc.runtime.native_calls import call_native_batched
+from webrtc.runtime.native_object import WebRTCObject
 
 if TYPE_CHECKING:
-    _NativeSource = tuple[bool, int, float, int, int | None]
+    import webrtc
 
-_SourceT = TypeVar('_SourceT', bound=RTCRtpContributingSource)
-
-#: The maximum jitter_buffer_target, in milliseconds
-_MAX_JITTER_BUFFER_TARGET = 4000
+_MAX_JITTER_BUFFER_TARGET_MS = 4000
 
 
 class _CachedSources(NamedTuple):
     loop: asyncio.AbstractEventLoop
-    sources: list[_NativeSource]
+    sources: list[NativeRtpSource]
 
 
 class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
@@ -57,30 +57,31 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
         super()._init_native(native_obj)
         self._cached_sources = None
 
-    def _native_sources(self) -> list[_NativeSource]:
-        # kept for the loop iteration (the spec's task): both getters in it cost one hop to the worker thread
+    def _read_sources(self) -> list[NativeRtpSource]:
+        return [NativeRtpSource._make(source) for source in self._native_obj._getSources()]
+
+    def _sources_of_this_loop_iteration(self) -> list[NativeRtpSource]:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return self._native_obj._getSources()
+            return self._read_sources()
 
         cached = self._cached_sources
         if cached is not None and cached.loop is loop:
             return cached.sources
 
-        sources = self._native_obj._getSources()
+        sources = self._read_sources()
         self._cached_sources = _CachedSources(loop, sources)
-        _ = loop.call_soon(self._clear_sources)
+        _ = loop.call_soon(self._forget_sources)
 
         return sources
 
-    def _clear_sources(self) -> None:
+    def _forget_sources(self) -> None:
         self._cached_sources = None
 
-    def _sources(self, cls: type[_SourceT]) -> list[_SourceT]:
-        synchronization = cls is RTCRtpSynchronizationSource
-        # each native source starts with whether it's an SSRC
-        return [cls._from_native(source) for source in self._native_sources() if source[0] == synchronization]
+    def _sources(self, *, synchronization: bool) -> list[NativeRtpSource]:
+        sources = self._sources_of_this_loop_iteration()
+        return [source for source in sources if source.is_synchronization == synchronization]
 
     @property
     def track(self) -> webrtc.MediaStreamTrack:
@@ -88,7 +89,7 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
 
         See :mdn:`RTCRtpReceiver/track`.
         """
-        return webrtc.MediaStreamTrack._wrap(self._native_obj.track, connection=self._connection)
+        return MediaStreamTrack._wrap(self._native_obj.track, connection=self._connection)
 
     @property
     def transport(self) -> webrtc.RTCDtlsTransport | None:
@@ -97,7 +98,7 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
         It's :obj:`None` until there's one.
         See :mdn:`RTCRtpReceiver/transport`.
         """
-        return webrtc.RTCDtlsTransport._wrap_optional(self._native_obj.transport, connection=self._connection)
+        return RTCDtlsTransport._wrap_optional(self._native_obj.transport, connection=self._connection)
 
     @property
     def transform(self) -> webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameDecryptor | None:
@@ -112,16 +113,11 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
             TypeError: If the value set isn't a transform of a receiver.
             webrtc.InvalidStateError: If the transform set had a sender or receiver.
         """
-        native = self._native_obj.transform
-        if isinstance(native, wrtc.SFrameTransform):
-            return webrtc.RTCRtpSFrameDecryptor._wrap(native, connection=self._connection)
-        if isinstance(native, wrtc.RTCRtpScriptTransform):
-            return webrtc.RTCRtpScriptTransform._wrap(native, connection=self._connection)
-        return None
+        return wrapped_transform(self._native_obj, sframe=RTCRtpSFrameDecryptor, connection=self._connection)
 
     @transform.setter
     def transform(self, transform: webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameDecryptor | None) -> None:
-        _set_transform(self._native_obj, transform, sframe=webrtc.RTCRtpSFrameDecryptor, connection=self._connection)
+        set_transform(self._native_obj, transform, sframe=RTCRtpSFrameDecryptor, connection=self._connection)
 
     @property
     def jitter_buffer_target(self) -> float | None:
@@ -142,8 +138,8 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
         if value is not None and not math.isfinite(value):
             msg = f'jitter_buffer_target must be a finite number, not {value}'
             raise TypeError(msg)
-        if value is not None and not 0 <= value <= _MAX_JITTER_BUFFER_TARGET:
-            msg = f'jitter_buffer_target must be from 0 to 4000 milliseconds, not {value}'
+        if value is not None and not 0 <= value <= _MAX_JITTER_BUFFER_TARGET_MS:
+            msg = f'jitter_buffer_target must be from 0 to {_MAX_JITTER_BUFFER_TARGET_MS} milliseconds, not {value}'
             raise InvalidRangeError(msg)
         self._native_obj.jitterBufferTarget = value
 
@@ -199,7 +195,7 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
         Returns:
             :obj:`list` of :obj:`webrtc.RTCRtpSynchronizationSource`: The sources, the most recent first.
         """
-        return self._sources(RTCRtpSynchronizationSource)
+        return [RTCRtpSynchronizationSource._from_native(source) for source in self._sources(synchronization=True)]
 
     def get_contributing_sources(self) -> list[webrtc.RTCRtpContributingSource]:
         """Returns the contributing sources (CSRCs) of the media received in the last 10 seconds.
@@ -212,7 +208,7 @@ class RTCRtpReceiver(WebRTCObject[wrtc.RTCRtpReceiver]):
         Returns:
             :obj:`list` of :obj:`webrtc.RTCRtpContributingSource`: The sources, the most recent first.
         """
-        return self._sources(RTCRtpContributingSource)
+        return [RTCRtpContributingSource._from_native(source) for source in self._sources(synchronization=False)]
 
     #: Alias for :attr:`get_stats`
     getStats = get_stats

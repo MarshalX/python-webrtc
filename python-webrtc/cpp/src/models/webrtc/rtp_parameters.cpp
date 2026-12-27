@@ -14,56 +14,67 @@
 
 namespace python_webrtc {
 
+  namespace {
+
+    void bindRtpCodecs(pybind11::module &m) {
+      pybind11::class_<webrtc::RtpCodec>(m, "RtpCodec")
+          .def(pybind11::init<>())
+          .def_readwrite("name", &webrtc::RtpCodec::name)
+          .def_readwrite("kind", &webrtc::RtpCodec::kind)
+          .def_readwrite("clockRate", &webrtc::RtpCodec::clock_rate)
+          .def_readwrite("numChannels", &webrtc::RtpCodec::num_channels)
+          .def_property(
+              "parameters",
+              [](const webrtc::RtpCodec &codec) {
+                return std::map<std::string, std::string>(codec.parameters.begin(), codec.parameters.end());
+              },
+              [](webrtc::RtpCodec &codec, const std::map<std::string, std::string> &parameters) {
+                codec.parameters = webrtc::CodecParameterMap(parameters);
+              })
+          .def_property_readonly("mimeType", &webrtc::RtpCodec::mime_type);
+
+      pybind11::class_<webrtc::RtpCodecCapability, webrtc::RtpCodec>(m, "RtpCodecCapability")
+          .def(pybind11::init<>())
+          .def_readwrite("preferredPayloadType", &webrtc::RtpCodecCapability::preferred_payload_type);
+
+      pybind11::class_<webrtc::RtpCodecParameters, webrtc::RtpCodec>(m, "RtpCodecParameters")
+          .def(pybind11::init<>())
+          .def_readwrite("payloadType", &webrtc::RtpCodecParameters::payload_type);
+    }
+
+    void bindRtpHeaderExtensions(pybind11::module &m) {
+      pybind11::class_<webrtc::RtpExtension>(m, "RtpExtension")
+          .def(pybind11::init<>())
+          .def_readwrite("uri", &webrtc::RtpExtension::uri)
+          .def_property_readonly("id", [](const webrtc::RtpExtension &extension) { return extension.id.value(); })
+          .def_readwrite("encrypt", &webrtc::RtpExtension::encrypt);
+
+      pybind11::class_<webrtc::RtpHeaderExtensionCapability>(m, "RtpHeaderExtensionCapability")
+          .def(pybind11::init<>())
+          .def_readwrite("uri", &webrtc::RtpHeaderExtensionCapability::uri)
+          .def_property(
+              "preferredId",
+              [](const webrtc::RtpHeaderExtensionCapability &capability) -> std::optional<int> {
+                if (!capability.preferred_id) {
+                  return std::nullopt;
+                }
+                return capability.preferred_id->value();
+              },
+              [](webrtc::RtpHeaderExtensionCapability &capability, std::optional<int> id) {
+                if (id) {
+                  capability.preferred_id = webrtc::RtpHeaderExtensionId(*id);
+                } else {
+                  capability.preferred_id.reset();
+                }
+              })
+          .def_readwrite("direction", &webrtc::RtpHeaderExtensionCapability::direction);
+    }
+
+  } // namespace
+
   void bindRtpParameters(pybind11::module &m) {
-    pybind11::class_<webrtc::RtpCodec>(m, "RtpCodec")
-        .def(pybind11::init<>())
-        .def_readwrite("name", &webrtc::RtpCodec::name)
-        .def_readwrite("kind", &webrtc::RtpCodec::kind)
-        .def_readwrite("clockRate", &webrtc::RtpCodec::clock_rate)
-        .def_readwrite("numChannels", &webrtc::RtpCodec::num_channels)
-        .def_property(
-            "parameters",
-            [](const webrtc::RtpCodec &codec) {
-              return std::map<std::string, std::string>(codec.parameters.begin(), codec.parameters.end());
-            },
-            [](webrtc::RtpCodec &codec, const std::map<std::string, std::string> &parameters) {
-              codec.parameters = webrtc::CodecParameterMap(parameters);
-            })
-        .def_property_readonly("mimeType", &webrtc::RtpCodec::mime_type);
-
-    pybind11::class_<webrtc::RtpCodecCapability, webrtc::RtpCodec>(m, "RtpCodecCapability")
-        .def(pybind11::init<>())
-        .def_readwrite("preferredPayloadType", &webrtc::RtpCodecCapability::preferred_payload_type);
-
-    pybind11::class_<webrtc::RtpCodecParameters, webrtc::RtpCodec>(m, "RtpCodecParameters")
-        .def(pybind11::init<>())
-        .def_readwrite("payloadType", &webrtc::RtpCodecParameters::payload_type);
-
-    pybind11::class_<webrtc::RtpExtension>(m, "RtpExtension")
-        .def(pybind11::init<>())
-        .def_readwrite("uri", &webrtc::RtpExtension::uri)
-        .def_property_readonly("id", [](const webrtc::RtpExtension &extension) { return extension.id.value(); })
-        .def_readwrite("encrypt", &webrtc::RtpExtension::encrypt);
-
-    pybind11::class_<webrtc::RtpHeaderExtensionCapability>(m, "RtpHeaderExtensionCapability")
-        .def(pybind11::init<>())
-        .def_readwrite("uri", &webrtc::RtpHeaderExtensionCapability::uri)
-        .def_property(
-            "preferredId",
-            [](const webrtc::RtpHeaderExtensionCapability &capability) -> std::optional<int> {
-              if (!capability.preferred_id) {
-                return std::nullopt;
-              }
-              return capability.preferred_id->value();
-            },
-            [](webrtc::RtpHeaderExtensionCapability &capability, std::optional<int> id) {
-              if (id) {
-                capability.preferred_id = webrtc::RtpHeaderExtensionId(*id);
-              } else {
-                capability.preferred_id.reset();
-              }
-            })
-        .def_readwrite("direction", &webrtc::RtpHeaderExtensionCapability::direction);
+    bindRtpCodecs(m);
+    bindRtpHeaderExtensions(m);
 
     pybind11::class_<webrtc::RtcpParameters>(m, "RtcpParameters")
         .def(pybind11::init<>())

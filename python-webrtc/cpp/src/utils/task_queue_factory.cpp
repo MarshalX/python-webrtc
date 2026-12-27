@@ -7,7 +7,7 @@
 
 #include "task_queue_factory.h"
 #include "dispatcher.h"
-#include "libwebrtc_thread.h"
+#include "fork.h"
 
 #include <api/task_queue/default_task_queue_factory.h>
 #include <api/task_queue/task_queue_base.h>
@@ -20,7 +20,7 @@ namespace python_webrtc {
   namespace {
     using Queue = std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter>;
 
-    // default queues join their own thread when deleted from one of their tasks
+    // libwebrtc: its default queues join their own thread when deleted from one of their tasks
     class TaskQueue final : public webrtc::TaskQueueBase {
     public:
       explicit TaskQueue(Queue inner) : _inner(inner.release()), _generation(Forks().load()) {}
@@ -30,7 +30,7 @@ namespace python_webrtc {
 
       void Delete() override {
         if (!IsCurrent()) {
-          // returns once no task runs or can start
+          // libwebrtc: returns once no task runs or can start
           _inner->Delete();
           delete this;
           return;
@@ -68,7 +68,7 @@ namespace python_webrtc {
           if (!_deleted.load(std::memory_order_relaxed)) {
             std::move(task)();
           }
-          // its captures may delete this queue, which must be the current one then
+          // libwebrtc: its captures may delete this queue, which must be the current one then
           task = nullptr;
         };
       }

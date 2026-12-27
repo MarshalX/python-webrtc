@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 import webrtc
-from tests.helpers import wait_until
+from tests.helpers.waiting import wait_until
 
 if TYPE_CHECKING:
+    from tests.helpers.udp_relay import UdpRelay
     from webrtc.pipecat.connection import SmallWebRTCConnection
 
 SENDRECV = webrtc.RTCRtpTransceiverInit(direction='sendrecv')
@@ -39,8 +41,7 @@ class BrowserClient:
         if channel:
             self.open_channel()
 
-        #: The JSON messages received on the data channel
-        self.messages: list[object] = []
+        self.received_messages: list[object] = []
         self.candidates: list[webrtc.RTCIceCandidate] = []
         self.pc.on('icecandidate', self._on_candidate)
 
@@ -55,7 +56,7 @@ class BrowserClient:
 
     def _on_message(self, event: webrtc.MessageEvent) -> None:
         assert isinstance(event.data, str)
-        self.messages.append(json.loads(event.data))
+        self.received_messages.append(json.loads(event.data))
 
     async def offer(self) -> dict[str, str]:
         """A new offer, as the client posts it."""
@@ -109,13 +110,16 @@ def wire_candidate(candidate: webrtc.RTCIceCandidate) -> dict[str, object]:
     }
 
 
+def candidate_init(candidate: webrtc.RTCIceCandidate) -> webrtc.RTCIceCandidateInit:
+    return webrtc.RTCIceCandidateInit(
+        candidate=candidate.candidate, sdp_mid=candidate.sdp_mid, sdp_m_line_index=candidate.sdp_m_line_index
+    )
+
+
 async def add_candidates(connection: SmallWebRTCConnection, client: BrowserClient) -> None:
     """Adds the client's candidates to the connection."""
     for candidate in await client.gathered_candidates():
-        init = webrtc.RTCIceCandidateInit(
-            candidate=candidate.candidate, sdp_mid=candidate.sdp_mid, sdp_m_line_index=candidate.sdp_m_line_index
-        )
-        await connection.add_ice_candidate(init)
+        await connection.add_ice_candidate(candidate_init(candidate))
 
 
 async def connect_client(connection: SmallWebRTCConnection, client: BrowserClient) -> None:
@@ -127,3 +131,26 @@ async def connect_client(connection: SmallWebRTCConnection, client: BrowserClien
 
     await client.wait_connected()
     await wait_until(lambda: connection.pc.connection_state == 'connected', 'the bot connecting')
+
+
+def without_candidates(answer: dict[str, str] | None) -> dict[str, str]:
+    assert answer is not None
+    return {**answer, 'sdp': re.sub(r'^a=candidate:.*\r\n', '', answer['sdp'], flags=re.MULTILINE)}
+
+
+async def connect_through(relay: UdpRelay, connection: SmallWebRTCConnection, client: BrowserClient) -> None:
+    """Connects the client to the bot's answer through the relay only."""
+    await client.accept(without_candidates(connection.get_answer()))
+    await wait_until(lambda: connection.pc.ice_gathering_state == 'complete', 'the bot gathering')
+
+    for_bot, for_client = await relay.bridge(await client.gathered_candidates(), bot_candidates(connection))
+    await connection.add_ice_candidate(candidate_init(for_bot))
+    await client.pc.add_ice_candidate(candidate_init(for_client))
+
+
+def bot_candidates(connection: SmallWebRTCConnection) -> list[webrtc.RTCIceCandidate]:
+    """The candidates of the bot's first media section, which bundles the others."""
+    description = connection.pc.local_description
+    assert description is not None
+    attributes: list[str] = re.findall(r'^a=(candidate:[^\r\n]*)', description.sdp, re.MULTILINE)
+    return [webrtc.RTCIceCandidate(attribute, '0', 0) for attribute in attributes]

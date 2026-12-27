@@ -29,17 +29,15 @@ with atheris.instrument_imports():
     import wrtc
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
 
-# a key or key id of the wrong type, or out of 64 bits
-EXPECTED = (TypeError, webrtc.InvalidRangeError, webrtc.InvalidModificationError)
+ERRORS_OF_BAD_KEYS = (TypeError, webrtc.InvalidRangeError, webrtc.InvalidModificationError)
 SUITES = list(webrtc.SFrameCipherSuite)
 MAX_U64 = 2**64 - 1
-# generous: the fuzz VM stalls for seconds under load, a hang is the timeout of libFuzzer
-TIMEOUT = 20
+LONGER_THAN_A_MACHINE_STALLS = 20
 DROPPED = object()
 ERRORED = object()
 
@@ -52,7 +50,7 @@ failures: list[BaseException] = []
 
 def on_loop_exception(_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
     error = context.get('exception')
-    if isinstance(error, BaseException) and not isinstance(error, EXPECTED):
+    if isinstance(error, BaseException) and not isinstance(error, ERRORS_OF_BAD_KEYS):
         failures.append(error)
 
 
@@ -74,13 +72,13 @@ class Pipe(Generic[S]):
     async def write(self, chunk: object) -> object:
         """What came out of a chunk: its output, DROPPED, or ERRORED."""
         try:
-            await asyncio.wait_for(self.writer.write(mistyped(chunk)), TIMEOUT)
+            await asyncio.wait_for(self.writer.write(mistyped(chunk)), LONGER_THAN_A_MACHINE_STALLS)
         except TypeError:
-            assert isinstance(await asyncio.wait_for(self._failure(), TIMEOUT), TypeError)
+            assert isinstance(await asyncio.wait_for(self._failure(), LONGER_THAN_A_MACHINE_STALLS), TypeError)
             return ERRORED
 
-        # the read fulfilled is resolved in a later turn of the loop
-        for _ in range(20):
+        turns_until_a_fulfilled_read_resolves = 20
+        for _ in range(turns_until_a_fulfilled_read_resolves):
             if self.read.done():
                 break
             await asyncio.sleep(0)
@@ -150,7 +148,7 @@ class Session:
         self.encryptor = Pipe(webrtc.SFrameEncryptorStream(webrtc.SFrameTransformOptions(self.suite)))
         self.decryptor = Pipe(webrtc.SFrameDecryptorStream(webrtc.SFrameTransformOptions(self.decryptor_suite)))
         self.sending: tuple[bytes, int] | None = None
-        self.counter = 0
+        self.counter_of_every_key = 0
         self.keys: dict[int, bytes] = {}
         self.sent: list[tuple[bytes, bytes, int, bytes]] = []
 
@@ -189,9 +187,8 @@ class Session:
         raw, kid = self.sending
         header = wrtc._sframeParseHeader(out)
         assert header is not None
-        # one counter for the encryptor, whatever the key
-        assert header[:2] == (kid, self.counter)
-        self.counter += 1
+        assert header[:2] == (kid, self.counter_of_every_key)
+        self.counter_of_every_key += 1
         self.sent.append((out, raw, kid, bytes(memoryview(mistyped(plaintext)))))
 
     async def decrypt_sent(self) -> None:
@@ -253,25 +250,25 @@ class Session:
         writes = [self.encryptor.writer.write(plaintext) for plaintext in plaintexts]
         outs: list[object] = []
         for _ in plaintexts:
-            result = await asyncio.wait_for(self.encryptor.read, TIMEOUT)
+            result = await asyncio.wait_for(self.encryptor.read, LONGER_THAN_A_MACHINE_STALLS)
             self.encryptor.read = asyncio.ensure_future(self.encryptor.reader.read())
             outs.append(result.value)
-        await asyncio.wait_for(asyncio.gather(*writes), TIMEOUT)
+        await asyncio.wait_for(asyncio.gather(*writes), LONGER_THAN_A_MACHINE_STALLS)
 
         raw, kid = self.sending
         for out, plaintext in zip(outs, plaintexts):
             assert isinstance(out, bytes)
             header = wrtc._sframeParseHeader(out)
             assert header is not None
-            assert header[:2] == (kid, self.counter)
-            self.counter += 1
+            assert header[:2] == (kid, self.counter_of_every_key)
+            self.counter_of_every_key += 1
             self.sent.append((out, raw, kid, plaintext))
 
     def restart_encryptor(self) -> None:
         self.encryptor.close()
         self.encryptor = Pipe(webrtc.SFrameEncryptorStream(webrtc.SFrameTransformOptions(self.suite)))
         self.sending = None
-        self.counter = 0
+        self.counter_of_every_key = 0
 
     def restart_decryptor(self) -> None:
         self.decryptor.close()
@@ -281,14 +278,14 @@ class Session:
     async def end(self) -> None:
         pipe = self.encryptor if self.inp.flag() else self.decryptor
         if self.inp.flag():
-            await asyncio.wait_for(pipe.writer.close(), TIMEOUT)
-            result = await asyncio.wait_for(pipe.read, TIMEOUT)
+            await asyncio.wait_for(pipe.writer.close(), LONGER_THAN_A_MACHINE_STALLS)
+            result = await asyncio.wait_for(pipe.read, LONGER_THAN_A_MACHINE_STALLS)
             assert result.done
         else:
-            await asyncio.wait_for(pipe.writer.abort(ValueError('aborted')), TIMEOUT)
+            await asyncio.wait_for(pipe.writer.abort(ValueError('aborted')), LONGER_THAN_A_MACHINE_STALLS)
             failed = False
             try:
-                await asyncio.wait_for(pipe.read, TIMEOUT)
+                await asyncio.wait_for(pipe.read, LONGER_THAN_A_MACHINE_STALLS)
             except ValueError:
                 failed = True
             assert failed
@@ -306,20 +303,19 @@ class Session:
             for _ in range(self.inp.small(24)):
                 if self.inp.exhausted():
                     break
-                with contextlib.suppress(*EXPECTED):
+                with contextlib.suppress(*ERRORS_OF_BAD_KEYS):
                     await self.inp.choice(actions)()
         finally:
             self.encryptor.close()
             self.decryptor.close()
 
 
-async def session(inp: Input) -> None:
-    # the streams are made on the running loop
+async def run_session(inp: Input) -> None:
     await Session(inp).run()
 
 
 def test_one_input(data: bytes) -> None:
-    loop.run_until_complete(session(Input(data)))
+    loop.run_until_complete(run_session(Input(data)))
     if len(failures) > 0:
         raise failures.pop()
 

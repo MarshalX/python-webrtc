@@ -17,15 +17,14 @@
 
 namespace python_webrtc {
 
-  // "Name/Group/" pairs, like webrtc::FieldTrials, which the prebuilt libwebrtc lacks
+  // libwebrtc: the prebuilt library lacks webrtc::FieldTrials, which parses the same "Name/Group/" pairs
   class FieldTrials : public webrtc::FieldTrialsView {
   public:
-    // nullptr if malformed, or if a trial repeats with another group
-    static std::unique_ptr<FieldTrials> Parse(std::string_view trials) {
+    static std::unique_ptr<FieldTrials> TryParse(std::string_view trials) {
       auto result = std::make_unique<FieldTrials>();
       while (!trials.empty()) {
-        const auto name = Next(trials);
-        const auto group = Next(trials);
+        const auto name = TakeUntilSlash(trials);
+        const auto group = TakeUntilSlash(trials);
         if (name.empty() || group.empty()) {
           return nullptr;
         }
@@ -49,8 +48,7 @@ namespace python_webrtc {
     }
 
   private:
-    // consumes the text up to the next '/'
-    static std::string_view Next(std::string_view &trials) {
+    static std::string_view TakeUntilSlash(std::string_view &trials) {
       const auto end = trials.find('/');
       if (end == std::string_view::npos) {
         trials = {};

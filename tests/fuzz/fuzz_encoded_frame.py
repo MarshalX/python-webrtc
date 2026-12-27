@@ -26,12 +26,14 @@ from typing import Callable, Union
 import atheris
 
 with atheris.instrument_imports():
-    from inputs import EDGES, FLOATS, Input
+    from inputs import FLOATS, OVERFLOW_EDGES, Input
 
     import webrtc
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import connect, copy_frame, mistyped
+from tests.helpers.media import copy_frame
+from tests.helpers.negotiation import connect
+from tests.helpers.typed import mistyped
 
 EXPECTED = (
     TypeError,
@@ -40,6 +42,7 @@ EXPECTED = (
     webrtc.InvalidStateError,
     webrtc.NotAllowedError,
     webrtc.NotFoundError,
+    webrtc.NotSupportedError,
     webrtc.InvalidRangeError,
     webrtc.InvalidModificationError,
 )
@@ -48,7 +51,7 @@ SLICE = 0.25
 LARGE = [1 << 10, 1 << 14, 1 << 16, 1 << 18, 1 << 20]
 RIDS = [None, 'a', 'hi', '', 'not valid', 'x' * 256, '0']
 MEMBERS: list[Callable[[Input], object]] = [
-    lambda inp: inp.choice(EDGES),
+    lambda inp: inp.choice(OVERFLOW_EDGES),
     lambda inp: -inp.unsigned(1 << 16) - 1,
     lambda inp: inp.choice(FLOATS),
     lambda inp: inp.choice(['', 'video/VP8', 'audio/opus', 'x' * 1000, b'1', [], [1, -1, 2**64], {}, True]),
@@ -304,9 +307,8 @@ class Worker:
         if written is None:
             return
 
-        # a frame of a previous transform of the sender or receiver is written as its own, as the specification says,
-        # which drops the frames read after it until their counters catch up
-        fresh = written is frame and frame._counter > transformer._last_received
+        # spec: a frame of a previous transform is written too, and later ones are dropped until their counters catch up
+        fresh = written is frame and frame._read_order > transformer._last_received
         await writer.write(written)
         if fresh:
             assert len(frame.data) == 0
@@ -316,8 +318,11 @@ class Worker:
                 copied = True
             assert not copied
         if inp.small(63) == 63:
-            # errors the stream, which ends the worker
-            await writer.write(mistyped(b'not a frame'))
+            await self.end_by_erroring(writer)
+
+    @staticmethod
+    async def end_by_erroring(writer: Writer) -> None:
+        await writer.write(mistyped(b'not a frame'))
 
     @staticmethod
     def drop(_frame: Frame, _transformer: Transformer) -> Frame | None:

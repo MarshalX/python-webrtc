@@ -16,6 +16,8 @@
 #include <span>
 #include <vector>
 
+#include <rtc_base/thread_annotations.h>
+
 #include <pybind11/pybind11.h>
 
 namespace python_webrtc {
@@ -23,7 +25,7 @@ namespace python_webrtc {
   using Octets = std::vector<uint8_t>;
   using OctetSpan = std::span<const uint8_t>;
 
-  // identifiers of RFC 9605 Section 4.5 and draft-barnes-sframe-iana-256
+  // spec: identifiers of RFC 9605 Section 4.5 and draft-barnes-sframe-iana-256
   enum class SFrameCipherSuite : uint8_t {
     kAes128CtrHmacSha256_80 = 1,
     kAes128CtrHmacSha256_64 = 2,
@@ -35,7 +37,7 @@ namespace python_webrtc {
     kAes256CtrHmacSha512_32 = 8,
   };
 
-  enum class SFrameError : uint8_t { kNone, kAuthentication, kKeyId, kSyntax };
+  enum class SFrameError : uint8_t { kAuthentication, kKeyId, kSyntax };
 
   struct SFrameHeader {
     uint64_t keyId = 0;
@@ -82,7 +84,6 @@ namespace python_webrtc {
     std::unique_ptr<AeadContext> _aead;
   };
 
-  // used from any thread, without the GIL
   class SFrameContext {
   public:
     explicit SFrameContext(SFrameCipherSuite suite) : _suite(suite) {}
@@ -93,14 +94,14 @@ namespace python_webrtc {
 
     void RemoveDecryptionKey(uint64_t keyId);
 
-    // for the tests: the counters run out after 2**64 frames
+    // spec: the counters run out after 2**64 frames, where only a test that skips to the end gets
     void SkipCounters(uint64_t next);
 
     std::optional<Octets> Encrypt(OctetSpan plaintext);
 
     struct Decrypted {
       Octets data;
-      SFrameError error = SFrameError::kNone;
+      std::optional<SFrameError> error;
       std::optional<uint64_t> keyId;
     };
 
@@ -112,11 +113,11 @@ namespace python_webrtc {
     const SFrameCipherSuite _suite;
 
     std::mutex _mutex;
-    std::shared_ptr<const SFrameKey> _encryptionKey;
-    // never reused, whatever the key
-    uint64_t _counter = 0;
-    bool _countersUsedUp = false;
-    std::map<uint64_t, std::shared_ptr<const SFrameKey>> _decryptionKeys;
+    std::shared_ptr<const SFrameKey> _encryptionKey RTC_GUARDED_BY(_mutex);
+    // spec: a counter is never reused, whatever the key
+    uint64_t _counter RTC_GUARDED_BY(_mutex) = 0;
+    bool _countersUsedUp RTC_GUARDED_BY(_mutex) = false;
+    std::map<uint64_t, std::shared_ptr<const SFrameKey>> _decryptionKeys RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

@@ -34,13 +34,12 @@ PATH = Path(__file__).with_name('expectations.json')
 
 HARNESS_KEY = '[harness]'
 
-# one status, or the statuses a flaky test may have
-Expected = Union[str, list[str]]
+StatusOrStatusesOfAFlakyTest = Union[str, list[str]]
 
 
 class _File(TypedDict, total=False):
     skip: dict[str, str]
-    results: dict[str, dict[str, Expected]]
+    results: dict[str, dict[str, StatusOrStatusesOfAFlakyTest]]
 
 
 def _allowed(expected: str | list[str]) -> list[str]:
@@ -83,7 +82,7 @@ class Expectations:
                 seen.setdefault(test['name'], set()).add(test['status'])
 
         previous = self.results.get(case, {})
-        entry: dict[str, Expected] = {}
+        entry: dict[str, StatusOrStatusesOfAFlakyTest] = {}
         for name, statuses in seen.items():
             kept = previous.get(name)
             if isinstance(kept, list) and statuses <= set(kept):

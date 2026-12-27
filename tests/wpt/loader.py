@@ -13,17 +13,16 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 from typing_extensions import override
 
 WPT_ROOT = Path(__file__).resolve().parents[2] / 'wpt'
-# Platform globals the shell lacks, then the WebRTC API
-POLYFILLS = Path(__file__).with_name('polyfills.js')
-SHIM = Path(__file__).with_name('shim.js')
+PLATFORM_GLOBALS = Path(__file__).with_name('polyfills.js')
+WEBRTC_API = Path(__file__).with_name('shim.js')
 
-# Directories of tests, or glob patterns of test files in a directory
-TEST_DIRS = (
+TEST_DIRS_AND_GLOBS = (
     'webrtc',
     'webrtc-encoded-transform',
     'webrtc-extensions',
@@ -33,23 +32,23 @@ TEST_DIRS = (
     'webrtc-stats',
     'mediacapture-insertable-streams',
     'mediacapture-streams',
-    # the frames of WebCodecs, which media processing reads and writes, not its codecs
     'webcodecs/audio-data*',
     'webcodecs/videoFrame-*',
     'webcodecs/video-frame-*',
     'webcodecs/videoColorSpace*',
 )
 
-# Directories holding helpers rather than tests, as in the WPT manifest
 HELPER_DIRS = {'resources', 'support', 'tools', 'third_party', 'coverage'}
 
 HARNESS = '/resources/testharness.js'
 
-# Browser integration scripts; the shim provides what tests need from them
-REPLACED_SCRIPTS = {'/resources/testharnessreport.js', '/resources/testdriver.js', '/resources/testdriver-vendor.js'}
+BROWSER_SCRIPTS_THE_SHIM_REPLACES = {
+    '/resources/testharnessreport.js',
+    '/resources/testdriver.js',
+    '/resources/testdriver-vendor.js',
+}
 
-# Runs after the helper scripts. Tests get media from python-webrtc instead of Web Audio and canvas.
-HELPER_OVERRIDES = 'getNoiseStream = async (caps = {}) => navigator.mediaDevices.getUserMedia(caps);'
+MEDIA_WITHOUT_WEB_AUDIO_AND_CANVAS = 'getNoiseStream = async (caps = {}) => navigator.mediaDevices.getUserMedia(caps);'
 
 HARNESS_HOOKS = """
 add_completion_callback((tests, status) => {
@@ -63,11 +62,17 @@ add_completion_callback((tests, status) => {
 _META = re.compile(r'^//\s*META:\s*(\w+)=(.*)$')
 
 
+class Script(NamedTuple):
+    """A script of a page: the URL of an external one (``src``), or the code of an ``inline`` one."""
+
+    kind: Literal['src', 'inline']
+    value: str
+
+
 @dataclass
 class TestFile:
     path: Path
-    # ('src', url) or ('inline', code), in document order
-    scripts: list[tuple[str, str]] = field(default_factory=list)
+    scripts: list[Script] = field(default_factory=list)
     variants: list[str] = field(default_factory=list)
     title: str = ''
     long_timeout: bool = False
@@ -88,7 +93,7 @@ class _HtmlCollector(HTMLParser):
         if tag == 'script':
             src = attrs.get('src')
             if src is not None and src != '':
-                self.test_file.scripts.append(('src', src))
+                self.test_file.scripts.append(Script('src', src))
             else:
                 self._inline = []
         elif tag == 'meta' and attrs.get('name') == 'variant':
@@ -109,7 +114,7 @@ class _HtmlCollector(HTMLParser):
     @override
     def handle_endtag(self, tag: str) -> None:
         if tag == 'script' and self._inline is not None:
-            self.test_file.scripts.append(('inline', ''.join(self._inline)))
+            self.test_file.scripts.append(Script('inline', ''.join(self._inline)))
             self._inline = None
         elif tag == 'title':
             self._in_title = False
@@ -122,8 +127,7 @@ def _load_html(path: Path) -> TestFile:
 
 
 def _load_js(path: Path) -> TestFile:
-    """Loads a .window.js or .any.js test, which WPT would wrap into a generated HTML page."""
-    test_file = TestFile(path, scripts=[('src', HARNESS)])
+    test_file = TestFile(path, scripts=[Script('src', HARNESS)])
     for line in path.read_text(encoding='utf-8').splitlines():
         match = _META.match(line.strip())
         if match is None:
@@ -131,7 +135,7 @@ def _load_js(path: Path) -> TestFile:
         key = match.group(1)
         value = match.group(2).strip()
         if key == 'script':
-            test_file.scripts.append(('src', value))
+            test_file.scripts.append(Script('src', value))
         elif key == 'variant':
             test_file.variants.append(value)
         elif key == 'title':
@@ -139,7 +143,7 @@ def _load_js(path: Path) -> TestFile:
         elif key == 'timeout':
             test_file.long_timeout = value == 'long'
 
-    test_file.scripts.append(('src', '/' + path.relative_to(WPT_ROOT).as_posix()))
+    test_file.scripts.append(Script('src', '/' + path.relative_to(WPT_ROOT).as_posix()))
     return test_file
 
 
@@ -161,14 +165,13 @@ def _is_test(path: Path) -> bool:
     name = path.name
     if '-manual.' in name or name.endswith(('-ref.html', '-notref.html')):
         return False
-    # .any.js can also run in workers, but only its window scope applies here
     return name.endswith(('.html', '.htm', '.xhtml', '.window.js', '.any.js'))
 
 
 def discover() -> list[str]:
     """Returns every test case as a path relative to the WPT root, followed by its variant, if any."""
     cases: list[str] = []
-    for test_dir in TEST_DIRS:
+    for test_dir in TEST_DIRS_AND_GLOBS:
         paths = WPT_ROOT.glob(test_dir) if '*' in test_dir else (WPT_ROOT / test_dir).rglob('*')
         for path in sorted(paths):
             if path.is_file() and _is_test(path):
@@ -186,8 +189,7 @@ def split_case(case: str) -> tuple[Path, str]:
     return WPT_ROOT / path, query
 
 
-def _resolve(src: str, test_path: Path) -> Path:
-    # Resolved as a URL, so that ../ never leaves the WPT root
+def _path_within_the_wpt_root(src: str, test_path: Path) -> Path:
     page_url = '/' + test_path.relative_to(WPT_ROOT).as_posix()
     return WPT_ROOT / urlsplit(urljoin(page_url, src)).path.lstrip('/')
 
@@ -201,24 +203,24 @@ def build_scripts(test_file: TestFile) -> list[str]:
     Returns:
         The source of each script, in the order of the page.
     """
-    parts = [POLYFILLS.read_text(), SHIM.read_text()]
+    parts = [PLATFORM_GLOBALS.read_text(), WEBRTC_API.read_text()]
     test_src = '/' + test_file.path.relative_to(WPT_ROOT).as_posix()
 
     overrides_added = False
     for kind, value in test_file.scripts:
         is_test_code = kind == 'inline' or value == test_src
         if is_test_code and not overrides_added:
-            parts.append(HELPER_OVERRIDES)
+            parts.append(MEDIA_WITHOUT_WEB_AUDIO_AND_CANVAS)
             overrides_added = True
 
         if kind == 'inline':
             parts.append(value)
             continue
-        if value in REPLACED_SCRIPTS:
+        if value in BROWSER_SCRIPTS_THE_SHIM_REPLACES:
             continue
-        script = _resolve(value, test_file.path)
-        if not script.is_file():
-            # A browser gets a 404 for it and runs the page anyway
+        script = _path_within_the_wpt_root(value, test_file.path)
+        not_found_as_in_a_browser = not script.is_file()
+        if not_found_as_in_a_browser:
             continue
         parts.append(script.read_text())
         if value == HARNESS:

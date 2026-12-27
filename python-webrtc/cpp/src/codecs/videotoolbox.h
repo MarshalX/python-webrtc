@@ -21,7 +21,6 @@
 
 namespace python_webrtc {
 
-  // H.264 through the OS's VideoToolbox (libwebrtc's ObjC SDK codecs)
   struct VideoToolboxEncoderAdapter {
     static std::vector<webrtc::SdpVideoFormat> SupportedFormats();
     static std::unique_ptr<webrtc::VideoEncoder> CreateEncoder(const webrtc::Environment &env,
@@ -37,6 +36,6 @@ namespace python_webrtc {
 
 } // namespace python_webrtc
 
-#endif // __APPLE__
+#endif
 
 #endif // PYTHON_WEBRTC_CODECS_VIDEOTOOLBOX_H_

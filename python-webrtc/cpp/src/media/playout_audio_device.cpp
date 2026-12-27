@@ -16,8 +16,7 @@ namespace python_webrtc {
 
   namespace {
 
-    // the single device, without a guid
-    int32_t DeviceName(uint16_t index, std::span<char, webrtc::kAdmMaxDeviceNameSize> name, char *guid) {
+    int32_t SingleDeviceName(uint16_t index, std::span<char, webrtc::kAdmMaxDeviceNameSize> name, char *guid) {
       if (index != 0) {
         return -1;
       }
@@ -32,7 +31,6 @@ namespace python_webrtc {
   } // namespace
 
   PlayoutAudioDevice::~PlayoutAudioDevice() {
-    // this class's own, as in any destructor
     PlayoutAudioDevice::StopPlayout();
   }
 
@@ -67,11 +65,13 @@ namespace python_webrtc {
   }
 
   int32_t PlayoutAudioDevice::PlayoutDeviceName(uint16_t index, char *name, char *guid) {
-    return DeviceName(index, std::span<char, webrtc::kAdmMaxDeviceNameSize>(name, webrtc::kAdmMaxDeviceNameSize), guid);
+    return SingleDeviceName(index, std::span<char, webrtc::kAdmMaxDeviceNameSize>(name, webrtc::kAdmMaxDeviceNameSize),
+                            guid);
   }
 
   int32_t PlayoutAudioDevice::RecordingDeviceName(uint16_t index, char *name, char *guid) {
-    return DeviceName(index, std::span<char, webrtc::kAdmMaxDeviceNameSize>(name, webrtc::kAdmMaxDeviceNameSize), guid);
+    return SingleDeviceName(index, std::span<char, webrtc::kAdmMaxDeviceNameSize>(name, webrtc::kAdmMaxDeviceNameSize),
+                            guid);
   }
 
   int32_t PlayoutAudioDevice::PlayoutIsAvailable(bool *available) {
@@ -128,14 +128,12 @@ namespace python_webrtc {
   }
 
   int32_t PlayoutAudioDevice::StopPlayout() {
-    std::unique_ptr<PacedThread> playout;
+    std::unique_ptr<PacedThread> joinedAfterUnlock;
     {
       const std::scoped_lock lock(_mutex);
-      playout = std::move(_playout);
+      joinedAfterUnlock = std::move(_playout);
       _playoutInitialized = false;
     }
-    // joins the thread, whose last tick may be waiting for the mutex
-    playout = nullptr;
     return 0;
   }
 

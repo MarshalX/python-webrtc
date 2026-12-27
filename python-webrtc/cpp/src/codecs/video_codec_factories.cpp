@@ -29,7 +29,7 @@ namespace python_webrtc {
   namespace {
 
 #ifdef __APPLE__
-    // the OS's H.264 first, it wins the formats both offer
+    // libwebrtc: the first factory of the list wins the formats that several offer
     using Encoders = webrtc::VideoEncoderFactoryTemplate<
         webrtc::LibvpxVp8EncoderTemplateAdapter, webrtc::LibvpxVp9EncoderTemplateAdapter,
         webrtc::LibaomAv1EncoderTemplateAdapter, VideoToolboxEncoderAdapter, OpenH264EncoderAdapter>;
@@ -38,7 +38,6 @@ namespace python_webrtc {
         webrtc::LibvpxVp8DecoderTemplateAdapter, webrtc::LibvpxVp9DecoderTemplateAdapter,
         webrtc::Dav1dDecoderTemplateAdapter, VideoToolboxDecoderAdapter, OpenH264DecoderAdapter>;
 #else
-    // H.264 only once Cisco's OpenH264 binary is loaded (the prebuilts have none)
     using Encoders =
         webrtc::VideoEncoderFactoryTemplate<webrtc::LibvpxVp8EncoderTemplateAdapter,
                                             webrtc::LibvpxVp9EncoderTemplateAdapter,
@@ -49,7 +48,7 @@ namespace python_webrtc {
                                                          webrtc::Dav1dDecoderTemplateAdapter, OpenH264DecoderAdapter>;
 #endif
 
-    // as libwebrtc's builtin factory: with one layer, the adapter passes the encoder through
+    // libwebrtc: with one layer the adapter passes the encoder through, as in its builtin factory
     class SimulcastEncoderFactory : public webrtc::VideoEncoderFactory {
     public:
       [[nodiscard]] std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
@@ -67,22 +66,23 @@ namespace python_webrtc {
         if (!format.IsCodecInList(_encoders.GetSupportedFormats())) {
           return nullptr;
         }
-        return std::make_unique<webrtc::SimulcastEncoderAdapter>(env, &_encoders, FallbackFor(format), format);
+        return std::make_unique<webrtc::SimulcastEncoderAdapter>(env, &_encoders, SoftwareFallbackFor(format), format);
       }
 
     private:
 #ifdef __APPLE__
-      // OpenH264 takes over from VideoToolbox when it fails; the other encoders are software already
-      webrtc::VideoEncoderFactory *FallbackFor(const webrtc::SdpVideoFormat &format) {
+      webrtc::VideoEncoderFactory *SoftwareFallbackFor(const webrtc::SdpVideoFormat &format) {
         if (OpenH264::Enabled() && format.IsCodecInList(VideoToolboxEncoderAdapter::SupportedFormats())) {
-          return &_fallback;
+          return &_softwareFallback;
         }
         return nullptr;
       }
 
-      webrtc::VideoEncoderFactoryTemplate<OpenH264EncoderAdapter> _fallback;
+      webrtc::VideoEncoderFactoryTemplate<OpenH264EncoderAdapter> _softwareFallback;
 #else
-      static webrtc::VideoEncoderFactory *FallbackFor(const webrtc::SdpVideoFormat & /*format*/) { return nullptr; }
+      static webrtc::VideoEncoderFactory *SoftwareFallbackFor(const webrtc::SdpVideoFormat & /*format*/) {
+        return nullptr;
+      }
 #endif
 
       Encoders _encoders;

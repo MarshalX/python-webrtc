@@ -19,21 +19,21 @@
 
 #include <api/ice_transport_interface.h>
 #include <p2p/base/ice_transport_internal.h>
+#include <rtc_base/thread_annotations.h>
 
 #include "../enums/enums.h"
 #include "../models/python_webrtc/rtc_configuration.h"
 #include "../models/python_webrtc/rtc_ice_candidate.h"
+#include "../utils/binding.h"
 #include "../utils/held_events.h"
 #include "../utils/locked_function.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "../utils/surfaced.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 
 namespace python_webrtc {
 
-  // What gathers the candidates of a transport Python creates (see RTCIceTransport::CreateStandalone)
   struct StandaloneIce;
 
   class RTCIceTransport : public NativeObject<RTCIceTransport>, public Emitter<RTCIceTransport> {
@@ -56,91 +56,68 @@ namespace python_webrtc {
 
     webrtc::IceGatheringState GetGatheringState();
 
-    // unknown until an answer (or a provisional one) is applied, as libwebrtc sets it with the offer
+    // libwebrtc: it sets the role with the offer, before an answer (or a provisional one) settles it
     webrtc::IceRole GetRole();
 
     webrtc::IceTransportState GetState();
 
-    // the local and the remote candidate of the pair in use, and whether the remote one is peer-reflexive (known
-    // from connectivity checks only, not signaled)
-    using CandidatePair = std::tuple<IceCandidateInit, IceCandidateInit, bool>;
-
-    std::optional<CandidatePair> GetSelectedCandidatePair();
+    std::optional<IceCandidatePair> GetSelectedCandidatePair();
 
     std::vector<IceCandidateInit> GetLocalCandidates();
 
     std::vector<IceCandidateInit> GetRemoteCandidates();
 
-    // the username fragment and the password
-    using Parameters = std::pair<std::string, std::string>;
+    std::optional<IceCredentials> GetLocalParameters();
 
-    std::optional<Parameters> GetLocalParameters();
-
-    std::optional<Parameters> GetRemoteParameters();
+    std::optional<IceCredentials> GetRemoteParameters();
 
     void SurfaceState(webrtc::IceTransportState state);
 
-    void SurfaceSelectedPair(std::optional<CandidatePair> pair);
+    void SurfaceSelectedPair(std::optional<IceCandidatePair> pair);
 
     void SurfaceGatheringState(webrtc::IceGatheringState state);
-
-    // The transport of a connection, which tells it about the descriptions and the candidates:
 
     void OnRTCDtlsTransportStopped();
 
     void OnDropped();
 
-    // closed without an event
     void OnPeerConnectionClosed();
 
-    // the role is known once an answer is applied
     void SetRoleKnown();
 
-    // emits selectedcandidatepairchange if the selected pair changed, on any thread
-    void CheckSelectedCandidatePair();
+    void EmitSelectedPairIfChanged();
 
-    // A description created the transport, which started gathering before the wrapper existed: Python sees it new,
-    // then the change to gathering as an event
-    void CreatedByDescription();
+    void ShowNewThenEmitGathering();
 
-    // the completion of gathering, for a transport Python doesn't have yet
     void EmitGatheringComplete();
 
-    // The candidates the connection gathered for the transport and sent in icecandidate events, and the ones the
-    // remote peer signaled (in its description or with addIceCandidate)
     void AddLocalCandidate(const IceCandidateInit &candidate);
 
     void AddRemoteCandidate(const IceCandidateInit &candidate);
 
     bool IsNamedAfter(const std::string &mid) const { return _mid == mid; }
 
-    void SetLocalParameters(std::optional<Parameters> parameters);
+    void SetLocalParameters(std::optional<IceCredentials> parameters);
 
-    void SetRemoteParameters(std::optional<Parameters> parameters);
+    void SetRemoteParameters(std::optional<IceCredentials> parameters);
 
-    // the connection emitting the state changes, false once it's gone
     using StateEmitter = bool(webrtc::IceTransportState previous, webrtc::IceTransportState state);
 
     void SetStateEmitter(std::function<StateEmitter> emitter);
 
-    // not the surfaced one
-    webrtc::IceTransportState GetCurrentState();
+    webrtc::IceTransportState GetLiveState();
 
-    // see Surfaced
     void StateChanged(bool bound, webrtc::IceTransportState previous);
 
     void EmitStateChange(webrtc::IceTransportState state);
 
-    // events wait out a running description operation (see HeldOperationEvents)
     void Hold() { _held.Hold(); }
 
     void Release() { _held.Release(); }
 
     bool IsHeld() { return _held.IsHeld(); }
 
-    // A transport of its own, not of a connection (the webrtc-ice extension): Python gathers its candidates,
-    // gives it the remote parameters and candidates, and it connects:
-
+    // spec: webrtc-ice's transport without a connection
     static std::shared_ptr<RTCIceTransport> CreateStandalone(const std::shared_ptr<PeerConnectionFactory> &factory);
 
     bool IsStandalone() { return _standalone != nullptr; }
@@ -148,21 +125,15 @@ namespace python_webrtc {
     void Gather(webrtc::PeerConnectionInterface::IceTransportsType policy,
                 const std::vector<IceServerInit> &iceServers);
 
-    // the remote parameters (flushing the remote candidates if they changed) and the role
     void Start(const std::string &usernameFragment, const std::string &password, webrtc::IceRole role);
 
     void AddStandaloneRemoteCandidate(const std::string &candidate, const std::string &sdpMid, int sdpMLineIndex,
                                       const std::optional<std::string> &usernameFragment);
 
-    // closes it, without an event
-    // returns the id of the mailbox it was bound to
-    std::optional<uint64_t> StopStandalone();
+    UnboundMailboxId StopStandalone();
 
-    // the state and the gathering state show their current values, as the methods of a transport of its own
-    // change them synchronously
-    void SurfaceCurrent();
+    void SurfaceLiveStates();
 
-    // an icecandidate event of a transport of its own was delivered
     void SurfaceLocalCandidate();
 
   private:
@@ -180,20 +151,17 @@ namespace python_webrtc {
 
     enum class Pin : uint8_t { kNone, kState, kGatheringState };
 
-    // reads the states of the transport, on the network thread
-    StateChange TakeSnapshot(Pin pin);
+    StateChange TakeSnapshot(Pin pin) RTC_RUN_ON(_factory->workerThread());
 
-    void OnStateChanged(webrtc::IceTransportInternal * /*unused*/);
+    void OnStateChanged(webrtc::IceTransportInternal * /*unused*/) RTC_RUN_ON(_factory->workerThread());
 
-    void OnGatheringStateChanged(webrtc::IceTransportInternal * /*unused*/);
+    void OnGatheringStateChanged(webrtc::IceTransportInternal * /*unused*/) RTC_RUN_ON(_factory->workerThread());
 
     void EmitState(webrtc::IceTransportState previous, webrtc::IceTransportState state);
 
-    std::optional<CandidatePair> ReadSelectedCandidatePair();
+    std::optional<IceCandidatePair> ReadSelectedCandidatePair();
 
-    // Libwebrtc hides the address of a peer-reflexive candidate: the remote peer may have signaled it since,
-    // which is found by port and protocol
-    std::optional<IceCandidateInit> FindSignaledCandidate(const webrtc::Candidate &candidate);
+    std::optional<IceCandidateInit> FindSignaledByPortAndProtocol(const webrtc::Candidate &candidate);
 
     std::vector<IceCandidateInit> SignaledCandidates();
 
@@ -202,36 +170,33 @@ namespace python_webrtc {
     std::shared_ptr<PeerConnectionFactory> _factory;
     HeldEvents _held;
 
-    // accessed on the network thread only
-    webrtc::IceTransportInternal *_subscribed = nullptr;
+    webrtc::IceTransportInternal *_subscribed RTC_GUARDED_BY(_factory->workerThread()) = nullptr;
 
     std::string _mid;
 
     std::mutex _mutex;
-    RTCIceComponent _component = RTCIceComponent::kRtp;
-    webrtc::IceTransportState _state = webrtc::IceTransportState::kNew;
-    webrtc::IceGatheringState _gatheringState = webrtc::IceGatheringState::kIceGatheringNew;
-    // the gathering state stays as Python saw it
-    bool _connectionClosed = false;
-    bool _dropped = false;
-    webrtc::IceRole _role = webrtc::IceRole::ICEROLE_UNKNOWN;
-    bool _roleKnown = false;
+    RTCIceComponent _component RTC_GUARDED_BY(_mutex) = RTCIceComponent::kRtp;
+    webrtc::IceTransportState _state RTC_GUARDED_BY(_mutex) = webrtc::IceTransportState::kNew;
+    webrtc::IceGatheringState _gatheringState RTC_GUARDED_BY(_mutex) = webrtc::IceGatheringState::kIceGatheringNew;
+    bool _connectionClosed RTC_GUARDED_BY(_mutex) = false;
+    bool _dropped RTC_GUARDED_BY(_mutex) = false;
+    webrtc::IceRole _role RTC_GUARDED_BY(_mutex) = webrtc::IceRole::ICEROLE_UNKNOWN;
+    bool _roleKnown RTC_GUARDED_BY(_mutex) = false;
     Surfaced<webrtc::IceTransportState> _surfacedState;
     Surfaced<webrtc::IceGatheringState> _surfacedGatheringState;
-    Surfaced<std::optional<CandidatePair>> _surfacedPair;
-    std::optional<CandidatePair> _selectedPair;
-    std::vector<IceCandidateInit> _localCandidates;
-    std::vector<IceCandidateInit> _remoteCandidates;
-    std::optional<Parameters> _localParameters;
-    std::optional<Parameters> _remoteParameters;
+    Surfaced<std::optional<IceCandidatePair>> _surfacedPair;
+    std::optional<IceCandidatePair> _selectedPair RTC_GUARDED_BY(_mutex);
+    std::vector<IceCandidateInit> _localCandidates RTC_GUARDED_BY(_mutex);
+    std::vector<IceCandidateInit> _remoteCandidates RTC_GUARDED_BY(_mutex);
+    std::optional<IceCredentials> _localParameters RTC_GUARDED_BY(_mutex);
+    std::optional<IceCredentials> _remoteParameters RTC_GUARDED_BY(_mutex);
     LockedFunction<StateEmitter> _stateEmitter;
 
-    // a transport of its own
     std::shared_ptr<StandaloneIce> _standalone;
-    // the role it started with (libwebrtc switches it on a role conflict)
-    std::optional<webrtc::IceRole> _startedRole;
-    bool _stopped = false;
-    size_t _surfacedLocal = 0;
+    // libwebrtc: it switches the role on a conflict, so this is the one start() asked for
+    std::optional<webrtc::IceRole> _startedRole RTC_GUARDED_BY(_mutex);
+    bool _stopped RTC_GUARDED_BY(_mutex) = false;
+    size_t _surfacedLocalCandidates RTC_GUARDED_BY(_mutex) = 0;
 
     webrtc::scoped_refptr<webrtc::IceTransportInterface> _transport;
   };

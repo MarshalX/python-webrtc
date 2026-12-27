@@ -17,7 +17,6 @@
 
 namespace python_webrtc {
 
-  // Completion of SetLocalDescription/SetRemoteDescription, called on the signaling thread
   class SetLocalDescriptionObserver : public webrtc::SetLocalDescriptionObserverInterface {
   public:
     explicit SetLocalDescriptionObserver(std::function<void(webrtc::RTCError)> onComplete)

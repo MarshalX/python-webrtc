@@ -10,6 +10,7 @@
 
 #include <rtc_base/buffer.h>
 #include <rtc_base/physical_socket_server.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <atomic>
 #include <cstdint>
@@ -23,10 +24,9 @@
 
 namespace python_webrtc {
 
-  // The network thread's sockets: UDP drains every datagram into one shared buffer; Apple waits with kqueue, not poll
   class NetworkSocketServer : public webrtc::PhysicalSocketServer {
   public:
-    // the kernel may cap it (Linux at net.core.rmem_max)
+    // os: the kernel may cap it, Linux at net.core.rmem_max
     static constexpr int kReceiveBuffer = 8 << 20;
     static constexpr const char *kSiblingsTrial = "PythonWebRTC-ConnectedSockets";
 
@@ -50,7 +50,6 @@ namespace python_webrtc {
     bool Wait(webrtc::TimeDelta max_wait_duration, bool process_io) override;
     void WakeUp() override;
 
-    // the events a socket asks for, as kqueue filters
     void Watch(webrtc::SocketDispatcher *dispatcher);
     void Unwatch(webrtc::SocketDispatcher *dispatcher);
 #endif
@@ -58,7 +57,7 @@ namespace python_webrtc {
   private:
     webrtc::Socket *Created(webrtc::Socket *socket, int type);
 
-    webrtc::Buffer _scratch;
+    webrtc::Buffer _sharedBuffer;
     const int _receiveBuffer;
     const bool _siblings;
     static inline std::atomic<int64_t> _siblingsMade{0};
@@ -73,9 +72,9 @@ namespace python_webrtc {
 
     const int _kqueue;
     std::mutex _mutex;
-    std::unordered_map<webrtc::SocketDispatcher *, std::unique_ptr<Watched>> _watched;
-    // unwatched during a wait, freed at the next: a kevent of the batch may still point to it
-    std::vector<std::unique_ptr<Watched>> _unwatched;
+    std::unordered_map<webrtc::SocketDispatcher *, std::unique_ptr<Watched>> _watched RTC_GUARDED_BY(_mutex);
+    // os: a kevent of the batch being handled may still point to them, so the next wait frees them
+    std::vector<std::unique_ptr<Watched>> _unwatched RTC_GUARDED_BY(_mutex);
 #endif
   };
 

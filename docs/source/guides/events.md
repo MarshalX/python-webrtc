@@ -5,11 +5,11 @@ description: "Listen to the events of WebRTC connections, channels and tracks in
 # Events
 
 Connections, channels, tracks and transports fire the events of the specification. Every one of them is an
-{obj}`~webrtc.utils.events.EventTarget`.
+{obj}`~webrtc.EventTarget`.
 
 ## Handlers
 
-{meth}`~webrtc.utils.events.UniformEventTarget.on` registers a handler, called with the event object. It can be a
+{meth}`~webrtc.UniformEventTarget.on` registers a handler, called with the event object. It can be a
 plain function or a coroutine function, and `on` works as a decorator too:
 
 ```python
@@ -34,9 +34,51 @@ Handlers run on the event loop they were registered from, so they have to be reg
 native threads never run Python: they post the events to that loop, which delivers them in order. A slow handler
 delays the events after it, and the media keeps flowing.
 
+An object belongs to the first event loop that uses it, and the objects of a connection to the loop of the connection.
+Handlers and awaited calls from another loop raise {obj}`webrtc.InvalidStateError` until the first one closes, and
+then the object can be used from a new loop. Create a connection inside the loop that will use it: most calls, even
+reading its transceivers, senders or receivers, give an unused one to the loop they run on. `close()`, `stop()`,
+`off()` and `send()` can be called from any thread. To react to an event on another loop, pass it on from the handler
+with {meth}`asyncio.loop.call_soon_threadsafe`.
+
+This matters most for a monitoring thread. `await pc.get_stats()` in a loop of its own raises, or takes a connection
+nobody has used yet, and then the main loop gets the error. Run the call on the loop of the connection with
+{func}`asyncio.run_coroutine_threadsafe`:
+
+```python
+def monitor(pc, loop):
+    stats = asyncio.run_coroutine_threadsafe(pc.get_stats(), loop)
+    print(len(stats.result()), 'stats')
+
+
+await asyncio.to_thread(monitor, pc, asyncio.get_running_loop())
+```
+
+## Typing handlers
+
+Type checkers know the event class of each name, so `pc.on('track', handler)` accepts a handler that takes an
+{obj}`~webrtc.RTCTrackEvent`. Two types annotate your own functions that take handlers:
+
+- {obj}`webrtc.Handler` is a handler of any event, which takes the base class {obj}`~webrtc.Event`.
+- {obj}`webrtc.AnyHandler` is every handler, whichever event class it takes. Use it for handlers you store, compare or
+  remove. It can't be called or registered, since the event it needs isn't known.
+
+```python
+from webrtc import AnyHandler, Handler, RTCDataChannel, RTCPeerConnection
+
+
+def watch_states(pc: RTCPeerConnection, handler: Handler) -> None:
+    pc.on('connectionstatechange', handler)
+    pc.on('iceconnectionstatechange', handler)
+
+
+def is_listening(channel: RTCDataChannel, handler: AnyHandler) -> bool:
+    return handler in channel.listeners('message')
+```
+
 ## One-shot handlers
 
-{meth}`~webrtc.utils.events.UniformEventTarget.once` registers a handler that is removed after its first call. To
+{meth}`~webrtc.UniformEventTarget.once` registers a handler that is removed after its first call. To
 wait for an event inline, resolve a future from it:
 
 ```python
@@ -53,15 +95,21 @@ pc.remove_all_listeners('track')  # every handler of an event
 pc.off()  # every handler of every event
 ```
 
-{meth}`~webrtc.utils.events.EventTarget.listeners` returns the handlers of an event, and
-{meth}`~webrtc.utils.events.EventTarget.event_names` the events that have some. Registering the same handler twice has no effect.
+{meth}`~webrtc.EventTarget.listeners` returns the handlers of an event, and
+{meth}`~webrtc.EventTarget.event_names` the events that have some. Registering the same handler twice has no effect.
 
-## What handlers keep alive
+## What stays alive
 
-An object that can still fire an event you handle stays alive even when nothing references it: a connection with
-handlers or a call in flight, a channel with handlers or data to send, a live track with handlers. So end a
-connection with {meth}`~webrtc.RTCPeerConnection.close`, not by dropping it; that releases its channels, tracks and
-transports too.
+An open connection that was used on an event loop stays alive even when nothing references it, with or without
+handlers, until {meth}`~webrtc.RTCPeerConnection.close` or until its loop closes. So always close a connection,
+dropping it isn't enough.
+
+Its channels, transports, remote streams and transforms, and any track, stay alive from their first handler until they
+end or their handlers are removed: a channel and a transport until they close, a track until it ends or is stopped.
+Closing the connection ends all of them but the tracks you created. Objects without handlers aren't kept, but the
+connection goes on with what they started, such as sending the data queued in a channel. A DTMF sender with handlers
+stays alive until the connection closes, not only until its last tone. An ICE transport created without a connection stays alive until
+{meth}`~webrtc.RTCIceTransport.stop`.
 
 When the loop the handlers were registered on closes, they're removed, its pending calls are cancelled, and what
 they kept alive is released.

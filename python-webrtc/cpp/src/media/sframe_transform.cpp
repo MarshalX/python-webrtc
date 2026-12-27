@@ -64,7 +64,7 @@ namespace python_webrtc {
         .def_property_readonly("_id", &SFrameTransform::Id)
         .def(pybind11::init(&SFrameTransform::Create), pybind11::arg("cipherSuite"), pybind11::arg("encrypting"))
         .def_property_readonly("encrypting", &SFrameTransform::IsEncrypting)
-        .def_property_readonly("state", nogil_fn(&SFrameTransform::GetState))
+        .def_property_readonly("associated", nogil_fn(&SFrameTransform::IsAssociated))
         .def(
             "setEncryptionKey",
             [](SFrameTransform &self, const pybind11::buffer &key, uint64_t keyId) {
@@ -105,7 +105,8 @@ namespace python_webrtc {
     return Bytes(out->data(), out->size());
   }
 
-  std::tuple<pybind11::object, int, std::optional<uint64_t>> SFrameTransform::Decrypt(const pybind11::buffer &data) {
+  std::tuple<SFrameTransform::PlaintextOrNone, SFrameTransform::ErrorOrNone, SFrameTransform::KeyId>
+  SFrameTransform::Decrypt(const pybind11::buffer &data) {
     pybind11::buffer_info info;
     const auto span = BufferSpan(data, info);
     SFrameContext::Decrypted result;
@@ -114,10 +115,10 @@ namespace python_webrtc {
       result = _context.Decrypt(span);
     }
     pybind11::object plaintext = pybind11::none();
-    if (result.error == SFrameError::kNone) {
+    if (!result.error) {
       plaintext = Bytes(result.data.data(), result.data.size());
     }
-    return {plaintext, static_cast<int>(result.error), result.keyId};
+    return {plaintext, result.error, result.keyId};
   }
 
   void SFrameTransform::Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) {
@@ -126,12 +127,12 @@ namespace python_webrtc {
       const std::scoped_lock lock(_mutex);
       bridge = _bridge;
     }
-    // a frame that doesn't encrypt (no key) is dropped, never sent in clear
     if (!bridge) {
       return;
     }
     if (_encrypting) {
       auto out = _context.Encrypt(frame->GetData());
+      // spec: a frame that doesn't encrypt, like without a key, is dropped, never sent in clear
       if (!out) {
         return;
       }
@@ -139,18 +140,19 @@ namespace python_webrtc {
       bridge->Output(std::move(frame));
       return;
     }
-    // padding-only packets reach transforms as empty frames, with nothing to decrypt
-    if (frame->GetData().empty()) {
+    // libwebrtc: padding-only packets reach transforms as empty frames
+    const bool paddingOnly = frame->GetData().empty();
+    if (paddingOnly) {
       bridge->Output(std::move(frame));
       return;
     }
     auto result = _context.Decrypt(frame->GetData());
-    if (result.error == SFrameError::kNone) {
+    if (!result.error) {
       frame->SetData(result.data);
       bridge->Output(std::move(frame));
       return;
     }
-    ReportError(result.error, result.keyId, std::move(frame), bridge->Id());
+    ReportError(*result.error, result.keyId, std::move(frame), bridge->Id());
   }
 
   void SFrameTransform::ReportError(SFrameError error, std::optional<uint64_t> keyId,
@@ -166,7 +168,7 @@ namespace python_webrtc {
     }
     const auto encoded = EncodedFrame::Create(std::move(frame), source);
     Post(Record{.source = self, .target = self->Id(), .name = "error", .args = [self, queued, error, keyId, encoded]() {
-                  return pybind11::make_tuple(self, static_cast<int>(error), keyId, encoded);
+                  return pybind11::make_tuple(self, error, keyId, encoded);
                 }});
   }
 
@@ -179,15 +181,11 @@ namespace python_webrtc {
     webrtc::scoped_refptr<FrameTransformerBridge> bridge;
     const std::scoped_lock lock(_mutex);
     bridge = std::move(_bridge);
-    _disassociated = true;
   }
 
-  int SFrameTransform::GetState() {
+  bool SFrameTransform::IsAssociated() {
     const std::scoped_lock lock(_mutex);
-    if (_disassociated) {
-      return 2;
-    }
-    return _bridge ? 1 : 0;
+    return _bridge != nullptr;
   }
 
 } // namespace python_webrtc

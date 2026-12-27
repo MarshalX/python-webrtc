@@ -18,8 +18,6 @@
 
 namespace python_webrtc {
 
-  // The frame as the adapter's sinks want it, timed by its capture time: cropped and scaled into a buffer of the pool,
-  // or none when dropped
   inline std::optional<webrtc::VideoFrame> AdaptFrame(webrtc::VideoAdapter &adapter, FrameBufferPool &pool,
                                                       const webrtc::VideoFrame &frame) {
     int croppedWidth = 0;

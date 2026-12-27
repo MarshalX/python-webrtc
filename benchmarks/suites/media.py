@@ -39,18 +39,14 @@ if TYPE_CHECKING:
 NO_VIDEO = Video(0, 0, 0, 0)
 BATCH = 10
 NEUTRAL = 'pion'
-#: Opus packets a second a stream: 20 ms each
-PACKETS_PER_SECOND = 50
-#: the codecs each measured library can receive, send, and call with
-CODECS: dict[str, dict[str, tuple[str, ...]]] = {
+OPUS_PACKETS_PER_SECOND = 50
+CODECS_MEASURED: dict[str, dict[str, tuple[str, ...]]] = {
     'video_receive': {'wrtc': ('VP8', 'H264', 'H264-High'), 'aiortc': ('VP8', 'H264')},
     'video_send': {'wrtc': ('VP8', 'H264'), 'aiortc': ('VP8', 'H264')},
     'video_call': {'wrtc': ('VP8', 'VP9', 'AV1', 'H264'), 'aiortc': ('VP8', 'H264')},
 }
-#: the codecs of the files Pion sends
-PION_CODECS = sorted({codec for codecs in CODECS['video_receive'].values() for codec in codecs})
-#: the most aiortc's encoders target (it has no API for a cap), so the send cases cap both libraries there
-SEND_CAPS = {'VP8': 1_500_000, 'H264': 3_000_000}
+CODECS_PION_SENDS = sorted({codec for codecs in CODECS_MEASURED['video_receive'].values() for codec in codecs})
+CEILINGS_OF_AIORTC_ENCODERS = {'VP8': 1_500_000, 'H264': 3_000_000}
 
 
 @dataclass(frozen=True)
@@ -61,8 +57,7 @@ class Plan:
     call_videos: tuple[Video, ...]
     streams: tuple[int, ...]
     warmup: float
-    #: senders start at a low estimate of the bandwidth and ramp up
-    send_warmup: float
+    ramp_up: float
     measured: float
 
 
@@ -71,7 +66,7 @@ QUICK = Plan(
     call_videos=(Video(1280, 720, 30, 2_500_000),),
     streams=(1, 10),
     warmup=2,
-    send_warmup=3,
+    ramp_up=3,
     measured=3,
 )
 FULL = Plan(
@@ -84,21 +79,19 @@ FULL = Plan(
     call_videos=(Video(1280, 720, 30, 2_500_000), Video(1920, 1080, 30, 5_000_000)),
     streams=(1, 10, 50),
     warmup=2,
-    send_warmup=10,
+    ramp_up=10,
     measured=10,
 )
 
 
 class VideoRun(TypedDict):
-    """A video case of one pair of processes."""
+    """A video case of one pair of processes; the latencies are from writing a frame to reading it on the other side."""
 
     fps: float
     kbps: float | None
     cpu_ms_per_frame: float
     implementation: str
-    #: a call: from writing a frame on one side to reading it on the other
     latencies_ms: list[float]
-    #: a call: the sender's CPU
     sender_cpu_ms_per_frame: float | None
 
 
@@ -125,7 +118,6 @@ class MediaResults(TypedDict):
 
     libraries: dict[str, Results]
     reference_ms: dict[str, float]
-    #: the names of the cases in the order of the tables
     order: list[str]
 
 
@@ -173,8 +165,6 @@ def _counter(stats: MediaStats, key: Literal['frames', 'bytes', 'audio_ms']) -> 
 
 
 class _Counted(NamedTuple):
-    """The connections of a driver whose stats give the frames and the audio of a window."""
-
     driver: Driver
     pcs: list[int]
 
@@ -183,8 +173,6 @@ class _Counted(NamedTuple):
 
 
 class _Endpoint(NamedTuple):
-    """A connection of a driver."""
-
     driver: Driver
     pc: int
 
@@ -200,9 +188,8 @@ class Window:
     after: list[MediaStats]
     usage: list[Usage]
     lag_p95_ms: float | None
-    #: the stats of the connection whose bytes give the bitrate, at the start and the end
-    rate_before: MediaStats
-    rate_after: MediaStats
+    bitrate_before: MediaStats
+    bitrate_after: MediaStats
 
     @property
     def seconds(self) -> float:
@@ -216,7 +203,7 @@ class Window:
     @property
     def kbps(self) -> float:
         """The bitrate of the window."""
-        before, after = self.rate_before, self.rate_after
+        before, after = self.bitrate_before, self.bitrate_after
         bits = (after.get('bytes', 0) - before.get('bytes', 0)) * 8
         return bits / (after['t'] - before['t']) / 1000
 
@@ -228,14 +215,13 @@ class Window:
         return self.usage[process].cpu_seconds * 1000 / frames
 
 
-async def _measure(
+async def _measure_warm(
     counted: _Counted, measured: list[Driver], *, rate: _Endpoint, warmup: float, seconds: float
 ) -> Window:
-    """Reads the stats around a window after a warmup, and what the measured processes used in it."""
     await asyncio.sleep(warmup)
     await measured[0].probe()
 
-    rate_before = await rate.stats()
+    bitrate_before = await rate.stats()
     before = await counted.stats()
     for process in measured:
         process.sampler.start()
@@ -243,9 +229,9 @@ async def _measure(
     usage = [process.sampler.stop() for process in measured]
 
     after = await counted.stats()
-    rate_after = await rate.stats()
+    bitrate_after = await rate.stats()
     lag = (await measured[0].probe()).get('lag_p95_ms')
-    return Window(before, after, usage, lag, rate_before, rate_after)
+    return Window(before, after, usage, lag, bitrate_before, bitrate_after)
 
 
 def _video_run(window: Window, implementation: str) -> VideoRun:
@@ -261,7 +247,6 @@ def _video_run(window: Window, implementation: str) -> VideoRun:
 
 @contextlib.asynccontextmanager
 async def _connection(library: str, log: IO[bytes], answering: str | None = None) -> AsyncGenerator[Connection, None]:
-    """A connection between a fresh pair of processes, closed at the end."""
     async with pair(library, log, answering=answering) as (offerer, answerer):
         connection = Connection(offerer, answerer, trickle=True)
         try:
@@ -271,7 +256,6 @@ async def _connection(library: str, log: IO[bytes], answering: str | None = None
 
 
 async def _start_video(connection: Connection, case: Case, path: str, *, numbered: bool = False, remb: int = 0) -> None:
-    """Connects with the offerer sending the case's video from a file and the answerer reading it."""
     await connection.create(codec=case.codec)
     await connection.offerer.video_send(connection.caller, case.source(path, numbered=numbered))
     await connection.answerer.media_sink(connection.callee, numbered=numbered, remb=remb)
@@ -286,7 +270,7 @@ async def _receive(case: Case, plan: Plan, log: IO[bytes]) -> VideoRun:
         pion, measured = connection.offerer, connection.answerer
         counted = _Counted(measured, [connection.callee])
         rate = _Endpoint(pion, connection.caller)
-        window = await _measure(counted, [measured], rate=rate, warmup=plan.warmup, seconds=plan.measured)
+        window = await _measure_warm(counted, [measured], rate=rate, warmup=plan.warmup, seconds=plan.measured)
         return _video_run(window, window.after[0]['implementation'])
 
 
@@ -297,14 +281,13 @@ async def _send(case: Case, plan: Plan, log: IO[bytes]) -> VideoRun:
         measured, pion = connection.offerer, connection.answerer
         counted = _Counted(pion, [connection.callee])
         rate = _Endpoint(pion, connection.callee)
-        window = await _measure(counted, [measured], rate=rate, warmup=plan.send_warmup, seconds=plan.measured)
+        window = await _measure_warm(counted, [measured], rate=rate, warmup=plan.ramp_up, seconds=plan.measured)
 
         sent = await measured.media_stats(connection.caller)
         return _video_run(window, sent['implementation'])
 
 
-def _latencies(sent: MediaStats, window: Window) -> list[float]:
-    """From writing to reading each numbered frame read in the window, by the system-wide monotonic clock."""
+def _write_to_read_ms(sent: MediaStats, window: Window) -> list[float]:
     written = dict(sent.get('numbers', []))
     start = window.before[0]['t']
     end = window.after[0]['t']
@@ -319,17 +302,16 @@ async def _call(case: Case, plan: Plan, log: IO[bytes]) -> VideoRun:
         sender, receiver = connection.offerer, connection.answerer
         counted = _Counted(receiver, [connection.callee])
         rate = _Endpoint(sender, connection.caller)
-        window = await _measure(counted, [receiver, sender], rate=rate, warmup=plan.send_warmup, seconds=plan.measured)
+        window = await _measure_warm(counted, [receiver, sender], rate=rate, warmup=plan.ramp_up, seconds=plan.measured)
 
         sent = await sender.media_stats(connection.caller)
         run = _video_run(window, window.after[0]['implementation'])
-        run['latencies_ms'] = _latencies(sent, window)
+        run['latencies_ms'] = _write_to_read_ms(sent, window)
         run['sender_cpu_ms_per_frame'] = window.per_frame_ms(1)
         return run
 
 
-async def _connect_audio(offerer: Driver, answerer: Driver, streams: int) -> list[Connection]:
-    """Connections in batches, each sending the offerer's audio to a sink on the answerer."""
+async def _connect_audio_batches(offerer: Driver, answerer: Driver, streams: int) -> list[Connection]:
     path = fixtures.opus()
 
     async def add() -> Connection:
@@ -349,33 +331,30 @@ async def _connect_audio(offerer: Driver, answerer: Driver, streams: int) -> lis
 
 
 async def _audio_window(case: Case, plan: Plan, log: IO[bytes], *, sending: bool) -> Window:
-    """The window of the case's streams between a fresh pair of processes, read on the answering side."""
     if sending:
         offering, answering = case.library, NEUTRAL
     else:
         offering, answering = NEUTRAL, case.library
 
     async with pair(offering, log, answering=answering) as (offerer, answerer):
-        connections = await _connect_audio(offerer, answerer, case.streams)
+        connections = await _connect_audio_batches(offerer, answerer, case.streams)
         try:
             pcs = [connection.callee for connection in connections]
             measured = offerer if sending else answerer
             counted = _Counted(answerer, pcs)
             rate = _Endpoint(answerer, pcs[0])
-            return await _measure(counted, [measured], rate=rate, warmup=plan.warmup, seconds=plan.measured)
+            return await _measure_warm(counted, [measured], rate=rate, warmup=plan.warmup, seconds=plan.measured)
         finally:
             await asyncio.gather(*(connection.close() for connection in connections))
 
 
 async def _audio(case: Case, plan: Plan, log: IO[bytes]) -> AudioRun:
-    """Audio streams from Pion to the library (receive) or the other way (send), read on the answering side."""
     sending = case.kind == 'audio_send'
     window = await _audio_window(case, plan, log, sending=sending)
 
     expected_seconds = case.streams * window.seconds
-    # Pion counts the packets it gets, 50 a second, the libraries the audio they read
     if sending:
-        delivered = window.delta('frames') / (expected_seconds * PACKETS_PER_SECOND)
+        delivered = window.delta('frames') / (expected_seconds * OPUS_PACKETS_PER_SECOND)
     else:
         delivered = window.delta('audio_ms') / (expected_seconds * 1000)
 
@@ -392,21 +371,19 @@ AUDIO_KINDS = ('audio_receive', 'audio_send')
 
 def _case(kind: str, library: str, *, codec: str, video: Video) -> Case:
     if kind == 'video_send':
-        bitrate = min(video.bitrate, SEND_CAPS[codec])
+        bitrate = min(video.bitrate, CEILINGS_OF_AIORTC_ENCODERS[codec])
         video = Video(video.width, video.height, video.fps, bitrate)
     return Case(kind, library, codec, video)
 
 
-def _measured(options: Options) -> list[str]:
-    """The libraries measured: those with media, but the neutral peer."""
+def _libraries_under_test(options: Options) -> list[str]:
     return [library for library in options.libraries if library in MEDIA_LIBRARIES and library != NEUTRAL]
 
 
-def _every(options: Options, plan: Plan) -> list[Case]:
-    """Every case of the measured libraries, in the order of the tables."""
+def _every_case(options: Options, plan: Plan) -> list[Case]:
     cases: list[Case] = []
-    for library in _measured(options):
-        for kind, codecs in CODECS.items():
+    for library in _libraries_under_test(options):
+        for kind, codecs in CODECS_MEASURED.items():
             videos = plan.call_videos if kind == 'video_call' else plan.videos
             for codec in codecs.get(library, ()):
                 cases += [_case(kind, library, codec=codec, video=video) for video in videos]
@@ -414,18 +391,16 @@ def _every(options: Options, plan: Plan) -> list[Case]:
     return cases
 
 
-def _cases(options: Options, plan: Plan) -> list[Case]:
-    """The selected cases, in the order of the tables."""
-    return [case for case in _every(options, plan) if options.selects(case.label)]
+def _selected_cases(options: Options, plan: Plan) -> list[Case]:
+    return [case for case in _every_case(options, plan) if options.selects(case.label)]
 
 
 def cases(options: Options) -> list[str]:
     """The name of every case of a run, selected or not."""
-    return list(dict.fromkeys(case.label for case in _every(options, QUICK if options.quick else FULL)))
+    return list(dict.fromkeys(case.label for case in _every_case(options, QUICK if options.quick else FULL)))
 
 
-async def _attempt(run: Awaitable[Run]) -> Run | None:
-    """The result of a run, or None if a driver failed it."""
+async def _none_if_driver_failed(run: Awaitable[Run]) -> Run | None:
     try:
         return await run
     except DriverError as error:
@@ -434,12 +409,11 @@ async def _attempt(run: Awaitable[Run]) -> Run | None:
 
 
 async def _record(case: Case, plan: Plan, log: IO[bytes], *, results: Results) -> None:
-    """Runs a case into the results, None if it failed."""
     if case.kind in AUDIO_KINDS:
-        audio = await _attempt(_audio(case, plan, log))
+        audio = await _none_if_driver_failed(_audio(case, plan, log))
         results['audio'].setdefault(case.kind, {}).setdefault(case.name, []).append(audio)
     else:
-        video = await _attempt(VIDEO_RUNS[case.kind](case, plan, log))
+        video = await _none_if_driver_failed(VIDEO_RUNS[case.kind](case, plan, log))
         results['video'].setdefault(case.kind, {}).setdefault(case.name, []).append(video)
 
 
@@ -449,12 +423,11 @@ def prepare(plan: Plan) -> None:
     for video in {*plan.videos, *plan.call_videos}:
         fixtures.raw(video)
     for video in plan.videos:
-        for codec in PION_CODECS:
+        for codec in CODECS_PION_SENDS:
             fixtures.encoded(video, codec)
 
 
-def _references(cases: Sequence[Case]) -> dict[str, float]:
-    """Ffmpeg's decode time a frame of each file Pion sends in the cases."""
+def _ffmpeg_decode_ms(cases: Sequence[Case]) -> dict[str, float]:
     references: dict[str, float] = {}
     for case in cases:
         if case.kind == 'video_receive' and case.name not in references:
@@ -471,10 +444,10 @@ async def run(options: Options) -> MediaResults:
     """
     plan = QUICK if options.quick else FULL
     prepare(plan)
-    cases = _cases(options, plan)
-    references = _references(cases)
+    cases = _selected_cases(options, plan)
+    references = _ffmpeg_decode_ms(cases)
 
-    results: dict[str, Results] = {library: {'video': {}, 'audio': {}} for library in _measured(options)}
+    results: dict[str, Results] = {library: {'video': {}, 'audio': {}} for library in _libraries_under_test(options)}
     shuffled = cases * options.repeat
     random.shuffle(shuffled)
     for case in shuffled:
@@ -559,16 +532,15 @@ def _lag_cell(runs: list[AudioRun]) -> str:
     return markdown.number(_median_of(run['lag_p95_ms'] for run in runs))
 
 
-def _columns(codec: str) -> list[Column[VideoRun]]:
-    """The columns of a video kind: its codec's implementation, the frame rate and the bitrate."""
+def _codec_columns(codec: str) -> list[Column[VideoRun]]:
     return [Column(codec, _implementation), Column('fps', _fps_cell), Column('kbps', _kbps_cell)]
 
 
 VIDEO_COLUMNS: dict[str, list[Column[VideoRun]]] = {
-    'video_receive': [*_columns('decoder'), Column('CPU/frame (ms)', _cpu_cell)],
-    'video_send': [*_columns('encoder'), Column('CPU/frame (ms)', _cpu_cell)],
+    'video_receive': [*_codec_columns('decoder'), Column('CPU/frame (ms)', _cpu_cell)],
+    'video_send': [*_codec_columns('encoder'), Column('CPU/frame (ms)', _cpu_cell)],
     'video_call': [
-        *_columns('decoder'),
+        *_codec_columns('decoder'),
         Column('latency p50 / p95 (ms)', _latency),
         Column('receiver / sender CPU/frame (ms)', _cpus),
     ],
@@ -588,7 +560,6 @@ def _table(
     compare: Callable[[list[Run]], float],
     reference: dict[str, float] | None = None,
 ) -> list[str]:
-    """A row a case, its reference if any, the columns of each library, then each compared to the baseline's."""
     names = list(by_library)
     others = [name for name in names if name != BASELINE]
     cases = [case for case in order if any(case in runs for runs in by_library.values())]
@@ -597,22 +568,20 @@ def _table(
     for case in cases:
         runs = {name: _succeeded(by_library[name].get(case, [])) for name in names}
         cells = [column.render(runs[name]) for name in names for column in columns]
-        rows.append([case, *_reference(reference, case), *cells, *_compared(runs, others, compare)])
+        rows.append([case, *_reference_cell(reference, case), *cells, *_vs_baseline(runs, others, compare)])
 
     header = [f'{name} {column.title}' for name in names for column in columns]
     compared_header = [f'{name}, % of {BASELINE}' for name in others]
-    return markdown.table(['Case', *_reference(reference), *header, *compared_header], rows)
+    return markdown.table(['Case', *_reference_cell(reference), *header, *compared_header], rows)
 
 
-def _compared(runs: dict[str, list[Run]], others: list[str], compare: Callable[[list[Run]], float]) -> list[str]:
-    """The other libraries' cells compared to the baseline's, a dash for one without runs."""
+def _vs_baseline(runs: dict[str, list[Run]], others: list[str], compare: Callable[[list[Run]], float]) -> list[str]:
     baseline_runs = runs.get(BASELINE, [])
     baseline = compare(baseline_runs) if len(baseline_runs) != 0 else float('nan')
     return [markdown.percent_of(compare(runs[name]), baseline) if len(runs[name]) != 0 else '-' for name in others]
 
 
-def _reference(reference: dict[str, float] | None, case: str | None = None) -> list[str]:
-    """The reference column's cell of a case, or its title without a case; nothing without a reference."""
+def _reference_cell(reference: dict[str, float] | None, case: str | None = None) -> list[str]:
     if reference is None:
         return []
     return ['ffmpeg CPU/frame (ms)' if case is None else markdown.number(reference.get(case))]
@@ -698,10 +667,9 @@ def render(data: MediaResults, libraries: dict[str, Hello]) -> list[str]:
     return lines
 
 
-def _values(
+def _metric_by_case(
     by_library: dict[str, dict[str, list[Run | None]]], order: list[str], metric: Callable[[list[Run]], float]
 ) -> dict[str, dict[str, float]]:
-    """The metric of the runs of each case and library that has any."""
     values: dict[str, dict[str, float]] = {}
     for case in order:
         for name, cases in by_library.items():
@@ -714,20 +682,19 @@ def _values(
 def _video_values(
     data: MediaResults, kind: str, metric: Callable[[list[VideoRun]], float]
 ) -> dict[str, dict[str, float]]:
-    return _values(_video_runs(data, kind), data['order'], metric)
+    return _metric_by_case(_video_runs(data, kind), data['order'], metric)
 
 
 def _audio_values(data: MediaResults) -> dict[str, dict[str, float]]:
     values: dict[str, dict[str, float]] = {}
     for kind, verb in (('audio_receive', 'receive'), ('audio_send', 'send')):
-        for case, value in _values(_audio_runs(data, kind), data['order'], _audio_cpu).items():
+        for case, value in _metric_by_case(_audio_runs(data, kind), data['order'], _audio_cpu).items():
             values[f'{verb}, {case}'] = value
     return values
 
 
-def _videos(kind: str) -> dict[str, Video]:
-    """The video of each case of a kind in either plan, by case name: a send's bitrate is its cap."""
-    codecs = {codec for library_codecs in CODECS[kind].values() for codec in library_codecs}
+def _videos_by_case(kind: str) -> dict[str, Video]:
+    codecs = {codec for library_codecs in CODECS_MEASURED[kind].values() for codec in library_codecs}
     videos: dict[str, Video] = {}
     for plan in (QUICK, FULL):
         for video in plan.call_videos if kind == 'video_call' else plan.videos:
@@ -737,11 +704,10 @@ def _videos(kind: str) -> dict[str, Video]:
     return videos
 
 
-def _of_target(
+def _share_of_target(
     data: MediaResults, kind: str, *, metric: Callable[[list[VideoRun]], float], target: Callable[[Video], float]
 ) -> dict[str, dict[str, float]]:
-    """A metric of each case over its target, like the fps sent over the source's."""
-    videos = _videos(kind)
+    videos = _videos_by_case(kind)
     ratios: dict[str, dict[str, float]] = {}
     for case, by_library in _video_values(data, kind, metric).items():
         if case in videos:
@@ -774,12 +740,12 @@ def figures(data: MediaResults) -> list[Figure]:
             details=(
                 Detail(
                     'fps / source',
-                    _of_target(data, 'video_send', metric=_fps, target=lambda video: video.fps),
+                    _share_of_target(data, 'video_send', metric=_fps, target=lambda video: video.fps),
                     of_target=True,
                 ),
                 Detail(
                     'kbps / cap',
-                    _of_target(data, 'video_send', metric=_kbps, target=lambda video: video.bitrate / 1000),
+                    _share_of_target(data, 'video_send', metric=_kbps, target=lambda video: video.bitrate / 1000),
                     of_target=True,
                 ),
             ),

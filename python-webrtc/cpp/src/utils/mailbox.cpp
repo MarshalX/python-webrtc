@@ -7,7 +7,9 @@
 
 #include "mailbox.h"
 
+#include "../exceptions.h"
 #include "dispatcher.h"
+#include "fork.h"
 #include "gil.h"
 #include "libwebrtc_thread.h"
 #include "parking.h"
@@ -36,7 +38,7 @@ namespace python_webrtc {
     }
 
 #ifdef _WIN32
-    // no loop on Windows can watch an fd, so its mailboxes have none
+    // cpython: no event loop on Windows can watch an fd
     std::optional<Mailbox::WakeEnds> OpenWake() {
       return std::nullopt;
     }
@@ -48,7 +50,7 @@ namespace python_webrtc {
     void CloseWake(const Mailbox::WakeEnds & /*ends*/) {}
 #else
 #ifdef __linux__
-    // an eventfd adds up wakes in an 8-byte count
+    // os: an eventfd adds up wakes in an 8-byte count
     using WakeUnit = uint64_t;
 
     std::optional<Mailbox::WakeEnds> OpenWake() {
@@ -87,7 +89,7 @@ namespace python_webrtc {
     }
 #endif
 
-    // EAGAIN: a full channel wakes the loop already
+    // os: a full channel (EAGAIN) wakes the loop already
     void WriteWake(int channel) {
       const WakeUnit unit = 1;
       while (::write(channel, &unit, sizeof(unit)) < 0 && errno == EINTR) {
@@ -125,17 +127,18 @@ namespace python_webrtc {
 
   void Mailbox::Post(Record record) {
     CheckNativeThreadDetached("Mailbox::Post");
-    Parking::At("mailbox.post");
-    const bool direct = !Parking::Holds("dispatcher.wake");
+    Parking::StopHereIfHeld("mailbox.post");
+    const bool direct = !Parking::IsHeld("dispatcher.wake");
 
     bool wake = false;
     {
       const std::scoped_lock lock(_mutex);
       if (_closed) {
+        // race: a dropped record is released on return, outside the lock
         _dropped++;
       } else {
-        wake = !_awake;
-        _awake = true;
+        wake = !_loopIsDraining;
+        _loopIsDraining = true;
         _records.push_back(std::move(record));
         const WakeEnds *ends = wake && direct ? WakeLocked() : nullptr;
         if (ends != nullptr) {
@@ -145,7 +148,6 @@ namespace python_webrtc {
       }
     }
 
-    // a dropped record is released here, outside the lock
     if (wake) {
       Dispatcher::Wake(_id);
     }
@@ -194,20 +196,20 @@ namespace python_webrtc {
     Post(Record{.token = key});
   }
 
+  std::optional<Record> Mailbox::TakeRecord() {
+    const std::scoped_lock lock(_mutex);
+    if (_records.empty()) {
+      _loopIsDraining = false;
+      return std::nullopt;
+    }
+    std::optional<Record> record(std::move(_records.front()));
+    _records.pop_front();
+    return record;
+  }
+
   pybind11::object Mailbox::Take() {
-    while (true) {
-      Record record;
-      {
-        const std::scoped_lock lock(_mutex);
-        if (_records.empty()) {
-          // the loop drains until a take finds nothing, so the next post wakes it
-          _awake = false;
-          return pybind11::none();
-        }
-        record = std::move(_records.front());
-        _records.pop_front();
-      }
-      // converted outside the lock
+    while (auto taken = TakeRecord()) {
+      Record &record = *taken;
       pybind11::object args = pybind11::none();
       if (record.args) {
         bool converted = false;
@@ -215,11 +217,10 @@ namespace python_webrtc {
           args = record.args();
           converted = true;
         });
-        if (!converted && record.name != nullptr) {
+        if (!converted && record.IsEvent()) {
           continue;
         }
         if (!converted) {
-          // its caller waits for an outcome
           record.failed = true;
           const RTCCallbackException error(webrtc::RTCErrorType::INTERNAL_ERROR,
                                            "The result of the operation couldn't be converted");
@@ -227,21 +228,21 @@ namespace python_webrtc {
         }
       }
       const pybind11::object name =
-          record.name != nullptr ? pybind11::object(pybind11::str(record.name)) : pybind11::object(pybind11::none());
+          record.IsEvent() ? pybind11::object(pybind11::str(record.name)) : pybind11::object(pybind11::none());
       return pybind11::make_tuple(name, record.token, record.failed, args);
     }
+    return pybind11::none();
   }
 
   void Mailbox::Close() {
-    std::deque<Record> dropped;
+    std::deque<Record> releasedAfterUnlock;
     {
       const std::scoped_lock lock(_mutex);
       _closed = true;
-      dropped.swap(_records);
-      _dropped += dropped.size();
+      releasedAfterUnlock.swap(_records);
+      _dropped += releasedAfterUnlock.size();
       CloseWakeLocked();
     }
-    // dropped here, outside the lock
   }
 
   bool Mailbox::Closed() const {
@@ -272,90 +273,6 @@ namespace python_webrtc {
         .def_property_readonly("dropped", &Mailbox::Dropped)
         .def("postMarker", &Mailbox::PostMarker, nogil(), pybind11::arg("key"))
         .def("__len__", &Mailbox::Size);
-    Binding::Init(m);
-  }
-
-  bool Binding::Bind(std::shared_ptr<Mailbox> mailbox) {
-    if (!mailbox) {
-      return false;
-    }
-    const std::scoped_lock lock(_mutex);
-    if (_mailbox && !_mailbox->Closed()) {
-      return false;
-    }
-    _mailbox = std::move(mailbox);
-    return true;
-  }
-
-  void Binding::Inherit(const Binding &parent) {
-    (void)Bind(parent.mailbox());
-  }
-
-  std::optional<uint64_t> Binding::Unbind() {
-    std::shared_ptr<Mailbox> unbound;
-    {
-      const std::scoped_lock lock(_mutex);
-      unbound.swap(_mailbox);
-    }
-    return unbound ? std::optional(unbound->Id()) : std::nullopt;
-  }
-
-  bool Binding::IsBound() const {
-    const std::scoped_lock lock(_mutex);
-    return _mailbox && !_mailbox->Closed();
-  }
-
-  bool Binding::IsOrphaned() const {
-    const std::scoped_lock lock(_mutex);
-    return _mailbox && _mailbox->Closed();
-  }
-
-  void Binding::Post(Record record) const {
-    if (auto bound = mailbox()) {
-      bound->Post(std::move(record));
-    }
-  }
-
-  std::shared_ptr<Mailbox> Binding::mailbox() const {
-    const std::scoped_lock lock(_mutex);
-    return _mailbox;
-  }
-
-  std::optional<uint64_t> Binding::MailboxId() const {
-    auto bound = mailbox();
-    if (!bound || bound->Closed()) {
-      return std::nullopt;
-    }
-    return bound->Id();
-  }
-
-  void Binding::Init(pybind11::module &m) {
-    pybind11::class_<Binding, std::shared_ptr<Binding>>(m, "Binding");
-  }
-
-  Completion::Completion(std::shared_ptr<Mailbox> mailbox, uint64_t token)
-      : _mailbox(std::move(mailbox)), _token(token) {}
-
-  Completion::~Completion() {
-    if (_mailbox) {
-      Fail(RTCCallbackException(webrtc::RTCErrorType::INVALID_STATE, "The operation was abandoned"));
-    }
-  }
-
-  Completion::Completion(Completion &&other) noexcept : _mailbox(std::move(other._mailbox)), _token(other._token) {
-    other._mailbox = nullptr;
-  }
-
-  void Completion::Fail(RTCCallbackException error) {
-    Settle(true, [error = std::move(error)]() { return pybind11::make_tuple(error.ToPython()); });
-  }
-
-  void Completion::Settle(bool failed, std::function<pybind11::tuple()> args) {
-    std::shared_ptr<Mailbox> settled;
-    settled.swap(_mailbox);
-    if (settled) {
-      settled->Post(Record{.token = _token, .failed = failed, .args = std::move(args)});
-    }
   }
 
 } // namespace python_webrtc

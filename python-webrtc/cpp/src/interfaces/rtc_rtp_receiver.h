@@ -18,14 +18,15 @@
 
 #include <api/rtp_receiver_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include "../exceptions.h"
 #include "../media/frame_transformer_bridge.h"
 #include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "media_stream_track.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 #include "rtc_dtls_transport.h"
 
 namespace python_webrtc {
@@ -36,9 +37,12 @@ namespace python_webrtc {
   public:
     static constexpr const char *kName = "RTCRtpReceiver";
 
-    // (is a synchronization source, source, timestamp in ms since the Unix epoch, RTP timestamp,
-    // audio level in -dBov)
-    using Source = std::tuple<bool, uint32_t, double, uint32_t, std::optional<int>>;
+    using IsSynchronizationSource = bool;
+    using SourceId = uint32_t;
+    using UnixTimestampMs = double;
+    using RtpTimestamp = uint32_t;
+    using AudioLevelInMinusDbov = std::optional<int>;
+    using Source = std::tuple<IsSynchronizationSource, SourceId, UnixTimestampMs, RtpTimestamp, AudioLevelInMinusDbov>;
 
     explicit RTCRtpReceiver(std::shared_ptr<PeerConnectionFactory> factory,
                             webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver);
@@ -54,12 +58,11 @@ namespace python_webrtc {
 
     webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver() { return _receiver; }
 
-    // RtpReceiverObserverInterface: media arrived, which unmutes the track
-    void OnFirstPacketReceived(webrtc::MediaType mediaType) override;
+    void OnFirstPacketReceived(webrtc::MediaType mediaType) override RTC_RUN_ON(_factory->signalingThread());
 
-    void OnFirstPacketReceivedAfterReceptiveChange(webrtc::MediaType mediaType) override;
+    void OnFirstPacketReceivedAfterReceptiveChange(webrtc::MediaType mediaType) override
+        RTC_RUN_ON(_factory->signalingThread());
 
-    // the connection of the receiver, which knows what was negotiated for it; set by the connection
     void SetConnection(std::weak_ptr<RTCPeerConnection> connection);
 
     std::shared_ptr<MediaStreamTrack> GetTrack();
@@ -68,14 +71,13 @@ namespace python_webrtc {
 
     webrtc::RtpParameters GetParameters();
 
-    // milliseconds of media the receiver buffers, null for the default
-    std::optional<double> GetJitterBufferTarget();
+    std::optional<double> GetJitterBufferTargetMs();
 
-    void SetJitterBufferTarget(std::optional<double> target);
+    void SetJitterBufferTargetMs(std::optional<double> targetMs);
 
     void GetStats(std::shared_ptr<Mailbox> mailbox, uint64_t token);
 
-    // the sources of the packets of the last 10 seconds, the most recent first
+    // libwebrtc: the sources of the last 10 seconds, the most recent first
     std::vector<Source> GetSources();
 
     static std::optional<webrtc::RtpCapabilities> GetCapabilities(const std::string &kind);
@@ -93,14 +95,13 @@ namespace python_webrtc {
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::RtpReceiverInterface> _receiver;
-    // a receiver has the same (remote) track for its whole life
+    // spec: a receiver has the same track for its whole life
     const std::shared_ptr<MediaStreamTrack> _track;
 
     std::mutex _mutex;
-    std::weak_ptr<RTCPeerConnection> _connection;
-    // the receiver owns the wrapper of its current transport
-    std::shared_ptr<RTCDtlsTransport> _transport;
-    std::optional<double> _jitterBufferTarget;
+    std::weak_ptr<RTCPeerConnection> _connection RTC_GUARDED_BY(_mutex);
+    std::shared_ptr<RTCDtlsTransport> _transport RTC_GUARDED_BY(_mutex);
+    std::optional<double> _jitterBufferTargetMs RTC_GUARDED_BY(_mutex);
     TransformSlot _transform;
   };
 

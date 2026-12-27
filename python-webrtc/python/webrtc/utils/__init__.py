@@ -5,4 +5,4 @@
 #  that can be found in the LICENSE.md file in the root of the project.
 #
 
-"""Internals shared by the modules of the package."""
+"""Stateless building blocks: WebIDL names, strings and dictionaries, the aliases of modules, and the end of tasks."""

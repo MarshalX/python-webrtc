@@ -4,7 +4,7 @@ Tools for unattended bug hunts and for hangs. macOS and Linux; not Windows.
 
 | Tool | What it does |
 | --- | --- |
-| `hunt.py` | Runs the jobs one at a time until a deadline, and keeps the evidence of every failure |
+| `hunt/` | Runs the jobs one at a time until a deadline, and keeps the evidence of every failure |
 | `stacks.py` | Native stacks of a process and its children, and optionally its Python stacks |
 | `triage.py` | Classifies a run and gives its signature; also prints the signature of a saved bundle |
 | `synthetic.py` | Fake failures for `hunt --self-test`, without the library |
@@ -59,7 +59,7 @@ stuck seed waits for `make stacks` or a debugger instead of exiting.
 
 ### Jobs
 
-A job is a row of `JOBS` in `hunt.py`: its command, weight, and limits. `build` runs it in a build of
+A job is a row of `JOBS` in `hunt/jobs.py`: its command, weight, and limits. `build` runs it in a build of
 `.github/scripts/sanitizers-macos.sh --exec` (ASan, TSan, or the free-threaded one of `make ft`), `ecores` on the
 efficiency cores (`taskpolicy -b`), which widens race windows. Both are macOS only; on Linux the other jobs run.
 Efficiency cores reproduce races, they aren't a gate: the hunt turns pytest's timeouts off there.
@@ -67,7 +67,7 @@ Efficiency cores reproduce races, they aren't a gate: the hunt turns pytest's ti
 ## Coverage
 
 ```sh
-make coverage                         # the suite once, then the report; O='tests/test_stats.py' or O='-k stats'
+make coverage                         # the suite once, then the report; O='tests/rtc_peer_connection/test_stats.py' or O='-k stats'
 make coverage-report                  # everything collected so far: the suite, make asan and the hunt
 ```
 

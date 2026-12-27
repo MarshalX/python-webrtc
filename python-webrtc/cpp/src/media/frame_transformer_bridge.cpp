@@ -34,15 +34,15 @@ namespace python_webrtc {
   }
 
   FrameTransformerBridge::~FrameTransformerBridge() {
-    // on a libwebrtc thread: a transform whose last reference it holds dies on the Dispatcher
+    // race: on a libwebrtc thread, where a transform whose last reference this is goes to the Dispatcher to die
     _transform.reset();
     _counter.alive--;
   }
 
   void FrameTransformerBridge::SetTransform(std::shared_ptr<RtpTransform> transform) {
+    // race: declared before the lock, so that it is released out of it
     std::shared_ptr<RtpTransform> previous;
     const std::scoped_lock lock(_mutex);
-    // released out of the lock
     previous = std::exchange(_transform, std::move(transform));
   }
 
@@ -61,10 +61,10 @@ namespace python_webrtc {
   }
 
   void FrameTransformerBridge::Output(std::unique_ptr<webrtc::TransformableFrameInterface> frame) {
-    // called under the lock, as callbacks only post to a queue: none is called once unregistered (queue may be gone)
+    // race: called under the lock, so that none is called once unregistered, when the queue it posts to may be gone
     const std::scoped_lock lock(_mutex);
-    auto it = _sinkCallbacks.find(frame->GetSsrc());
-    const auto &callback = it != _sinkCallbacks.end() ? it->second : _callback;
+    auto it = _callbackBySsrc.find(frame->GetSsrc());
+    const auto &callback = it != _callbackBySsrc.end() ? it->second : _callback;
     if (callback) {
       callback->OnTransformedFrame(std::move(frame));
     }
@@ -79,7 +79,7 @@ namespace python_webrtc {
   void FrameTransformerBridge::RegisterTransformedFrameSinkCallback(
       webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback, uint32_t ssrc) {
     const std::scoped_lock lock(_mutex);
-    _sinkCallbacks[ssrc] = std::move(callback);
+    _callbackBySsrc[ssrc] = std::move(callback);
   }
 
   void FrameTransformerBridge::UnregisterTransformedFrameCallback() {
@@ -91,10 +91,10 @@ namespace python_webrtc {
   void FrameTransformerBridge::UnregisterTransformedFrameSinkCallback(uint32_t ssrc) {
     webrtc::scoped_refptr<webrtc::TransformedFrameCallback> previous;
     const std::scoped_lock lock(_mutex);
-    auto it = _sinkCallbacks.find(ssrc);
-    if (it != _sinkCallbacks.end()) {
+    auto it = _callbackBySsrc.find(ssrc);
+    if (it != _callbackBySsrc.end()) {
       previous = std::move(it->second);
-      _sinkCallbacks.erase(it);
+      _callbackBySsrc.erase(it);
     }
   }
 
@@ -103,12 +103,12 @@ namespace python_webrtc {
     return _transform;
   }
 
-  std::shared_ptr<RtpTransform>
+  TransformSlot::ReplacedTransform
   TransformSlot::Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
                      const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install) {
     const std::scoped_lock setLock(_setMutex);
-    if (transform && transform == Get()) {
-      // browsers allow setting the same transform again
+    const bool alreadySet = transform && transform == Get();
+    if (alreadySet) {
       return nullptr;
     }
     if (transform && !transform->TakeOwnership()) {
@@ -136,7 +136,7 @@ namespace python_webrtc {
     if (previous) {
       previous->Disassociate();
     }
-    // installed after the transform is set, as frames may come right away
+    // race: installed after the transform is set, as frames may come right away
     if (installing) {
       install(bridge);
     }

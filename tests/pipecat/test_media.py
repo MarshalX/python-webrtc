@@ -21,27 +21,24 @@ import pytest
 from pipecat.frames.frames import InputAudioRawFrame, OutputImageRawFrame
 
 import webrtc
-from tests.helpers import QUIET_PERIOD, reader_of, wait_until
-from tests.pipecat._audio import SILENCE, dominant_frequency, sine
-from tests.timing import seconds
-from webrtc.pipecat._media import (  # ruff: ignore[import-private-name]
-    _SILENCE_SLACK_SECS,
-    AudioPacer,
-    AudioReader,
-    VideoWriter,
-    video_image,
-)
+from tests.helpers.media import reader_of
+from tests.helpers.timing import seconds
+from tests.helpers.waiting import QUIET_PERIOD, wait_until
+from tests.pipecat._audio import MIN_AUDIBLE_AMPLITUDE, dominant_frequency, sine
+from webrtc.pipecat._audio import SILENCE_SLACK_SECS, AudioPacer, AudioReader  # ruff: ignore[import-private-name]
+from webrtc.pipecat._tracks import read_track  # ruff: ignore[import-private-name]
+from webrtc.pipecat._video import VideoWriter, video_image  # ruff: ignore[import-private-name]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 RATE = 16000
 FRAME_BYTES = RATE // 50 * 2
-#: the rate the engine delivers a microphone at
-TRACK_RATE = 48000
+ENGINE_MICROPHONE_RATE = 48000
 SIZE = (64, 48)
 FRAME_SECS = 0.01
 STALL_SECS = 0.3
+READER_START_SECS = QUIET_PERIOD
 
 
 class Received:
@@ -66,7 +63,7 @@ class Received:
             self.chunks += 1
 
     def loud(self, start: int = 0) -> int:
-        return sum(abs(sample) > SILENCE for sample in self.samples[start:])
+        return sum(abs(sample) > MIN_AUDIBLE_AMPLITUDE for sample in self.samples[start:])
 
     async def stop(self) -> None:
         _ = self._task.cancel()
@@ -91,7 +88,7 @@ def tone(duration: float) -> bytes:
 
 
 def loud_samples(audio: bytes) -> int:
-    return sum(abs(sample) > SILENCE for sample in array.array('h', audio))
+    return sum(abs(sample) > MIN_AUDIBLE_AMPLITUDE for sample in array.array('h', audio))
 
 
 @pytest.mark.asyncio
@@ -168,14 +165,14 @@ async def write_stereo_tone(generator: webrtc.MediaStreamTrackGenerator, stop: a
     writer = generator.writable.get_writer()
     written = 0
     while not stop.is_set():
-        mono = array.array('h', sine(440, TRACK_RATE, first=written, count=480))
+        mono = array.array('h', sine(440, ENGINE_MICROPHONE_RATE, first=written, count=480))
         stereo = array.array('h', [sample for sample in mono for _ in range(2)])
         init = webrtc.AudioDataInit(
             format='s16',
-            sample_rate=TRACK_RATE,
+            sample_rate=ENGINE_MICROPHONE_RATE,
             number_of_frames=480,
             number_of_channels=2,
-            timestamp=written * 1_000_000 // TRACK_RATE,
+            timestamp=written * 1_000_000 // ENGINE_MICROPHONE_RATE,
             data=stereo.tobytes(),
         )
         await writer.write(webrtc.AudioData(init))
@@ -212,14 +209,14 @@ async def test_the_reader_makes_20_ms_frames_at_its_rate() -> None:
 
 def stereo_chunk(first: int) -> webrtc.AudioData:
     """10 ms of a 440 Hz stereo tone at the track's rate, from the sample at the index ``first``."""
-    mono = array.array('h', sine(440, TRACK_RATE, first=first, count=480))
+    mono = array.array('h', sine(440, ENGINE_MICROPHONE_RATE, first=first, count=480))
     stereo = array.array('h', [sample for sample in mono for _ in range(2)])
     init = webrtc.AudioDataInit(
         format='s16',
-        sample_rate=TRACK_RATE,
+        sample_rate=ENGINE_MICROPHONE_RATE,
         number_of_frames=480,
         number_of_channels=2,
-        timestamp=first * 1_000_000 // TRACK_RATE,
+        timestamp=first * 1_000_000 // ENGINE_MICROPHONE_RATE,
         data=stereo.tobytes(),
     )
     return webrtc.AudioData(init)
@@ -262,14 +259,12 @@ async def test_the_reader_pushes_a_frame_with_its_second_chunk() -> None:
 
     reading = asyncio.ensure_future(AudioReader(RATE, 1).read(generator, push))
     try:
-        # the processor reads chunks from the first one written after it starts
-        await asyncio.sleep(QUIET_PERIOD)
+        await asyncio.sleep(READER_START_SECS)
         for frame in range(3):
             await writer.write(stereo_chunk(960 * frame))
             await asyncio.sleep(QUIET_PERIOD)
             assert len(frames) == frame
 
-            # a resampler holding audio back would push it with a later chunk
             await writer.write(stereo_chunk(960 * frame + 480))
             await wait_until(lambda frame=frame: len(frames) == frame + 1, 'the frame')
             assert len(frames[-1].audio) == FRAME_BYTES
@@ -277,6 +272,35 @@ async def test_the_reader_pushes_a_frame_with_its_second_chunk() -> None:
         writer.release_lock()
         generator.stop()
         await asyncio.wait_for(reading, seconds(5))
+
+
+@pytest.mark.asyncio
+async def test_a_track_queues_nothing_once_its_reading_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    create_processor = webrtc.MediaStreamTrackProcessor
+    processors: list[webrtc.MediaStreamTrackProcessor] = []
+
+    def create_and_keep(init: webrtc.MediaStreamTrackProcessorInit) -> webrtc.MediaStreamTrackProcessor:
+        processors.append(create_processor(init))
+        return processors[-1]
+
+    async def handle(_media: webrtc.AudioData | webrtc.VideoFrame) -> None: ...
+
+    monkeypatch.setattr(webrtc, 'MediaStreamTrackProcessor', create_and_keep)
+    generator = webrtc.MediaStreamTrackGenerator('audio')
+    writer = generator.writable.get_writer()
+    reading = asyncio.ensure_future(read_track(generator, handle))
+    await wait_until(lambda: len(processors) == 1, 'the reading')
+    try:
+        _ = reading.cancel()
+        _ = await asyncio.gather(reading, return_exceptions=True)
+        await writer.write(stereo_chunk(0))
+
+        [processor] = processors
+        read_later = await asyncio.wait_for(processor.readable.get_reader().read(), seconds(5))
+        assert read_later.done
+    finally:
+        writer.release_lock()
+        generator.stop()
 
 
 @pytest.mark.asyncio
@@ -302,10 +326,10 @@ async def test_written_images_come_out_as_rgb(image_format: str, pixel: bytes) -
     assert all(abs(got - want) <= 2 for got, want in zip(image.pixels[:3], pixel[:3]))
 
 
-#: an image of 4x2 pixels, black but its top-left one, which is red
 MARKED_SIZE = (4, 2)
-RED = bytes([255, 0, 0, 255])
-MARKED = RED + bytes(4 * (MARKED_SIZE[0] * MARKED_SIZE[1] - 1))
+RED_PIXEL = bytes([255, 0, 0, 255])
+BLACK_PIXEL = bytes(4)
+RED_AT_TOP_LEFT = RED_PIXEL + BLACK_PIXEL * (MARKED_SIZE[0] * MARKED_SIZE[1] - 1)
 
 
 @dataclass(frozen=True)
@@ -335,13 +359,13 @@ async def test_images_are_turned_as_their_frames_are_shown(turn: Turn) -> None: 
     init = webrtc.VideoFrameBufferInit(
         format='RGBX', coded_width=width, coded_height=height, timestamp=0, rotation=turn.rotation, flip=turn.flip
     )
-    with webrtc.VideoFrame(MARKED, init) as frame:
+    with webrtc.VideoFrame(RED_AT_TOP_LEFT, init) as frame:
         image = video_image(frame)
 
     assert image.size == turn.size
     x, y = turn.red_at
     red = (y * turn.size[0] + x) * 3
-    assert image.pixels[red : red + 3] == RED[:3]
+    assert image.pixels[red : red + 3] == RED_PIXEL[:3]
     assert image.pixels.count(255) == 1
 
 
@@ -353,23 +377,22 @@ async def test_a_stalled_loop_skips_the_silence_it_lost() -> None:
         start = loop.time()
         samples = pacer._samples_sent
 
-        # a handler blocking the loop
-        loop.call_soon(time.sleep, STALL_SECS)
+        blocking_handler = time.sleep
+        loop.call_soon(blocking_handler, STALL_SECS)
         await asyncio.sleep(STALL_SECS + 0.2)
 
         elapsed = loop.time() - start
         sent = (pacer._samples_sent - samples) / RATE
-        # silence catches up only on late wakes, not on a stall
-        assert sent < elapsed - STALL_SECS + _SILENCE_SLACK_SECS + 3 * FRAME_SECS
+        caught_up_for_late_wakes = SILENCE_SLACK_SECS
+        assert sent < elapsed - STALL_SECS + caught_up_for_late_wakes + 3 * FRAME_SECS
 
 
 @pytest.mark.asyncio
 async def test_silence_keeps_real_time_with_a_coarse_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Windows' 15.6 ms timer ticks make a 10 ms wait often end a tick late
-    tick = 1 / 64
+    windows_timer_tick = 1 / 64
     loop = asyncio.get_running_loop()
     clock = loop.time
-    monkeypatch.setattr(loop, 'time', lambda: math.floor(clock() / tick) * tick)
+    monkeypatch.setattr(loop, 'time', lambda: math.floor(clock() / windows_timer_tick) * windows_timer_tick)
     async with pacing() as (pacer, _received):
         await asyncio.sleep(0.1)
         start = time.monotonic()
@@ -397,8 +420,8 @@ async def test_a_stalled_loop_catches_up_on_the_audio_waiting() -> None:
         audio = tone(1)
         elapsed = await write_through_a_stall(pacer, audio)
 
-        # a write without the catching up would take the stall longer
-        assert elapsed < 1 + STALL_SECS / 2
+        without_catching_up = 1 + STALL_SECS
+        assert elapsed < without_catching_up - STALL_SECS / 2
         await wait_until(lambda: received.loud() == loud_samples(audio), 'all of the audio')
 
 
@@ -416,38 +439,37 @@ async def test_an_interruption_stops_the_catching_up() -> None:
         loop.call_later(0.2, stall_then_interrupt)
         assert await pacer.write(audio, 1)
 
-        # late by the stall, and none of it dropped
-        assert loop.time() - start > 1 + STALL_SECS - 2 * FRAME_SECS
+        late_by_the_stall = 1 + STALL_SECS
+        assert loop.time() - start > late_by_the_stall - 2 * FRAME_SECS
         await wait_until(lambda: received.loud() == loud_samples(audio), 'all of the audio')
 
 
 @pytest.mark.asyncio
 async def test_catching_up_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     bound = 0.1
-    monkeypatch.setattr('webrtc.pipecat._media._MAX_CATCH_UP_SECS', bound)
+    monkeypatch.setattr('webrtc.pipecat._audio._MAX_CATCH_UP_SECS', bound)
     async with pacing() as (pacer, received):
         audio = tone(1)
         elapsed = await write_through_a_stall(pacer, audio)
 
-        # the stall beyond the bound is late, and none of it dropped
-        assert elapsed > 1 + STALL_SECS - bound - 2 * FRAME_SECS
+        late_by_the_stall_beyond_the_bound = 1 + STALL_SECS - bound
+        assert elapsed > late_by_the_stall_beyond_the_bound - 2 * FRAME_SECS
         await wait_until(lambda: received.loud() == loud_samples(audio), 'all of the audio')
 
 
 @pytest.mark.asyncio
 async def test_a_write_during_silence_waits_for_its_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    # long frames, so sending at once would show
-    frame_ms = 200
-    monkeypatch.setattr('webrtc.pipecat._media.SENT_AUDIO_FRAME_MS', frame_ms)
+    long_frame_ms = 200
+    monkeypatch.setattr('webrtc.pipecat._audio.SENT_AUDIO_FRAME_MS', long_frame_ms)
     async with pacing() as (pacer, received):
         await wait_until(lambda: received.chunks > 0, 'the first silence')
         loop = asyncio.get_running_loop()
         start = loop.time()
 
-        assert await pacer.write(tone(frame_ms / 1000), 1)
+        assert await pacer.write(tone(long_frame_ms / 1000), 1)
 
         elapsed = loop.time() - start
-        assert frame_ms / 1000 / 2 < elapsed < seconds(frame_ms / 1000 * 1.5)
+        assert long_frame_ms / 1000 / 2 < elapsed < seconds(long_frame_ms / 1000 * 1.5)
         await wait_until(lambda: received.loud() > 0, 'the audio')
 
 
@@ -455,19 +477,19 @@ async def test_a_write_during_silence_waits_for_its_frame(monkeypatch: pytest.Mo
 async def test_a_write_within_a_frame_of_the_last_leaves_no_silence(monkeypatch: pytest.MonkeyPatch) -> None:
     frame_ms = 200
     frame_samples = RATE * frame_ms // 1000
-    monkeypatch.setattr('webrtc.pipecat._media.SENT_AUDIO_FRAME_MS', frame_ms)
+    monkeypatch.setattr('webrtc.pipecat._audio.SENT_AUDIO_FRAME_MS', frame_ms)
     async with pacing() as (pacer, received):
         await wait_until(lambda: received.chunks > 0, 'the first silence')
         start = len(received.samples)
 
         audio = tone(frame_ms / 1000)
         assert await pacer.write(audio, 1)
-        # a write returns as its frame starts, so the next one is due a frame later
-        await asyncio.sleep(0.5 * frame_ms / 1000)
+        before_the_next_frame_is_due = 0.5 * frame_ms / 1000
+        await asyncio.sleep(before_the_next_frame_is_due)
         assert await pacer.write(audio, 1)
 
         await wait_until(lambda: received.loud(start) == 2 * loud_samples(audio), 'both writes')
-        loud = [i for i, sample in enumerate(received.samples[start:]) if abs(sample) > SILENCE]
+        loud = [i for i, sample in enumerate(received.samples[start:]) if abs(sample) > MIN_AUDIBLE_AMPLITUDE]
         assert loud[-1] - loud[0] < frame_samples * 5 // 2
 
 

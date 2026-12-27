@@ -20,7 +20,7 @@ with atheris.instrument_imports():
     import webrtc
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 FORMATS = list(webrtc.AudioSampleFormat)
 EXPECTED = (TypeError, ValueError, BufferError, webrtc.NotSupportedError, webrtc.InvalidStateError)
@@ -53,8 +53,8 @@ def test_one_input(data: bytes) -> None:
     size = inp.small(1 << 14)
     if isinstance(frames, int) and isinstance(channels, int) and inp.flag():
         exact = frames * channels * sample_bytes(format)
-        # exactly enough samples, when it's not too many
-        if 0 <= exact < 1 << 16:
+        affordable = 0 <= exact < 1 << 16
+        if affordable:
             size = exact
     source = inp.buffer(size)
 

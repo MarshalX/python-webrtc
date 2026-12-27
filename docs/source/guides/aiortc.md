@@ -92,6 +92,11 @@ Not supported:
 
 Behaves differently:
 
+- **Event loops.** A connection belongs to the first event loop that uses it. From another loop, awaited calls,
+  `close()` included, and calls that add or replace a track or create a channel raise
+  {obj}`webrtc.InvalidStateError` and change nothing. Once that loop has closed, you can
+  still close the connection and stop or replace its tracks, but until `close()` it fires no events: make a new
+  connection for the next loop. See [Events](events.md).
 - **ICE gathering.** `setLocalDescription` waits for gathering at most 5 s, as aiortc does. A STUN server never
   answers through some network interfaces, such as a VPN's or a virtual machine's, and then both wait the full 5 s.
   ICE checks start while gathering runs, so the ICE state can be ahead of where aiortc would be. Every configured STUN
@@ -160,7 +165,7 @@ What catches code ported this way:
 
 - **Handlers get one event argument.** A handler written for aiortc, with no argument, raises `TypeError` that goes
   to the event loop's exception handler, so it looks like the event never fires. Register handlers from a running
-  event loop. See [Events](events.md).
+  event loop, always the same one: another raises {obj}`webrtc.InvalidStateError`. See [Events](events.md).
 - **`ice_connection_state` reaches `connected`.** aiortc reports `completed` instead.
 - **A peer's hang-up isn't seen at once.** `connection_state` becomes `disconnected` several seconds after the peer
   closes. Send a bye message through your signalling, or watch the DTLS transport's `statechange` for `closed`.
