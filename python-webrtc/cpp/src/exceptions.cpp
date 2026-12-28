@@ -30,7 +30,6 @@ namespace python_webrtc {
     if (error.error_detail() != webrtc::RTCErrorDetailType::NONE) {
       detail = pybind11::cast(error.error_detail());
     }
-    // the exception classes are defined in Python, to be subclassed and constructed like any Python exception
     return pybind11::module_::import("webrtc.exceptions")
         .attr("_from_native")(std::string(ToString(error.type())), std::string(error.message()),
                               pybind11::arg("detail") = detail, pybind11::arg("sctp_cause_code") = sctpCauseCode,
@@ -48,8 +47,7 @@ namespace python_webrtc {
 
     pybind11::register_exception<PythonWebRTCException>(m, "PythonWebRTCException", baseExc);
 
-    // registered last to be tried first; pybind11's translator type takes the pointer by value
-    // NOLINTNEXTLINE(performance-unnecessary-value-param)
+    // NOLINTNEXTLINE(performance-unnecessary-value-param): pybind11's type; it tries the last translator first
     pybind11::register_exception_translator([](std::exception_ptr error) {
       try {
         if (error) {

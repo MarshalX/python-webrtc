@@ -16,7 +16,7 @@ import inspect
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_origin
 
 from docutils import nodes
 from pygments.formatters import HtmlFormatter
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from sphinx.environment import BuildEnvironment
 
 sys.path.insert(0, str(Path(__file__).parents[2] / 'python-webrtc' / 'python'))
+sys.path.insert(0, str(Path(__file__).parents[1]))
 
 master_doc = 'index'
 
@@ -36,7 +37,6 @@ source_suffix = {
     '.md': 'markdown',
 }
 
-# -- Project information -----------------------------------------------------
 
 project = 'Python WebRTC'
 copyright = '2022-2026 Ilya (Marshal) 🦁'
@@ -44,7 +44,6 @@ author = 'Ilya (Marshal) 🦁'
 
 language = 'en'
 
-# -- General configuration ---------------------------------------------------
 
 extensions = [
     'sphinx.ext.autodoc',
@@ -57,6 +56,7 @@ extensions = [
     'sphinx_favicon',
     'myst_parser',
     'sphinx_llm.txt',
+    'moved_names',
 ]
 
 DOCSEARCH_APP_ID = os.environ.get('DOCSEARCH_APP_ID')
@@ -80,32 +80,26 @@ else:
         file=sys.stderr,
     )
 
-# Headings of the included Markdown files, and names exported both by the package and their modules.
-suppress_warnings = ['myst.header', 'ref.python']
+HEADINGS_OF_INCLUDED_MARKDOWN = 'myst.header'
+NAMES_EXPORTED_TWICE = 'ref.python'
+suppress_warnings = [HEADINGS_OF_INCLUDED_MARKDOWN, NAMES_EXPORTED_TWICE]
 
-# -- Pygments ---------------------------------------------------
 pygments_style = 'xcode'
 pygments_style_dark = 'monokai'
 
-# -- MyST-Parser ---------------------------------------------------
 myst_heading_anchors = 4
 myst_enable_extensions = ['colon_fence', 'alert', 'strikethrough', 'deflist', 'html_image', 'gfm_autolink']
 
-# -- Extlinks ---------------------------------------------------
 extlinks = {'mdn': ('https://developer.mozilla.org/en-US/docs/Web/API/%s', 'MDN: %s')}
-# PyPI renders its tab anchors, like #history, with JavaScript
-linkcheck_anchors_ignore_for_url = [r'https://pypi\.org/.*']
+PAGES_WITH_ANCHORS_RENDERED_BY_JAVASCRIPT = [r'https://pypi\.org/.*']
+linkcheck_anchors_ignore_for_url = PAGES_WITH_ANCHORS_RENDERED_BY_JAVASCRIPT
 
-# -- Intersphinx ---------------------------------------------------
 intersphinx_mapping = {
     'python': ('https://docs.python.org/3', None),
 }
-# the build must not fail or hang when an inventory is unreachable
 intersphinx_timeout = 10
 intersphinx_disabled_reftypes = ['*.std:doc']
 
-# -- Autodoc ---------------------------------------------------
-# the extension is mocked, so the docs build without libwebrtc
 autodoc_mock_imports = ['wrtc']
 autodoc_default_options = {'members': True}
 autodoc_member_order = 'bysource'
@@ -114,7 +108,6 @@ autodoc_typehints_description_target = 'documented_params'
 napoleon_use_rtype = False
 napoleon_custom_sections = [('Events', 'params_style')]
 
-# -- Options for HTML output -------------------------------------------------
 
 html_static_path = ['_static']
 html_extra_path = ['robots.txt']
@@ -202,20 +195,20 @@ html_theme_options = {
     },
 }
 
-# -- Sitemap ---------------------------------------------------
 sitemap_locales = [None]
 sitemap_url_scheme = '{link}'
 sitemap_excludes = ['llms-txt/', 'search/', 'genindex/']
 
-# -- llms.txt ---------------------------------------------------
-# a Markdown copy of every page, e.g. /quickstart.md, for agents
 llms_txt_override_source = 'llms-txt'
 llms_txt_suffix_mode = 'url-suffix'
 llms_txt_nested_enabled = False
 llms_txt_full_build = True
 LLMS_MARKDOWN_BUILDER = 'llms-markdown'
 
-# -- Favicons ---------------------------------------------------
+DEFAULT_PRIORITY = 500
+AFTER_NAPOLEON = DEFAULT_PRIORITY + 100
+BEFORE_OPENGRAPH = DEFAULT_PRIORITY - 100
+
 favicons = [
     {
         'rel': 'icon',
@@ -242,13 +235,11 @@ favicons = [
     },
 ]
 
-# -- Read The docs ---------------------------------------------------
 html_baseurl = os.environ.get('READTHEDOCS_CANONICAL_URL', 'https://wrtc.marshal.dev/')
 
 if os.environ.get('READTHEDOCS', '') == 'True':
     html_context = {'READTHEDOCS': True}
 
-# -- OpenGraph ---------------------------------------------------
 ogp_site_url = 'https://wrtc.marshal.dev/'
 ogp_image = 'https://wrtc.marshal.dev/_static/img/og-image.png'
 ogp_image_alt = 'Python WebRTC logo'
@@ -290,16 +281,14 @@ def _literal_names(node: ast.expr, aliases: dict[str, ast.expr]) -> list[str]:
     return names
 
 
-def _decorated_event_type(method: ast.FunctionDef) -> str | None:
-    """The ``X`` of a ``HandlerDecorator[X]`` return type, which an overload of ``on`` has."""
+def _type_argument_of_handler_decorator(method: ast.FunctionDef) -> str | None:
     returns = method.returns
     if not isinstance(returns, ast.Subscript) or ast.unparse(returns.value) != 'HandlerDecorator':
         return None
     return ast.unparse(returns.slice)
 
 
-def _event_types(cls: type) -> dict[str, str]:
-    """The event object of each event of a class, from the overloads of its ``on``."""
+def _event_types_from_overloads_of_on(cls: type) -> dict[str, str]:
     tree = ast.parse(inspect.getsource(sys.modules[cls.__module__]))
     aliases = {
         node.targets[0].id: node.value
@@ -312,7 +301,7 @@ def _event_types(cls: type) -> dict[str, str]:
     for node in classes:
         overloads = [method for method in node.body if isinstance(method, ast.FunctionDef) and method.name == 'on']
         for method in overloads:
-            event_type = _decorated_event_type(method)
+            event_type = _type_argument_of_handler_decorator(method)
             if event_type is None:
                 continue
             annotation = method.args.args[1].annotation
@@ -329,10 +318,10 @@ def document_events(_app: Sphinx, what: str, _name: str, obj: object, _options: 
     if what != 'class' or not isinstance(obj, type) or len(events) == 0:
         return
 
-    types = _event_types(obj)
+    types = _event_types_from_overloads_of_on(obj)
     lines.extend(['', '.. rubric:: Events', ''])
     lines.extend(f'- ``{event}``: :obj:`~webrtc.{types.get(event, "Event")}`' for event in events)
-    lines.extend(['', 'Handlers are registered with :meth:`~webrtc.utils.events.UniformEventTarget.on`.', ''])
+    lines.extend(['', 'Handlers are registered with :meth:`~webrtc.UniformEventTarget.on`.', ''])
 
 
 def hide_enum_signatures(
@@ -344,28 +333,43 @@ def hide_enum_signatures(
     return None
 
 
-def _add_alias(py_objects: dict[str, Any], name: str, target: str) -> None:
-    """Make ``name`` resolve to the documented ``target``, unless it's documented itself."""
+def _add_alias_unless_documented(py_objects: dict[str, Any], name: str, target: str) -> None:
     if name not in py_objects:
         entry = py_objects[target]
         py_objects[name] = entry.__class__(entry.docname, entry.node_id, entry.objtype, aliased=True)
 
 
-def _alias_class(py_objects: dict[str, Any], short: str, cls: type) -> None:
-    """Alias a class and its members to ``short``, and the documented members of its bases to both names."""
+def _name_documented_by_its_package(py_objects: dict[str, Any], cls: type) -> str:
     canonical = f'{cls.__module__}.{cls.__qualname__}'
-    if canonical not in py_objects:
+    return py_objects[canonical].node_id if canonical in py_objects else canonical
+
+
+def _alias_class_with_inherited_members(py_objects: dict[str, Any], short: str, cls: type) -> None:
+    documented = _name_documented_by_its_package(py_objects, cls)
+    if documented not in py_objects:
         return
 
-    _add_alias(py_objects, short, canonical)
+    _add_alias_unless_documented(py_objects, short, documented)
 
-    # the nearest definition wins, as in the class
     for owner in inspect.getmro(cls):
-        owner_canonical = f'{owner.__module__}.{owner.__qualname__}'
-        members = [key[len(owner_canonical) :] for key in py_objects if key.startswith(f'{owner_canonical}.')]
+        documented_owner = _name_documented_by_its_package(py_objects, owner)
+        members = [key[len(documented_owner) :] for key in py_objects if key.startswith(f'{documented_owner}.')]
         for member in members:
-            _add_alias(py_objects, f'{canonical}{member}', f'{owner_canonical}{member}')
-            _add_alias(py_objects, f'{short}{member}', f'{owner_canonical}{member}')
+            _add_alias_unless_documented(py_objects, f'{documented}{member}', f'{documented_owner}{member}')
+            _add_alias_unless_documented(py_objects, f'{short}{member}', f'{documented_owner}{member}')
+
+
+def _module_of(py_objects: dict[str, Any], name: str, obj: object) -> str | None:
+    is_type_alias = get_origin(obj) is not None
+    return _module_that_documents(py_objects, name) if is_type_alias else getattr(obj, '__module__', None)
+
+
+def _module_that_documents(py_objects: dict[str, Any], name: str) -> str | None:
+    for documented, entry in py_objects.items():
+        module, _, documented_name = documented.rpartition('.')
+        if entry.objtype == 'data' and documented_name == name:
+            return module
+    return None
 
 
 def register_short_aliases(app: Sphinx, env: BuildEnvironment) -> None:
@@ -373,25 +377,23 @@ def register_short_aliases(app: Sphinx, env: BuildEnvironment) -> None:
 
     A class also gets the documented members of its bases, like ``from_json`` of every dictionary.
     """
-    # parallel builds import the package in the workers only
     with mock(app.config.autodoc_mock_imports):
         import webrtc  # ruff: ignore[import-outside-top-level]
 
     py_objects = env.domains['py'].objects
     for name in webrtc.__all__:
         obj = getattr(webrtc, name, None)
-        module = getattr(obj, '__module__', None)
+        module = _module_of(py_objects, name, obj)
         if not module or module == 'webrtc':
             continue
 
         if inspect.isclass(obj):
-            _alias_class(py_objects, f'webrtc.{name}', obj)
+            _alias_class_with_inherited_members(py_objects, f'webrtc.{name}', obj)
             continue
 
-        # a function, or a module-level instance like field_trials
         canonical = f'{module}.{obj.__qualname__}' if inspect.isfunction(obj) else f'{module}.{name}'
         if canonical in py_objects:
-            _add_alias(py_objects, f'webrtc.{name}', canonical)
+            _add_alias_unless_documented(py_objects, f'webrtc.{name}', canonical)
 
 
 def disable_search_index(app: Sphinx) -> None:
@@ -441,8 +443,7 @@ def _design_components(root: nodes.Element, component: str) -> list[nodes.contai
     return [node for node in root.findall(nodes.container) if node.get('design_component') == component]
 
 
-def _flat_card(card: nodes.container) -> list[nodes.Node]:
-    """A card as its title, linked to the card's target, and its text."""
+def _card_as_linked_title_and_text(card: nodes.container) -> list[nodes.Node]:
     title = next(iter(_design_components(card, 'card-title')), None)
     links = [node for node in card.findall(nodes.reference) if 'sd-stretched-link' in node['classes']]
 
@@ -473,7 +474,7 @@ def simplify_for_markdown(app: Sphinx, doctree: nodes.document, _docname: str) -
     for caption in list(doctree.findall(nodes.caption)):
         caption.replace_self(nodes.paragraph('', '', nodes.literal(text=caption.astext())))
     for card in _design_components(doctree, 'card'):
-        card.replace_self(_flat_card(card))
+        card.replace_self(_card_as_linked_title_and_text(card))
 
 
 def setup(app: Sphinx) -> None:
@@ -481,10 +482,8 @@ def setup(app: Sphinx) -> None:
     app.connect('doctree-resolved', simplify_for_markdown)
     app.connect('builder-inited', disable_search_index)
     app.connect('autodoc-skip-member', skip_member)
-    # after Napoleon, which connects at the default priority
-    app.connect('autodoc-process-docstring', document_events, priority=600)
+    app.connect('autodoc-process-docstring', document_events, priority=AFTER_NAPOLEON)
     app.connect('autodoc-process-signature', hide_enum_signatures)
     app.connect('env-check-consistency', register_short_aliases)
     app.connect('build-finished', scope_pygments_to_theme)
-    # before OpenGraph, which connects at the default priority
-    app.connect('html-page-context', use_page_description, priority=400)
+    app.connect('html-page-context', use_page_description, priority=BEFORE_OPENGRAPH)

@@ -81,6 +81,9 @@ signaling.send(pc.local_description)
 Names follow the specifications in snake_case, and the camelCase originals (`createOffer`) work too. Enums compare
 equal to the strings of the specification, dictionaries are typed dataclasses, and everything is asyncio.
 
+End every connection with `pc.close()`, or open it with `async with webrtc.RTCPeerConnection() as pc:`. An open one keeps
+its sockets and memory.
+
 ## Highlights
 
 - 🌐 **The real engine.** ICE, DTLS, SCTP, congestion control, jitter buffers and codecs are Chrome's own, so

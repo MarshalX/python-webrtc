@@ -17,11 +17,10 @@
 
 namespace python_webrtc {
 
-  // The keyword arguments of webrtc.RTCIceCandidate for a candidate of libwebrtc
   struct IceCandidateInit {
     explicit IceCandidateInit(const webrtc::IceCandidate &candidate);
 
-    // the end of candidates of a media section
+    // spec: an empty candidate is the end of candidates of a media section
     IceCandidateInit(std::string sdpMid, int sdpMLineIndex, std::optional<std::string> usernameFragment);
 
     std::string candidate;
@@ -30,6 +29,19 @@ namespace python_webrtc {
     std::optional<std::string> usernameFragment;
     std::optional<std::string> url;
     std::optional<std::string> relayProtocol;
+  };
+
+  struct IceCandidatePair {
+    IceCandidateInit local;
+    IceCandidateInit remote;
+    bool remoteIsPeerReflexive = false;
+  };
+
+  struct IceCredentials {
+    std::string usernameFragment;
+    std::string password;
+
+    bool operator==(const IceCredentials &) const = default;
   };
 
   class RTCIceCandidate {

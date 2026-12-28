@@ -16,7 +16,6 @@
 
 namespace python_webrtc {
 
-  // A Python buffer used as one block: a strided view (like view[::-1]) would be accessed out of its bounds
   inline pybind11::buffer_info ContiguousBuffer(const pybind11::buffer &buffer, bool writable = false) {
     auto info = buffer.request(writable);
     if (PyBuffer_IsContiguous(info.view(), 'C') == 0) {
@@ -25,13 +24,11 @@ namespace python_webrtc {
     return info;
   }
 
-  // the octets of a contiguous buffer, valid while info is
-  inline std::span<const uint8_t> BufferSpan(const pybind11::buffer &buffer, pybind11::buffer_info &info) {
-    info = ContiguousBuffer(buffer);
-    return {static_cast<const uint8_t *>(info.ptr), static_cast<size_t>(info.size * info.itemsize)};
+  inline std::span<const uint8_t> BufferSpan(const pybind11::buffer &buffer, pybind11::buffer_info &owner) {
+    owner = ContiguousBuffer(buffer);
+    return {static_cast<const uint8_t *>(owner.ptr), static_cast<size_t>(owner.size * owner.itemsize)};
   }
 
-  // bytes of a buffer of octets
   inline pybind11::bytes Bytes(const uint8_t *data, size_t size) {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): Python bytes are chars, octets alias them
     return {reinterpret_cast<const char *>(data), size};
@@ -42,7 +39,6 @@ namespace python_webrtc {
     return {reinterpret_cast<const char *>(data.data()), data.size()};
   }
 
-  // Whether rows of rowBytes, stride apart and starting at offset, fit in size bytes, without overflowing
   inline bool RowsFit(size_t offset, size_t stride, size_t rows, size_t rowBytes, size_t size) {
     if (rows == 0 || rowBytes == 0) {
       return true;

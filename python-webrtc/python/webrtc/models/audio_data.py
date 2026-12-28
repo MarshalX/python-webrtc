@@ -14,30 +14,26 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, cast
 
-import webrtc
 import wrtc
 from webrtc.enums import AudioSampleFormat, AudioSampleFormatValue
-from webrtc.exceptions import InvalidRangeError, InvalidStateError
+from webrtc.exceptions import InvalidRangeError, InvalidStateError, NotSupportedError
 from webrtc.models.closable import Closable
-from webrtc.models.dictionary import Dictionary
+from webrtc.models.transfer import Transfer
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
-from webrtc.utils.transfer import Transfer
+from webrtc.utils.webidl import (
+    enum_member,
+    is_number,
+    non_negative_integer,
+    timestamp_in_microseconds,
+)
 
 if TYPE_CHECKING:
-    from typing_extensions import Buffer, TypeGuard
+    from typing_extensions import Buffer
 
 _SAMPLE_BYTES = {'u8': 1, 's16': 2, 's32': 4, 'f32': 4}
 _PLANAR_SUFFIX = '-planar'
-# the interleaved format of the samples of a track, by bits per sample
-_TRACK_FORMATS = {8: AudioSampleFormat.u8, 16: AudioSampleFormat.s16, 32: AudioSampleFormat.s32}
-
-
-def _sample_format(value: object) -> AudioSampleFormat:
-    try:
-        return AudioSampleFormat(value)
-    except ValueError:
-        msg = f'{value!r} is not an AudioSampleFormat'
-        raise TypeError(msg) from None
+_INTERLEAVED_FORMAT_BY_SAMPLE_BITS = {8: AudioSampleFormat.u8, 16: AudioSampleFormat.s16, 32: AudioSampleFormat.s32}
 
 
 def _sample_bytes(format: AudioSampleFormat) -> int:
@@ -112,32 +108,15 @@ class AudioDataCopyToOptions(Dictionary):
     frameCount: ClassVar[Alias[int | None]] = alias('frame_count')
 
 
-def _unsigned(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        msg = f'{name} must be a non-negative integer, not {value!r}'
-        raise TypeError(msg)
-    return value
-
-
 def _sample_rate(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+    if not is_number(value) or not 0 < value < math.inf:
         msg = 'sample_rate must be positive and finite'
         raise TypeError(msg)
     return float(value)
 
 
-def _is_buffer(data: object) -> TypeGuard[Buffer]:
+def _samples_of(data: object, size: int, transfer: Transfer) -> bytes | memoryview:
     try:
-        _ = memoryview(cast('Buffer', data))
-    except TypeError:
-        return False
-    return True
-
-
-def _buffer(data: object, size: int, *, keep: bool) -> bytes | memoryview:
-    """The first bytes of a bytes-like buffer, copied or a read-only view of them."""
-    try:
-        # memoryview() is the check of the buffer protocol
         view = memoryview(cast('Buffer', data)).cast('B')
     except TypeError:
         msg = 'data must be a bytes-like buffer'
@@ -145,7 +124,8 @@ def _buffer(data: object, size: int, *, keep: bool) -> bytes | memoryview:
     if view.nbytes < size:
         msg = f'data must be at least {size} bytes for this format and size'
         raise TypeError(msg)
-    return view[:size].toreadonly() if keep else bytes(view[:size])
+    samples = view[:size]
+    return samples.toreadonly() if transfer.has(view) else bytes(samples)
 
 
 class _Layout(NamedTuple):
@@ -202,23 +182,20 @@ class AudioData(Closable):
     _discarded_before: int = 0
 
     def __init__(self, init: AudioDataInit) -> None:
-        format = _sample_format(init.format)
+        format = enum_member(AudioSampleFormat, init.format)
         sample_rate = _sample_rate(init.sample_rate)
-        frames = _unsigned(init.number_of_frames, 'number_of_frames')
-        channels = _unsigned(init.number_of_channels, 'number_of_channels')
+        frames = non_negative_integer(init.number_of_frames, 'number_of_frames')
+        channels = non_negative_integer(init.number_of_channels, 'number_of_channels')
         if frames == 0 or channels == 0:
             msg = 'number_of_frames and number_of_channels must be positive'
             raise TypeError(msg)
-        if isinstance(init.timestamp, bool) or not isinstance(init.timestamp, int):
-            msg = 'The timestamp is an integer of microseconds'
-            raise TypeError(msg)
+        timestamp = timestamp_in_microseconds(init.timestamp)
 
         transfer = Transfer(init.transfer)
         size = frames * channels * _sample_bytes(format)
-        transferred = _is_buffer(init.data) and transfer.has(init.data)
-        data = _buffer(init.data, size, keep=transferred)
+        data = _samples_of(init.data, size, transfer)
         transfer.detach()
-        self._set(data, _Layout(format, sample_rate, frames, channels), init.timestamp)
+        self._set(data, _Layout(format, sample_rate, frames, channels), timestamp)
 
     def _set(self, data: bytes | memoryview, layout: _Layout, timestamp: int) -> None:
         self._data = data
@@ -229,19 +206,22 @@ class AudioData(Closable):
     def _from_native(cls, native: tuple[bytes, int, int, int, int, int, int]) -> AudioData:
         data, bits_per_sample, sample_rate, channels, frames, timestamp, discarded_before = native
         audio = cls.__new__(cls)
-        format = _TRACK_FORMATS[bits_per_sample]
+        format = _INTERLEAVED_FORMAT_BY_SAMPLE_BITS[bits_per_sample]
         audio._set(data, _Layout(format, float(sample_rate), frames, channels), timestamp)
         audio._discarded_before = discarded_before
         return audio
 
     def _take(self) -> AudioData:
-        """The samples, for a generator, which closes the data."""
-        if self._data is None:
-            msg = 'The data is closed'
-            raise InvalidStateError(msg)
         copy = self.clone()
         self.close()
         return copy
+
+    def _open_data(self) -> bytes | memoryview:
+        data = self._data
+        if data is None:
+            msg = 'The data is closed'
+            raise InvalidStateError(msg)
+        return data
 
     def __del__(self) -> None:
         if getattr(self, '_data', None) is not None:
@@ -298,14 +278,10 @@ class AudioData(Closable):
         return self._timestamp
 
     def _plan_copy(self, options: AudioDataCopyToOptions) -> _CopyPlan:
-        data = self._data
-        if data is None:
-            msg = 'The data is closed'
-            raise InvalidStateError(msg)
-
-        plane_index = _unsigned(options.plane_index, 'plane_index')
-        frame_offset = _unsigned(options.frame_offset, 'frame_offset')
-        target_format = self._format if options.format is None else _sample_format(options.format)
+        data = self._open_data()
+        plane_index = non_negative_integer(options.plane_index, 'plane_index')
+        frame_offset = non_negative_integer(options.frame_offset, 'frame_offset')
+        target_format = self._format if options.format is None else enum_member(AudioSampleFormat, options.format)
         planar = _is_planar(target_format)
         if planar:
             if plane_index >= self._channels:
@@ -321,7 +297,7 @@ class AudioData(Closable):
         remaining = self._frames - frame_offset
         frame_count = remaining
         if options.frame_count is not None:
-            frame_count = _unsigned(options.frame_count, 'frame_count')
+            frame_count = non_negative_integer(options.frame_count, 'frame_count')
             if frame_count > remaining:
                 msg = f'frame_count must be at most the {remaining} frames from frame_offset'
                 raise InvalidRangeError(msg)
@@ -369,7 +345,7 @@ class AudioData(Closable):
         plan = self._plan_copy(options)
         if memoryview(destination).nbytes < plan.size:
             msg = f'The destination must be at least {plan.size} bytes'
-            raise webrtc.InvalidRangeError(msg)
+            raise InvalidRangeError(msg)
 
         try:
             wrtc.copyAudioSamples(
@@ -384,7 +360,7 @@ class AudioData(Closable):
                 plan.frame_count,
             )
         except ValueError as e:
-            raise webrtc.NotSupportedError(str(e)) from None
+            raise NotSupportedError(str(e)) from None
 
     def clone(self) -> AudioData:
         """Creates another data that shares these samples without copying them. Each must be closed separately.
@@ -397,11 +373,10 @@ class AudioData(Closable):
         Raises:
             webrtc.InvalidStateError: If the data is closed.
         """
-        if self._data is None:
-            msg = 'The data is closed'
-            raise webrtc.InvalidStateError(msg)
+        data = self._open_data()
         audio = AudioData.__new__(AudioData)
         audio.__dict__.update(self.__dict__)
+        audio._data = data
         return audio
 
     def close(self) -> None:

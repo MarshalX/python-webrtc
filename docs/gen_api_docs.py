@@ -19,28 +19,18 @@ SECTIONS = {
     'interfaces': 'Interfaces',
     'models': 'Models',
 }
-# the internals of the package, except the events every interface inherits
-TOP_LEVEL = ['enums', 'exceptions', 'streams', 'utils.events', 'base', 'openh264', 'loopback']
-# internal webrtc.utils modules, without a page
-INTERNAL = [
-    'utils.lifetime',
-    'utils.loops',
-    'utils.module_alias',
-    'utils.names',
-    'utils.operations',
-    'utils.strings',
-    'utils.transfer',
-]
+BASES_OF_PUBLIC_CLASSES = ['models.closable', 'utils.dictionary']
+TYPES_DOCUMENTED_WITH = {
+    'runtime.event_target': ['runtime.handlers.Handler', 'runtime.handlers.AnyHandler'],
+}
 
-# modules of several public classes, or whose class name isn't the best title
 TITLES = {
-    'base': 'WebRTCObject',
     'enums': 'Enums',
     'exceptions': 'Exceptions',
     'streams': 'Streams',
     'openh264': 'OpenH264',
     'loopback': 'Loopback',
-    'utils.events': 'EventTarget',
+    'runtime.event_target': 'EventTarget',
     'interfaces.media_devices': 'MediaDevices',
     'interfaces.media_stream_track_processor': 'MediaStreamTrackProcessor',
     'interfaces.rtc_data_channel': 'RTCDataChannel',
@@ -49,6 +39,7 @@ TITLES = {
     'interfaces.track_generator': 'Track generators',
     'models.audio_data': 'AudioData',
     'models.blob': 'Blob',
+    'models.dom_rect': 'DOMRectReadOnly',
     'models.events': 'Event objects',
     'models.media_track_constraints': 'Track constraints',
     'models.rtc_certificate': 'RTCCertificate',
@@ -61,8 +52,34 @@ TITLES = {
     'models.rtp_parameters': 'RTP parameters',
     'models.rtp_source': 'RTP sources',
     'models.sframe_transform_options': 'SFrame options',
+    'models.video_color_space': 'VideoColorSpace',
     'models.video_frame': 'VideoFrame',
+    'models.video_frame_init': 'VideoFrame options',
 }
+
+
+def _exported_names(tree: ast.Module) -> set[str]:
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == '__all__':
+            return set(ast.literal_eval(node.value))
+    msg = 'webrtc/__init__.py has no __all__'
+    raise SystemExit(msg)
+
+
+def _modules_documented_with_others() -> set[str]:
+    return {name.rpartition('.')[0] for names in TYPES_DOCUMENTED_WITH.values() for name in names}
+
+
+def documented_modules() -> list[str]:
+    """The modules webrtc exports names of, and those of the base classes its public classes share."""
+    tree = ast.parse((PACKAGE / '__init__.py').read_text(encoding='UTF-8'))
+    exported = _exported_names(tree)
+    modules = set(BASES_OF_PUBLIC_CLASSES)
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 1:
+            names = {alias.name for alias in node.names} & exported
+            modules.update({node.module} if node.module and names else names)
+    return sorted(modules - _modules_documented_with_others())
 
 
 def public_classes(path: Path) -> list[str]:
@@ -84,49 +101,50 @@ def title_of(module: str) -> str:
     return classes[0]
 
 
-def write_page(path: Path, module: str) -> None:
-    """Writes the page of a module."""
-    title = title_of(module)
+def _heading(title: str) -> str:
     underline = '=' * len(title)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'{title}\n{underline}\n\n.. automodule:: webrtc.{module}\n', encoding='UTF-8')
+    return f'{title}\n{underline}\n'
 
 
-def write_index(path: Path, title: str, docnames: list[str]) -> None:
-    """Writes the page listing the pages of a section."""
-    underline = '=' * len(title)
+def _page_of_module(module: str) -> str:
+    directives = [f'.. automodule:: webrtc.{module}']
+    directives.extend(f'.. autodata:: webrtc.{name}' for name in TYPES_DOCUMENTED_WITH.get(module, []))
+    return '\n'.join([_heading(title_of(module)), '\n\n'.join(directives), ''])
+
+
+def _index_of_section(title: str, docnames: list[str]) -> str:
     entries = '\n'.join(f'   {name}' for name in docnames)
-    path.write_text(f'{title}\n{underline}\n\n.. toctree::\n   :maxdepth: 1\n\n{entries}\n', encoding='UTF-8')
+    return f'{_heading(title)}\n.. toctree::\n   :maxdepth: 1\n\n{entries}\n'
 
 
-def check_utils_listed() -> None:
-    """Fails on a webrtc.utils module that is neither documented nor known to be internal."""
-    for path in (PACKAGE / 'utils').glob('*.py'):
-        module = f'utils.{path.stem}'
-        if path.stem != '__init__' and module not in TOP_LEVEL and module not in INTERNAL:
-            msg = f'list webrtc.{module} in TOP_LEVEL or INTERNAL'
-            raise SystemExit(msg)
+def generated_pages() -> dict[str, str]:
+    """The text of every generated page by its path in docs/source/api."""
+    pages: dict[str, str] = {}
+    names_by_section: dict[str, list[str]] = {section: [] for section in SECTIONS}
+    for module in sorted(documented_modules(), key=lambda module: (title_of(module).lower(), module)):
+        package, _, name = module.rpartition('.')
+        if package in SECTIONS:
+            names_by_section[package].append(name)
+            pages[f'{package}/{name}.rst'] = _page_of_module(module)
+        else:
+            pages[f'{name}.rst'] = _page_of_module(module)
+
+    for section, names in names_by_section.items():
+        pages[f'{section}/index.rst'] = _index_of_section(SECTIONS[section], names)
+    return pages
 
 
 def main() -> None:
-    """Writes the pages of every documented module."""
-    # the pages written by hand are Markdown
+    """Replaces the pages of docs/source/api, except those written by hand, which are Markdown."""
+    pages = generated_pages()
+
     for page in OUT.rglob('*.rst'):
         page.unlink()
 
-    for section, title in SECTIONS.items():
-        # by title, and by module name between equal titles
-        modules = sorted(p.stem for p in (PACKAGE / section).glob('*.py') if p.stem != '__init__')
-        modules.sort(key=lambda name: title_of(f'{section}.{name}').lower())
-        for name in modules:
-            write_page(OUT / section / f'{name}.rst', f'{section}.{name}')
-        write_index(OUT / section / 'index.rst', title, modules)
-
-    for module in TOP_LEVEL:
-        page = module.rsplit('.', 1)[-1]
-        write_page(OUT / f'{page}.rst', module)
-
-    check_utils_listed()
+    for name, text in pages.items():
+        path = OUT / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='UTF-8')
 
 
 if __name__ == '__main__':

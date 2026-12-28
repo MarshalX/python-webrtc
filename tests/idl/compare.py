@@ -45,15 +45,13 @@ _BOUNDARY = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 _AWAITABLE = re.compile(r'\b(Future|Awaitable|Coroutine|Task)\b')
 _P = inspect.Parameter
 
-# the Python protocol for maplike, setlike and iterable declarations
-_PROTOCOLS = {
+_PYTHON_PROTOCOLS_OF_DECLARATIONS = {
     'maplike': ('__getitem__', '__iter__', '__len__', '__contains__', 'get', 'keys', 'values', 'items'),
     'setlike': ('__iter__', '__len__', '__contains__'),
     'iterable': ('__iter__',),
     'async_iterable': ('__aiter__', 'values'),
 }
-# toJSON returns the JSON form of its dictionary, which is a dict in Python
-_JSON = re.compile(r'\b(dict|Mapping)\b')
+_JSON_DICTIONARY = re.compile(r'\b(dict|Mapping)\b')
 
 
 def snake_case(name: str) -> str:
@@ -67,13 +65,11 @@ def python_name(name: str) -> str:
 
 
 def _is_self_attribute(target: object) -> TypeGuard[ast.Attribute]:
-    """Whether an assignment target is ``self.<name>``."""
     return isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == 'self'
 
 
 @functools.cache
-def _assigned(cls: type) -> frozenset[str]:
-    """The attributes the methods of a class assign to ``self``."""
+def _attributes_assigned_to_self(cls: type) -> frozenset[str]:
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(cls)))
     except (OSError, TypeError):
@@ -86,16 +82,14 @@ def _assigned(cls: type) -> frozenset[str]:
     return frozenset(names)
 
 
-def _names(cls: type) -> set[str]:
-    """The public names of a class and its instances."""
+def _public_names(cls: type) -> set[str]:
     names = set(dir(cls))
     for klass in cls.__mro__:
-        names |= set(inspect.get_annotations(klass)) | _assigned(klass)
+        names |= set(inspect.get_annotations(klass)) | _attributes_assigned_to_self(klass)
     return {name for name in names if not name.startswith('_')}
 
 
-def _text(annotation: object) -> str | None:
-    """An annotation as text, the way ``from __future__ import annotations`` keeps it."""
+def _annotation_text(annotation: object) -> str | None:
     if annotation is _P.empty:
         return None
     if isinstance(annotation, str):
@@ -104,13 +98,11 @@ def _text(annotation: object) -> str | None:
 
 
 def _mentions(pattern: str | re.Pattern[str], annotation: object) -> bool:
-    """Whether the text of an annotation matches a pattern."""
-    text = _text(annotation)
+    text = _annotation_text(annotation)
     return re.search(pattern, text if text is not None else '') is not None
 
 
-def _is_async(function: Callable[..., object]) -> bool:
-    """Whether a function is a coroutine function or returns an awaitable, like a future."""
+def _returns_an_awaitable(function: Callable[..., object]) -> bool:
     if inspect.iscoroutinefunction(function):
         return True
     return _mentions(_AWAITABLE, inspect.signature(function).return_annotation)
@@ -121,8 +113,7 @@ def _type_names(idl_type: IdlType) -> str:
     return inner if isinstance(inner, str) else ' '.join(_type_names(item) for item in inner)
 
 
-def _is_handler(member: Member) -> TypeGuard[Attribute]:
-    """Whether a member is an event handler attribute, which the package replaces with ``on(name)``."""
+def _is_event_handler_attribute(member: Member) -> TypeGuard[Attribute]:
     return (
         member['type'] == 'attribute'
         and member['name'].startswith('on')
@@ -131,7 +122,6 @@ def _is_handler(member: Member) -> TypeGuard[Attribute]:
 
 
 def _star_prefix(parameter: inspect.Parameter) -> str:
-    """The ``*`` or ``**`` that marks a variadic parameter."""
     if parameter.kind is _P.VAR_POSITIONAL:
         return '*'
     if parameter.kind is _P.VAR_KEYWORD:
@@ -153,7 +143,7 @@ class _Types:
 
     def lacks(self, label: str, idl_type: IdlType, annotation: object) -> list[str]:
         """Checks that an annotation names the definitions the IDL type refers to."""
-        text = _text(annotation)
+        text = _annotation_text(annotation)
         if text is None:
             return []
 
@@ -166,15 +156,14 @@ class _Types:
         return [f'{label}: type lacks {", ".join(missing)}']
 
 
-class _Arguments(_Types):
-    """Matches the arguments of one overload with the parameters of a signature."""
-
-    def __init__(self, spec: Spec, label: str, parameters: list[inspect.Parameter], *, span: int = 0) -> None:
+class _OverloadMatch(_Types):
+    def __init__(
+        self, spec: Spec, label: str, parameters: list[inspect.Parameter], *, most_overload_arguments: int = 0
+    ) -> None:
         super().__init__(spec)
         self.label = label
         self.parameters = parameters
-        # the arguments other overloads take: optional parameters in their positions merge those overloads
-        self.span = span
+        self.most_overload_arguments = most_overload_arguments
         self.unused = {parameter.name: parameter for parameter in parameters}
         self.order: list[int] = []
         self.found: list[str] = []
@@ -194,7 +183,11 @@ class _Arguments(_Types):
     def merged(self, parameter: inspect.Parameter) -> bool:
         """Whether an optional parameter takes an argument of another overload, like ``MediaStream(tracks=None)``."""
         positional = parameter.kind in {_P.POSITIONAL_ONLY, _P.POSITIONAL_OR_KEYWORD}
-        return positional and parameter.default is not _P.empty and self.parameters.index(parameter) < self.span
+        return (
+            positional
+            and parameter.default is not _P.empty
+            and self.parameters.index(parameter) < self.most_overload_arguments
+        )
 
     def take(self, name: str) -> inspect.Parameter | None:
         parameter = self.unused.pop(python_name(snake_case(name)), None)
@@ -214,8 +207,8 @@ class _Arguments(_Types):
             if parameter is None:
                 self.found.append(f'{path}: missing argument')
                 return
-            # a positional-only parameter has no name callers use
-            if parameter.kind is not _P.POSITIONAL_ONLY:
+            callers_use_its_name = parameter.kind is not _P.POSITIONAL_ONLY
+            if callers_use_its_name:
                 self.found.append(f'{path}: named {parameter.name}')
 
         if argument['variadic'] != (parameter.kind is _P.VAR_POSITIONAL):
@@ -253,9 +246,10 @@ class _Arguments(_Types):
         ]
         if len(matched) == 0:
             return None
-        # a lone positional parameter named like a member but annotated as a dictionary is the argument, renamed
         lone = len(matched) == 1 and matched[0].kind is not _P.KEYWORD_ONLY
-        if lone and _mentions(rf'\b(dict|Mapping|{dictionary.name})\b', matched[0].annotation):
+        takes_a_dictionary = _mentions(rf'\b(dict|Mapping|{dictionary.name})\b', matched[0].annotation)
+        renamed_argument = lone and takes_a_dictionary
+        if renamed_argument:
             return None
         return members
 
@@ -271,14 +265,12 @@ class _Arguments(_Types):
             self.found += self.lacks(path, member['idlType'], parameter.annotation)
 
 
-class _Class(_Types):
-    """The differences of one class from its definition."""
-
+class _ClassComparison(_Types):
     def __init__(self, spec: Spec, definition: Definition, cls: type) -> None:
         super().__init__(spec)
         self.definition = definition
         self.cls = cls
-        self.names = _names(cls)
+        self.names = _public_names(cls)
         self.expected: set[str] = set()
         self.found: list[str] = []
 
@@ -305,21 +297,19 @@ class _Class(_Types):
         return _P.empty
 
     def extras(self) -> list[str]:
-        # the names of bases are infrastructure, or the extras of a base definition, reported once for it
         inherited = set()
         for base in self.cls.__mro__[1:]:
-            inherited |= _names(base)
-        # multi-event-class targets define on() and once() themselves
-        if any(base.__name__ == 'EventTarget' for base in self.cls.__mro__):
+            inherited |= _public_names(base)
+        is_event_target = any(base.__name__ == 'EventTarget' for base in self.cls.__mro__)
+        if is_event_target:
             inherited |= {'on', 'once'}
         extra = self.names - self.expected - inherited
 
-        def reported(name: str) -> bool:
-            # a snake_case name and its camelCase alias are one member
+        def is_alias_of_another(name: str) -> bool:
             snake = snake_case(name)
-            return snake == name or snake not in extra
+            return snake != name and snake in extra
 
-        return [f'{name}: extra member' for name in extra if reported(name)]
+        return [f'{name}: extra member' for name in extra if not is_alias_of_another(name)]
 
     def check_enum(self) -> list[str]:
         if not issubclass(self.cls, enum.Enum):
@@ -357,7 +347,7 @@ class _Class(_Types):
             else:
                 self.check_member(member)
 
-        self.check_events({member['name'][2:] for member in members if _is_handler(member)})
+        self.check_events({member['name'][2:] for member in members if _is_event_handler_attribute(member)})
         constructors = [member for member in members if member['type'] == 'constructor']
         if len(constructors) > 0:
             self.check_overloads('constructor', constructors, lambda: inspect.signature(self.cls))
@@ -367,15 +357,19 @@ class _Class(_Types):
 
     def check_member(self, member: Member) -> None:
         kind = member['type']
-        if kind in _PROTOCOLS:
-            self.expected |= set(_PROTOCOLS[kind])
-            self.found += [f'{kind}: missing {method}' for method in _PROTOCOLS[kind] if not hasattr(self.cls, method)]
+        if kind in _PYTHON_PROTOCOLS_OF_DECLARATIONS:
+            self.expected |= set(_PYTHON_PROTOCOLS_OF_DECLARATIONS[kind])
+            self.found += [
+                f'{kind}: missing {method}'
+                for method in _PYTHON_PROTOCOLS_OF_DECLARATIONS[kind]
+                if not hasattr(self.cls, method)
+            ]
         elif member['type'] == 'const':
             name = member['name']
             self.expected.add(name)
             if name not in self.names:
                 self.found.append(f'{name}: missing constant')
-        elif _is_handler(member):
+        elif _is_event_handler_attribute(member):
             self.expected |= {member['name'], snake_case(member['name'])}
         elif member['type'] == 'attribute':
             self.check_attribute(member)
@@ -401,7 +395,7 @@ class _Class(_Types):
                 self.found.append(f'{idl_name}: should be read-only')
             elif not member['readonly'] and attribute.fset is None:
                 self.found.append(f'{idl_name}: should be writable')
-            assert attribute.fget is not None  # a property without a getter has no type
+            assert attribute.fget is not None, f'{idl_name} has no getter, and so no type'
             annotation = inspect.get_annotations(attribute.fget).get('return', _P.empty)
         self.found += self.lacks(idl_name, member['idlType'], annotation)
 
@@ -420,14 +414,15 @@ class _Class(_Types):
         if static != is_static:
             self.found.append(f'{idl_name}: should {"" if static else "not "}be static')
         promise = overloads[0]['idlType']['generic'] == 'Promise'
-        if promise != _is_async(function):
+        if promise != _returns_an_awaitable(function):
             self.found.append(f'{idl_name}: should {"" if promise else "not "}be async')
 
         def signature() -> inspect.Signature:
             result = inspect.signature(function)
             if isinstance(attribute, staticmethod):
                 return result
-            return result.replace(parameters=list(result.parameters.values())[1:])  # self or cls
+            _self_or_cls, *parameters = result.parameters.values()
+            return result.replace(parameters=parameters)
 
         self.check_overloads(idl_name, overloads, signature)
         self.check_return(idl_name, overloads[0], signature().return_annotation)
@@ -435,7 +430,7 @@ class _Class(_Types):
     def check_return(self, idl_name: str, operation: Operation, returned: object) -> None:
         if idl_name != 'toJSON':
             self.found += self.lacks(f'{idl_name}()', operation['idlType'], returned)
-        elif not _mentions(_JSON, returned):
+        elif not _mentions(_JSON_DICTIONARY, returned):
             self.found.append(f'{idl_name}(): should return a dict')
 
     def check_overloads(
@@ -447,9 +442,12 @@ class _Class(_Types):
         except (TypeError, ValueError):
             return
 
-        span = max(len(overload['arguments']) for overload in overloads) if len(overloads) > 1 else 0
+        most_overload_arguments = max(len(overload['arguments']) for overload in overloads) if len(overloads) > 1 else 0
         results = [
-            _Arguments(self.spec, label, parameters, span=span).check(overload['arguments']) for overload in overloads
+            _OverloadMatch(self.spec, label, parameters, most_overload_arguments=most_overload_arguments).check(
+                overload['arguments']
+            )
+            for overload in overloads
         ]
         self.found += min(results, key=len)
 
@@ -461,7 +459,7 @@ def _differences(spec: Spec, definition: Definition, module: object) -> list[str
     if not isinstance(obj, type):
         return ['is not a class']
 
-    checker = _Class(spec, definition, obj)
+    checker = _ClassComparison(spec, definition, obj)
     checks = {'enum': checker.check_enum, 'dictionary': checker.check_dictionary}
     return checks.get(definition.kind, checker.check_interface)()
 

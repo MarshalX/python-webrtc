@@ -37,7 +37,7 @@ _Unwind_Reason_Code __real___gxx_personality_v0(int version, _Unwind_Action acti
                                                 _Unwind_Exception_Class exceptionClass, _Unwind_Exception *exception,
                                                 _Unwind_Context *context);
 
-// the linker sends every C++ frame of the extension here (--wrap): Python ends a thread at exit by unwinding it
+// cpython: it ends a thread at exit by unwinding it, so the linker sends every C++ frame here (--wrap)
 __attribute__((visibility("hidden"))) _Unwind_Reason_Code
 __wrap___gxx_personality_v0(int version, _Unwind_Action actions, _Unwind_Exception_Class exceptionClass,
                             _Unwind_Exception *exception, _Unwind_Context *context) {

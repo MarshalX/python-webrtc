@@ -2946,7 +2946,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 # web-platform-tests
-The tests in tests/rtc_peer_connection and tests/rtc_rtp_transceiver, ported from it (source distributions only):
+The tests of tests/rtc_peer_connection/test_add_track.py, tests/rtc_peer_connection/test_add_transceiver.py and tests/rtc_rtp_transceiver, ported from it (source distributions only):
 ```
 Copyright © web-platform-tests contributors
 

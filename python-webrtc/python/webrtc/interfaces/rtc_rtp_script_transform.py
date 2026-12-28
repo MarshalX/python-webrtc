@@ -20,35 +20,33 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Union
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import EncodedVideoChunkType, RTCRtpScriptTransformType
-from webrtc.exceptions import DataCloneError, InvalidStateError, NotSupportedError
-from webrtc.models.dictionary import Dictionary
+from webrtc.exceptions import DataCloneError, InvalidStateError, NotAllowedError, NotFoundError, NotSupportedError
+from webrtc.interfaces.native_events import ITEM_READY
+from webrtc.interfaces.native_queue_source import NativeQueueSource
 from webrtc.models.events import KeyFrameRequestEvent, RTCTransformEvent
 from webrtc.models.rtc_encoded_frame import RTCEncodedAudioFrame, RTCEncodedVideoFrame
-from webrtc.streams import QueuingStrategy, ReadableStream, WritableStream, _handled
-from webrtc.utils import lifetime
-from webrtc.utils.events import UniformEventTarget, call_handler
+from webrtc.runtime import lifetime
+from webrtc.runtime.event_target import UniformEventTarget
+from webrtc.runtime.handlers import call_handler
+from webrtc.runtime.native_object import WebRTCObject
+from webrtc.streams import QueuingStrategy, ReadableStream, WritableStream
+from webrtc.streams.promises import mark_as_handled
+from webrtc.utils.dictionary import Dictionary
 
 if TYPE_CHECKING:
+    import webrtc
     from webrtc.enums import RTCRtpScriptTransformTypeValue
-    from webrtc.streams import ReadableStreamDefaultController, WritableStreamDefaultController
+    from webrtc.streams import WritableStreamDefaultController
 
 #: The callable a transform runs with its ``rtctransform`` event, either a plain or a coroutine function
 Worker = Callable[[RTCTransformEvent], object]
 #: An encoded video or audio frame
 EncodedFrame = Union[RTCEncodedVideoFrame, RTCEncodedAudioFrame]
 
-# a rid of RFC 8851: alphanumeric, at most 255 characters
+# spec: a rid of RFC 8851 is alphanumeric, at most 255 characters
 _RID = re.compile(r'[A-Za-z0-9]{1,255}')
-
-# native association states, shared with SFrame transforms
-_ASSOCIATED = 1
-_DISASSOCIATED = 2
-_KEY_FRAME_INVALID_STATE = 1
-_KEY_FRAME_NOT_FOUND = 2
 
 _REMOVED_MESSAGE = 'The transform was removed from its sender or receiver'
 _NOT_VIDEO_SENDER_MESSAGE = 'generate_key_frame() is for the transform of a video sender'
@@ -85,21 +83,19 @@ class _KeyFrameRequest(NamedTuple):
     future: asyncio.Future[None]
 
 
-class _FrameSource:
-    """Takes frames from the native queue only for pending reads, so that queue drops the oldest when full."""
-
+class _FrameSource(NativeQueueSource[EncodedFrame]):
     def __init__(self, transformer: RTCRtpScriptTransformer) -> None:
+        super().__init__(transformer, transformer._take)
         self._transformer = transformer
-        self._controller: ReadableStreamDefaultController[EncodedFrame] | None = None
 
-    def start(self, controller: ReadableStreamDefaultController[EncodedFrame]) -> None:
-        self._controller = controller
+    @override
+    def _delivered(self, item: EncodedFrame) -> None:
+        if isinstance(item, RTCEncodedVideoFrame) and item.type == EncodedVideoChunkType.key:
+            self._transformer._fulfill_key_frame_requests(item._rid)
 
-    def pull(self, _controller: ReadableStreamDefaultController[EncodedFrame]) -> None:
-        # a wakeup sent while unbound was dropped
-        if self._transformer._attach():
-            self._transformer._native_obj._ackWakeup()
-        self._transformer._read()
+    @override
+    def _end_with_the_queue(self) -> None:
+        self._transformer._end_if_removed()
 
 
 class _FrameSink:
@@ -164,43 +160,27 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
 
     @override
     def _open(self) -> bool:
-        # a detached transform fires no more
-        return super()._open() and self._native_obj.state == _ASSOCIATED
+        return super()._open() and self._native_obj.associated
 
     @override
-    def _activity(self) -> str | None:
-        if not self._open() or len(self.event_names()) == 0:
-            return None
-        return 'associated with handlers'
+    def _apply_event(self, name: str, *_args: object) -> None:
+        if name == ITEM_READY:
+            self._source.wake()
 
-    @override
-    def _on_event(self, name: str, *_args: object) -> None:
-        if name == '_ready':
-            self._native_obj._ackWakeup()
-            self._read()
-
-    def _read(self) -> None:
-        """Fulfills pending reads from queued frames; ends the streams once removed."""
+    def _take(self) -> EncodedFrame | None:
         native = self._native_obj
-        controller = self._source._controller
-        if controller is None:
-            return
-        owner = native.sourceId
-        while controller._has_pending_reads():
-            item = native.read()
-            if item is None:
-                break
-            self._last_enqueued += 1
-            cls = RTCEncodedVideoFrame if item.video else RTCEncodedAudioFrame
-            frame = cls._from_native(item, owner, self._last_enqueued)
-            controller.enqueue(frame)
-            # after the read it fulfills, so whoever awaits generate_key_frame() finds the frame read
-            if isinstance(frame, RTCEncodedVideoFrame) and frame.type == EncodedVideoChunkType.key:
-                self._key_frame_produced(frame._rid)
-        if native.state == _DISASSOCIATED and not self._ended:
-            self._end()
+        item = native.read()
+        if item is None:
+            return None
 
-    def _end(self) -> None:
+        self._last_enqueued += 1
+        cls = RTCEncodedVideoFrame if item.video else RTCEncodedAudioFrame
+        return cls._from_native(item, native.sourceId, self._last_enqueued)
+
+    def _end_if_removed(self) -> None:
+        if self._ended or not self._native_obj.disassociated:
+            return
+
         self._ended = True
         error = InvalidStateError(_REMOVED_MESSAGE)
 
@@ -210,24 +190,25 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
             if not request.future.done() and not request.future.get_loop().is_closed():
                 request.future.set_exception(InvalidStateError(_REMOVED_MESSAGE))
 
-        _ = _handled(self._readable._cancel(error))
-        _ = _handled(self._writable._abort(error))
+        _ = mark_as_handled(self._readable._cancel(error))
+        _ = mark_as_handled(self._writable._abort(error))
 
     def _write(self, chunk: object) -> None:
         if not isinstance(chunk, (RTCEncodedVideoFrame, RTCEncodedAudioFrame)):
             msg = f'the writable stream takes RTCEncodedVideoFrame and RTCEncodedAudioFrame, not {type(chunk).__name__}'
             raise TypeError(msg)
-        # a frame of another sender or receiver, a constructed one, or one out of order is dropped
-        if chunk._owner == 0 or chunk._owner != self._native_obj.sourceId:
-            return
-        if chunk._counter <= self._last_received:
-            return
-        self._last_received = chunk._counter
-        native, payload = chunk._detach()
-        if native is not None:
-            _ = self._native_obj.write(native, payload)
 
-    def _key_frame_produced(self, rid: str | None) -> None:
+        constructed_or_of_another_source = chunk._source_id != self._native_obj.sourceId
+        if constructed_or_of_another_source:
+            return
+        written_out_of_order = chunk._read_order <= self._last_received
+        if written_out_of_order:
+            return
+
+        self._last_received = chunk._read_order
+        chunk._write_to(self._native_obj)
+
+    def _fulfill_key_frame_requests(self, rid: str | None) -> None:
         remaining: list[_KeyFrameRequest] = []
         for request in self._key_frame_requests:
             if request.future.done():
@@ -268,6 +249,7 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
     async def generate_key_frame(self, rid: str | None = None) -> None:
         """Asks the encoder of the sender for a key frame and returns once one is read from :attr:`readable`.
 
+        Once the transform is removed, no frame can be read from it, so the call returns as soon as it asked.
         See :mdn:`RTCRtpScriptTransformer/generateKeyFrame`.
 
         Args:
@@ -275,29 +257,34 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
                 first key frame.
 
         Raises:
-            webrtc.InvalidStateError: If the transform isn't of a video sender, or is removed.
+            webrtc.InvalidStateError: If the transform isn't of a video sender, or is removed while the call waits
+                for the key frame, or if the transformer is used from another event loop, which is still open.
             webrtc.NotAllowedError: If the rid isn't alphanumeric or is longer than 255 characters.
             webrtc.NotFoundError: If the sender has no layer of that rid.
         """
-        if not self._of_video_sender():
-            raise self._invalid_state(_NOT_VIDEO_SENDER_MESSAGE)
+        if not self._native_obj.ofVideoSender:
+            raise InvalidStateError(_NOT_VIDEO_SENDER_MESSAGE)
         if rid is not None and _RID.fullmatch(rid) is None:
             msg = f'{rid!r} is not a valid rid'
-            raise webrtc.NotAllowedError(msg)
+            raise NotAllowedError(msg)
 
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        result = self._native_obj.generateKeyFrame(rid)
-        if result == _KEY_FRAME_INVALID_STATE:
-            raise self._invalid_state(_NOT_VIDEO_SENDER_MESSAGE)
-        if result == _KEY_FRAME_NOT_FOUND:
+        loop = asyncio.get_running_loop()
+        self._check_loop(loop)
+        future: asyncio.Future[None] = loop.create_future()
+        has_layer = self._native_obj.generateKeyFrame(rid)
+        if not has_layer:
             msg = f'The sender has no layer of rid {rid!r}'
-            raise webrtc.NotFoundError(msg)
+            raise NotFoundError(msg)
+        if self._native_obj.disassociated:
+            return
+
         self._key_frame_requests.append(_KeyFrameRequest(rid, future))
         await future
 
     async def send_key_frame_request(self) -> None:
         """Asks the remote sender for a key frame by sending a picture loss indication.
 
+        It still asks once the transform is removed.
         See :mdn:`RTCRtpScriptTransformer/sendKeyFrameRequest`.
 
         Raises:
@@ -305,20 +292,7 @@ class RTCRtpScriptTransformer(UniformEventTarget[Literal['keyframerequest'], Key
         """
         if not self._native_obj.sendKeyFrameRequest():
             msg = 'send_key_frame_request() is for the transform of a video receiver'
-            raise self._invalid_state(msg)
-
-    def _of_video_sender(self) -> bool:
-        source_kind = self._native_obj.sourceKind
-        if source_kind is None:
-            return False
-        sender, video = source_kind
-        return sender and video
-
-    def _invalid_state(self, message: str) -> webrtc.InvalidStateError:
-        # a removed transform still has its source kind
-        if self._native_obj.state == _DISASSOCIATED:
-            message = _REMOVED_MESSAGE
-        return webrtc.InvalidStateError(message)
+            raise InvalidStateError(msg)
 
     #: Alias for :meth:`generate_key_frame`
     generateKeyFrame = generate_key_frame
@@ -360,11 +334,10 @@ class RTCRtpScriptTransform(WebRTCObject[wrtc.RTCRtpScriptTransform]):
         sender.transform = webrtc.RTCRtpScriptTransform(worker)
     """
 
-    __slots__ = ('_transformer',)
+    __slots__ = ('_transformer_unless_recreated',)
 
     _class = wrtc.RTCRtpScriptTransform
-    #: None in a wrapper recreated after the application's one died
-    _transformer: RTCRtpScriptTransformer | None
+    _transformer_unless_recreated: RTCRtpScriptTransformer | None
 
     def __init__(
         self,
@@ -377,29 +350,28 @@ class RTCRtpScriptTransform(WebRTCObject[wrtc.RTCRtpScriptTransform]):
         loop = asyncio.get_running_loop()
 
         super().__init__()
-        transformer = self._transformer = RTCRtpScriptTransformer(self, options)
+        transformer = self._transformer_unless_recreated = RTCRtpScriptTransformer(self, options)
         _ = transformer._attach()
-        _ = loop.call_soon(self._fire, worker, transformer, loop)
+        _ = loop.call_soon(self._call_worker, worker, transformer, loop)
 
     @override
     def _init_native(self, native_obj: wrtc.RTCRtpScriptTransform | None) -> None:
         super()._init_native(native_obj)
-        self._transformer = None
+        self._transformer_unless_recreated = None
 
     @override
-    def _disown(self) -> None:
-        super()._disown()
-        if self._transformer is not None:
-            # a thread of the parent may have held their lock
-            lifetime.inherited.append(self._transformer._handlers)
-            self._transformer._handlers = None
+    def _leave_to_parent(self) -> None:
+        super()._leave_to_parent()
+        if self._transformer_unless_recreated is not None:
+            lifetime.left_to_parent.append(self._transformer_unless_recreated._handlers)
+            self._transformer_unless_recreated._handlers = None
 
     @override
-    def _target(self) -> RTCRtpScriptTransformer | None:
-        return self._transformer
+    def _event_target(self) -> RTCRtpScriptTransformer | None:
+        return self._transformer_unless_recreated
 
     @staticmethod
-    def _fire(worker: Worker, transformer: RTCRtpScriptTransformer, loop: asyncio.AbstractEventLoop) -> None:
+    def _call_worker(worker: Worker, transformer: RTCRtpScriptTransformer, loop: asyncio.AbstractEventLoop) -> None:
         event = RTCTransformEvent('rtctransform', transformer)
         call_handler(loop, worker, event, message='Exception in the worker of an RTCRtpScriptTransform')
 

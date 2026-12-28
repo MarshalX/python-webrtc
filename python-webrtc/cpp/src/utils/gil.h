@@ -25,7 +25,7 @@ namespace python_webrtc {
 
     ~gil_release() {
 #if PY_VERSION_HEX < 0x030E0000
-      // before 3.14, re-attaching after exit calls pthread_exit, which aborts unwinding through libwebrtc
+      // cpython: before 3.14, re-attaching after exit calls pthread_exit, which aborts unwinding through libwebrtc
       {
         const Dispatcher::PythonEntry entry;
         if (entry) {
@@ -33,7 +33,7 @@ namespace python_webrtc {
           return;
         }
       }
-      Parking::At("gil.exit");
+      Parking::StopHereIfHeld("gil.exit");
       while (true) {
         std::this_thread::sleep_for(std::chrono::hours(1));
       }
@@ -51,13 +51,11 @@ namespace python_webrtc {
 
   using nogil = pybind11::call_guard<gil_release>;
 
-  // property accessors can't take a call guard
   template <typename F>
   pybind11::cpp_function nogil_fn(F &&function) {
     return pybind11::cpp_function(std::forward<F>(function), nogil());
   }
 
-  // A pybind11::init factory without the GIL: a call guard would also cover registering the instance, which needs it
   template <typename R, typename... Args>
   auto nogil_factory(R (*factory)(Args...)) {
     return [factory](Args... args) {

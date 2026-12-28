@@ -17,7 +17,7 @@ import types
 import pytest
 
 import webrtc.aiortc
-from tests.isolation import isolated
+from tests.helpers.isolation import isolated
 from webrtc.aiortc import install_alias
 
 

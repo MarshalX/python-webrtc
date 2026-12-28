@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 
     from benchmarks.protocol import Hello
 
-#: The library the others are compared with
 BASELINE = 'aiortc'
 
 

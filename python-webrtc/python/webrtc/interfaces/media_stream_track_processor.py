@@ -10,31 +10,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Union
 
 from typing_extensions import Never, override
 
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import MediaType
+from webrtc.interfaces.native_events import ITEM_READY
+from webrtc.interfaces.native_queue_source import NativeQueueSource
 from webrtc.models.audio_data import AudioData
-from webrtc.models.dictionary import Dictionary
 from webrtc.models.video_frame import VideoFrame
+from webrtc.runtime.event_target import EventTarget
+from webrtc.runtime.native_object import WebRTCObject
 from webrtc.streams import QueuingStrategy, ReadableStream
-from webrtc.utils.events import EventTarget
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
+from webrtc.utils.webidl import is_integer
 
 if TYPE_CHECKING:
     from webrtc.interfaces.media_stream_track import MediaStreamTrack
-    from webrtc.streams import ReadableStreamDefaultController
 
 #: How many video frames are queued for reads by default, as set by the specification
 DEFAULT_VIDEO_BUFFER_SIZE = 1
 #: How many 10 ms chunks of audio are queued for reads by default, which makes 100 ms in all
 DEFAULT_AUDIO_BUFFER_SIZE = 10
 _MAX_BUFFER_SIZE = 65535
-# buffer, timestamp, rotation, RTP timestamp
-_VIDEO_ITEM_SIZE = 4
 
 
 @dataclass
@@ -56,10 +56,9 @@ class MediaStreamTrackProcessorInit(Dictionary):
 
 
 def _max_buffer_size(max_buffer_size: int | None, *, video: bool) -> int:
-    """The validated ``max_buffer_size``, or the default for the kind of track."""
     if max_buffer_size is None:
         return DEFAULT_VIDEO_BUFFER_SIZE if video else DEFAULT_AUDIO_BUFFER_SIZE
-    if isinstance(max_buffer_size, bool) or not isinstance(max_buffer_size, int):
+    if not is_integer(max_buffer_size):
         msg = f'max_buffer_size must be an integer, not {max_buffer_size!r}'
         raise TypeError(msg)
     if not 0 <= max_buffer_size <= _MAX_BUFFER_SIZE:
@@ -68,40 +67,18 @@ def _max_buffer_size(max_buffer_size: int | None, *, video: bool) -> int:
     return max_buffer_size
 
 
-class _TrackSource:
-    """The underlying source of :attr:`MediaStreamTrackProcessor.readable`.
-
-    It takes media from the native queue only for pending reads, so the native queue drops the oldest items when full.
-    """
-
+class _TrackSource(NativeQueueSource[Union[VideoFrame, AudioData]]):
     def __init__(self, processor: MediaStreamTrackProcessor) -> None:
+        super().__init__(processor, processor._take)
         self._processor = processor
-        self._controller: ReadableStreamDefaultController[VideoFrame | AudioData] | None = None
-
-    def start(self, controller: ReadableStreamDefaultController[VideoFrame | AudioData]) -> None:
-        self._controller = controller
-
-    def pull(self, _controller: ReadableStreamDefaultController[VideoFrame | AudioData]) -> None:
-        self._processor._attach_reader()
-        self.deliver()
 
     def cancel(self, _reason: object) -> None:
         self._processor._native_obj.cancel()
 
-    def deliver(self) -> None:
-        """Fulfills the pending reads with the media queued, and closes the stream once the track ended."""
-        native = self._processor._native_obj
-        controller = self._controller
-        if controller is None:
-            msg = 'the stream of the processor has not started'
-            raise RuntimeError(msg)
-        while controller._has_pending_reads():
-            media = self._processor._take()
-            if media is None:
-                break
-            controller.enqueue(media)
-        if native.ended and controller._can_close_or_enqueue():
-            controller.close()
+    @override
+    def _end_with_the_queue(self) -> None:
+        if self._processor._native_obj.ended and self._controller._can_close_or_enqueue():
+            self._controller.close()
 
 
 class MediaStreamTrackProcessor(WebRTCObject[wrtc.MediaStreamTrackProcessor], EventTarget[Never]):
@@ -129,48 +106,40 @@ class MediaStreamTrackProcessor(WebRTCObject[wrtc.MediaStreamTrackProcessor], Ev
             frame.close()
     """
 
-    __slots__ = ('_readable', '_source')
+    __slots__ = ('_is_video', '_readable', '_source_unless_recreated')
 
     _class = wrtc.MediaStreamTrackProcessor
-    #: None in a wrapper recreated after the application's one died
-    _source: _TrackSource | None
+    _source_unless_recreated: _TrackSource | None
 
     def __init__(self, init: MediaStreamTrackProcessorInit) -> None:
-        video = init.track.kind == MediaType.video
-        max_buffer_size = _max_buffer_size(init.max_buffer_size, video=video)
+        is_video = init.track.kind == MediaType.video
+        max_buffer_size = _max_buffer_size(init.max_buffer_size, video=is_video)
         native = wrtc.MediaStreamTrackProcessor(init.track._native_obj, max(1, max_buffer_size))
         super().__init__(native)
-        self._source = _TrackSource(self)
+        self._is_video = is_video
+        self._source_unless_recreated = _TrackSource(self)
         self._readable: ReadableStream[VideoFrame | AudioData] = ReadableStream(
-            self._source, QueuingStrategy(high_water_mark=0)
+            self._source_unless_recreated, QueuingStrategy(high_water_mark=0)
         )
-        # media can come before the processor is bound to the loop
-        self._attach_reader()
+        self._source_unless_recreated.attach()
 
     @override
     def _init_native(self, native_obj: wrtc.MediaStreamTrackProcessor | None) -> None:
         super()._init_native(native_obj)
-        self._source = None
-
-    def _attach_reader(self) -> None:
-        # a wakeup sent while unbound was dropped
-        if self._attach():
-            self._native_obj._ackWakeup()
+        self._source_unless_recreated = None
 
     @override
-    def _on_event(self, name: str, *_args: object) -> None:
-        if name == '_ready':
-            self._native_obj._ackWakeup()
-            if self._source is not None:
-                self._source.deliver()
+    def _apply_event(self, name: str, *_args: object) -> None:
+        if name == ITEM_READY and self._source_unless_recreated is not None:
+            self._source_unless_recreated.wake()
 
     def _take(self) -> VideoFrame | AudioData | None:
-        item = self._native_obj.read()
-        if item is None:
-            return None
-        if len(item) == _VIDEO_ITEM_SIZE:
-            return VideoFrame._from_native(item)
-        return AudioData._from_native(item)
+        if self._is_video:
+            video = self._native_obj.readVideo()
+            return VideoFrame._from_native(video) if video is not None else None
+
+        audio = self._native_obj.readAudio()
+        return AudioData._from_native(audio) if audio is not None else None
 
     @property
     def readable(self) -> ReadableStream[VideoFrame | AudioData]:

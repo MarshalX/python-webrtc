@@ -12,6 +12,7 @@
 #include <pybind11/stl.h>
 
 #include "../exceptions.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "../utils/parking.h"
@@ -22,38 +23,29 @@ namespace python_webrtc {
   RTCDataChannel::RTCDataChannel(std::shared_ptr<PeerConnectionFactory> factory,
                                  webrtc::scoped_refptr<webrtc::DataChannelInterface> channel)
       : _factory(std::move(factory)), _channel(std::move(channel)) {
-    // open only once the open event is delivered
-    _surfacedState.Surface(DataState::kConnecting);
-    // after the datachannel event of an announced channel, which is emitted on the signaling thread
+    _surfacedState.Show(DataState::kConnecting);
+    // race: posted to come after the datachannel event of an announced channel, emitted on the signaling thread
     _factory->signalingThread()->PostTask(Guard([this]() {
+      Parking::StopHereIfHeld("datachannel.observed");
       registry().SetObserver(_channel.get(), this);
-      // where the channel changes state: no change is missed between reading the state and registering
+      // race: the channel changes state on this thread, so no change is missed between the read and registering
       _factory->workerThread()->PostTask(Guard([this]() {
-        DataState state{};
-        {
-          const std::scoped_lock lock(_closeMutex);
-          state = _channel->state();
-          SetStateLocked(state);
-          if (state != DataState::kOpen && state != DataState::kConnecting) {
-            _surfacedState.Surface(state);
-          }
+        AssertRunsOn(_factory->workerThread());
+        if (_channel->state() == DataState::kOpen) {
+          OnStateChange();
         }
-        // a channel already open (announced or negotiated) fires open once bound
-        if (state == DataState::kOpen) {
-          _surfacedState.Changed(IsBound(), DataState::kConnecting);
-          Emit("open", state);
-        }
-        // delivers the messages received meanwhile, behind the open event
+        // libwebrtc: registering delivers the messages received meanwhile: after the open event, before the close one
         _channel->RegisterObserver(this);
+        OnStateChange();
       }));
     }));
   }
 
   RTCDataChannel::~RTCDataChannel() {
-    // unregistering waits for the network thread, where callbacks run: none can be running or start again
+    // race: unregistering waits for the network thread, where callbacks run, so none is running or starts after it
     BlockingCallOn(_factory->signalingThread(), [this]() {
-      // a newer wrapper of the channel may have taken its single observer slot
-      if (registry().TakeObserver(_channel.get(), this)) {
+      const bool stillTheObserver = registry().TakeObserver(_channel.get(), this);
+      if (stillTheObserver) {
         _channel->UnregisterObserver();
       }
     });
@@ -79,7 +71,7 @@ namespace python_webrtc {
         .def_property("binaryType", nogil_fn(&RTCDataChannel::GetBinaryType), nogil_fn(&RTCDataChannel::SetBinaryType))
         .def(
             "send",
-            // only bytes: the view must outlive the call without the GIL, which a bytearray's resize breaks
+            // cpython: a bytearray can be resized while the GIL is released, which breaks the view, so only bytes
             [](RTCDataChannel &self, const pybind11::bytes &data, bool binary) {
               const std::string_view view = data;
               const gil_release release;
@@ -101,6 +93,7 @@ namespace python_webrtc {
   }
 
   void RTCDataChannel::OnStateChange() {
+    AssertRunsOn(_factory->workerThread());
     auto state = _channel->state();
     {
       const std::scoped_lock lock(_closeMutex);
@@ -109,11 +102,11 @@ namespace python_webrtc {
       }
       auto previous = _lastState;
       SetStateLocked(state);
-      if (_closeRequested && state == DataState::kClosing) {
-        // closing locally has shown the closing state already, and fires no event
+      const bool shownByClose = _closeRequested && state == DataState::kClosing;
+      if (shownByClose) {
         return;
       }
-      _surfacedState.Changed(IsBound(), previous);
+      _surfacedState.KeepShowing(IsBound(), previous);
     }
 
     switch (state) {
@@ -121,7 +114,7 @@ namespace python_webrtc {
       Emit("open", state);
       break;
     case DataState::kClosing:
-      Parking::At("datachannel.closing");
+      Parking::StopHereIfHeld("datachannel.closing");
       Emit("closing", state);
       break;
     case DataState::kClosed: {
@@ -132,8 +125,8 @@ namespace python_webrtc {
         closedLocally = _closeRequested;
       }
       const bool detailed = error.error_detail() != webrtc::RTCErrorDetailType::NONE;
-      // closing locally isn't an error
-      if (!error.ok() && (detailed || !closedLocally)) {
+      const bool failed = !error.ok() && (detailed || !closedLocally);
+      if (failed) {
         if (!detailed) {
           error.set_error_detail(webrtc::RTCErrorDetailType::DATA_CHANNEL_FAILURE);
         }
@@ -151,7 +144,8 @@ namespace python_webrtc {
   }
 
   void RTCDataChannel::OnMessage(const webrtc::DataBuffer &buffer) {
-    // the buffer is refcounted, so it's shared with the loop thread without a copy
+    AssertRunsOn(_factory->workerThread());
+    // libwebrtc: the buffer is refcounted, so the loop thread shares it without a copy
     EmitConverted("message", [data = buffer.data, binary = buffer.binary]() -> pybind11::object {
       const auto *bytes = data.cdata<char>();
       if (binary) {
@@ -162,8 +156,7 @@ namespace python_webrtc {
   }
 
   void RTCDataChannel::OnBufferedAmountChange(uint64_t sentDataSize) {
-    // an internal event: Python decreases bufferedAmount as it handles it; with no loop to do so (unbound, or closed
-    // first), the amount drops as the record goes
+    AssertRunsOn(_factory->workerThread());
     Emit("_sent", std::make_shared<SentBytes>(weak_from_this(), sentDataSize));
   }
 
@@ -184,15 +177,16 @@ namespace python_webrtc {
 
   void RTCDataChannel::OnAnnounced() {
     const std::scoped_lock lock(_closeMutex);
-    // a channel announced by the remote peer is open when its datachannel event fires
+    // spec: a channel announced by the remote peer is open when its datachannel event fires
     if (_lastState == DataState::kConnecting || _lastState == DataState::kOpen) {
-      _surfacedState.Surface(DataState::kOpen);
+      _surfacedState.Show(DataState::kOpen);
     }
   }
 
   void RTCDataChannel::OnPeerConnectionClosed() {
+    _connectionClosed = true;
     Unbind();
-    _surfacedState.Reset();
+    _surfacedState.Clear();
   }
 
   void RTCDataChannel::SetMaxMessageSizeGetter(std::function<std::optional<double>()> getter) {
@@ -236,28 +230,29 @@ namespace python_webrtc {
   }
 
   webrtc::Priority RTCDataChannel::GetPriority() {
-    // splits at the midpoints between the DCEP priority values of W3C webrtc-priority (128, 256, 512, 1024)
-    constexpr int veryLowMax = 192;
-    constexpr int lowMax = 384;
-    constexpr int mediumMax = 768;
-    auto value = _channel->priority().value();
-    if (value <= veryLowMax) {
+    // spec: the ranges for an incoming channel (https://www.w3.org/TR/webrtc-priority/#rtcdatachannel-processing-steps)
+    constexpr int highestVeryLow = 128;
+    constexpr int highestLow = 256;
+    constexpr int highestMedium = 512;
+    const auto value = _channel->priority().value();
+    if (value <= highestVeryLow) {
       return webrtc::Priority::kVeryLow;
     }
-    if (value <= lowMax) {
+    if (value <= highestLow) {
       return webrtc::Priority::kLow;
     }
-    if (value <= mediumMax) {
+    if (value <= highestMedium) {
       return webrtc::Priority::kMedium;
     }
     return webrtc::Priority::kHigh;
   }
 
   RTCDataChannel::DataState RTCDataChannel::GetReadyState() {
-    auto state = _surfacedState.ShownOr(IsBound(), [this]() { return _channel->state(); });
+    auto state = _surfacedState.Read(IsBound(), [this]() { return _channel->state(); });
     const std::scoped_lock lock(_closeMutex);
-    // closed locally, though libwebrtc may not be told yet
-    if (_closeRequested && (state == DataState::kConnecting || state == DataState::kOpen)) {
+    const bool closingNotReportedYet =
+        _closeRequested && (state == DataState::kConnecting || state == DataState::kOpen);
+    if (closingNotReportedYet) {
       return DataState::kClosing;
     }
     return state;
@@ -265,12 +260,12 @@ namespace python_webrtc {
 
   void RTCDataChannel::SurfaceState(DataState state) {
     const std::scoped_lock lock(_closeMutex);
-    // an open event that was queued before closing locally doesn't reopen the channel
-    if (_closeRequested && state == DataState::kOpen) {
+    const bool queuedBeforeClose = _closeRequested && state == DataState::kOpen;
+    if (queuedBeforeClose) {
       return;
     }
     _openDelivered = _openDelivered || state == DataState::kOpen;
-    _surfacedState.Surface(state);
+    _surfacedState.Show(state);
   }
 
   bool RTCDataChannel::GetOpenDelivered() {
@@ -283,13 +278,13 @@ namespace python_webrtc {
   }
 
   std::string RTCDataChannel::GetBinaryType() {
-    return _binaryTypeBlob ? "blob" : "arraybuffer";
+    return _deliversBlobs ? "blob" : "arraybuffer";
   }
 
   void RTCDataChannel::SetBinaryType(const std::string &binaryType) {
-    // an enum attribute ignores values it doesn't have
+    // spec: an enum attribute ignores values it doesn't have
     if (binaryType == "blob" || binaryType == "arraybuffer") {
-      _binaryTypeBlob = binaryType == "blob";
+      _deliversBlobs = binaryType == "blob";
     }
   }
 
@@ -301,7 +296,10 @@ namespace python_webrtc {
     _bufferedAmountLowThreshold = threshold;
   }
 
-  bool RTCDataChannel::DecreaseBufferedAmount(uint64_t sent) {
+  RTCDataChannel::DroppedToThreshold RTCDataChannel::DecreaseBufferedAmount(uint64_t sent) {
+    if (_connectionClosed) {
+      return false;
+    }
     auto decrease = [sent](uint64_t value) { return value > sent ? value - sent : 0; };
     uint64_t amount = _bufferedAmount.load();
     uint64_t decreased = decrease(amount);
@@ -321,7 +319,7 @@ namespace python_webrtc {
 
   } // namespace
 
-  bool RTCDataChannel::Send(std::string_view data, bool binary) {
+  RTCDataChannel::IsOnlyQueuedMessage RTCDataChannel::Send(std::string_view data, bool binary) {
     if (GetReadyState() != DataState::kOpen) {
       throw RTCException(webrtc::RTCErrorType::INVALID_STATE, "RTCDataChannel.readyState is not 'open'");
     }
@@ -332,22 +330,22 @@ namespace python_webrtc {
       throw pybind11::type_error("The message is larger than the maxMessageSize of the SCTP transport");
     }
 
-    // a full queue fails the send, rather than libwebrtc closing the channel with an error
+    // libwebrtc: it closes the channel with an error once its queue is full, so the send fails first
     if (_bufferedAmount + data.size() > webrtc::DataChannelInterface::MaxSendQueueSize()) {
       throw sendQueueFullError();
     }
-    auto queued = _bufferedAmount.fetch_add(data.size());
+    const bool isOnlyQueued = _bufferedAmount.fetch_add(data.size()) == 0;
     webrtc::DataBuffer buffer(webrtc::CopyOnWriteBuffer(data.data(), data.size()), binary);
     {
       const std::scoped_lock lock(_closeMutex);
-      // announced, not yet opened by libwebrtc
-      if (_lastState == DataState::kConnecting) {
-        _held.push_back(std::move(buffer));
-        return queued == 0;
+      const bool announcedNotOpened = _lastState == DataState::kConnecting;
+      if (announcedNotOpened) {
+        _heldUntilOpen.push_back(std::move(buffer));
+        return isOnlyQueued;
       }
     }
     SendNow(std::move(buffer));
-    return queued == 0;
+    return isOnlyQueued;
   }
 
   void RTCDataChannel::SendNow(webrtc::DataBuffer buffer) {
@@ -360,13 +358,14 @@ namespace python_webrtc {
     if (post) {
       _factory->workerThread()->PostTask([weak = weak_from_this()]() {
         if (auto self = weak.lock()) {
-          self->SendOutgoing();
+          AssertRunsOn(self->_factory->workerThread());
+          self->SendOutgoingInOneTask();
         }
       });
     }
   }
 
-  void RTCDataChannel::SendOutgoing() {
+  void RTCDataChannel::SendOutgoingInOneTask() {
     std::vector<webrtc::DataBuffer> outgoing;
     {
       const std::scoped_lock lock(_outgoingMutex);
@@ -382,32 +381,29 @@ namespace python_webrtc {
     if (state == DataState::kConnecting) {
       return;
     }
-    for (auto &buffer : std::exchange(_held, {})) {
+    for (auto &buffer : std::exchange(_heldUntilOpen, {})) {
       if (state == DataState::kOpen) {
         SendNow(std::move(buffer));
-      } else {
-        DecreaseBufferedAmount(buffer.size());
       }
     }
     if (std::exchange(_closeOnceOpen, false) && state == DataState::kOpen) {
-      // after the task that sends them
+      // race: posted behind the task that sends what was held
       _factory->workerThread()->PostTask([channel = _channel]() { channel->Close(); });
     }
   }
 
   void RTCDataChannel::Close() {
-    // read before locking: it's a call to the signaling thread, which takes the lock in OnStateChange
+    // race: read before locking, as it waits for the network thread, which may be waiting for the lock
     auto current = _channel->state();
     {
       const std::scoped_lock lock(_closeMutex);
-      auto state = _surfacedState.Get(current);
+      auto state = _surfacedState.ShownOr(current);
       if (state == DataState::kClosing || state == DataState::kClosed) {
         return;
       }
       _closeRequested = true;
-      _surfacedState.Surface(DataState::kClosing);
-      if (!_held.empty()) {
-        // once libwebrtc opens the channel and they're queued on it: closing sends what's queued first
+      _surfacedState.Show(DataState::kClosing);
+      if (!_heldUntilOpen.empty()) {
         _closeOnceOpen = true;
         return;
       }

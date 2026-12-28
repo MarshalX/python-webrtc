@@ -39,11 +39,11 @@ class Suite(NamedTuple):
     render: Callable[..., list[str]]
     figures: Callable[..., list[Figure]]
     cases: Callable[..., list[str]]
-    #: the libraries in the results of a run
-    libraries: Callable[..., list[str]] = _libraries
-    #: the results of two runs, a library's from the newer one if it has them
-    merge: Callable[..., object] = _merge
+    libraries_with_results: Callable[..., list[str]] = _libraries
+    merge_newer: Callable[..., object] = _merge
 
+
+DATE_TO_COMMIT = slice(2, None)
 
 SUITES = {
     'setup': Suite(
@@ -75,7 +75,6 @@ class Run(TypedDict):
     """A results file."""
 
     manifest: Manifest
-    #: the results of each suite that ran, by name
     suites: dict[str, object]
 
 
@@ -83,10 +82,8 @@ class Newest(NamedTuple):
     """Each library's newest results in a suite, and the runs they came from."""
 
     data: object
-    #: every library's version, from the newest run that has it
-    libraries: dict[str, Hello]
-    #: the runs, oldest first, with the libraries each gave
-    sources: list[tuple[Manifest, list[str]]]
+    newest_versions: dict[str, Hello]
+    sources_oldest_first: list[tuple[Manifest, list[str]]]
 
 
 def newest(paths: Iterable[pathlib.Path]) -> dict[str, Newest]:
@@ -98,20 +95,19 @@ def newest(paths: Iterable[pathlib.Path]) -> dict[str, Newest]:
         full = [run for run in with_suite if not run['manifest']['quick']]
         chosen = full if len(full) != 0 else with_suite
         if len(chosen) != 0:
-            found[name] = _merged(name, suite, chosen)
+            found[name] = _merge_newest_of_each_library(name, suite, chosen)
     return found
 
 
-def _merged(name: str, suite: Suite, runs: list[Run]) -> Newest:
-    """The suite's results of the runs, oldest first, each library's from the newest run that has it."""
+def _merge_newest_of_each_library(name: str, suite: Suite, runs: list[Run]) -> Newest:
     data: object = None
     versions: dict[str, Hello] = {}
     given: dict[str, int] = {}
     for index, run in enumerate(runs):
         part = run['suites'][name]
-        data = part if data is None else suite.merge(data, part)
+        data = part if data is None else suite.merge_newer(data, part)
         versions.update(run['manifest']['libraries'])
-        given.update(dict.fromkeys(suite.libraries(part), index))
+        given.update(dict.fromkeys(suite.libraries_with_results(part), index))
 
     sources: list[tuple[Manifest, list[str]]] = []
     for index, run in enumerate(runs):
@@ -121,14 +117,9 @@ def _merged(name: str, suite: Suite, runs: list[Run]) -> Newest:
     return Newest(data, versions, sources)
 
 
-def _run_details(row: list[str]) -> list[str]:
-    """The date, the runs, the machine and the commit of a row of the runs table."""
-    return row[2:]
-
-
 def _run_rows(name: str, found: Newest) -> list[list[str]]:
     rows: list[list[str]] = []
-    for manifest, libraries in found.sources:
+    for manifest, libraries in found.sources_oldest_first:
         go = f', {manifest["go"]}' if manifest['go'] is not None else ''
         runs = 'quick' if manifest['quick'] else str(manifest['repeat'])
         machine = f'{manifest["machine"]}{go}'
@@ -147,9 +138,9 @@ def render(paths: Iterable[pathlib.Path]) -> str:
         f"Medians; % columns are of {markdown.BASELINE}'s. How: [README](README.md#method).",
         '',
     ]
-    if len({tuple(_run_details(row)) for row in runs}) == 1:
-        # one run for every suite and library: a line
-        date, repeats, machine, commit = _run_details(runs[0])
+    one_run_for_everything = len({tuple(row[DATE_TO_COMMIT]) for row in runs}) == 1
+    if one_run_for_everything:
+        date, repeats, machine, commit = runs[0][DATE_TO_COMMIT]
         lines += [f'{date}, {repeats} runs a case, {machine}, commit {commit}.', '']
     else:
         lines += markdown.table(['Suite', 'Libraries', 'Date', 'Runs', 'Machine', 'Commit'], runs)
@@ -157,6 +148,6 @@ def render(paths: Iterable[pathlib.Path]) -> str:
     for name, suite in SUITES.items():
         results = found.get(name)
         if results is not None:
-            lines += [f'## {suite.title}', '', *suite.render(results.data, results.libraries)]
+            lines += [f'## {suite.title}', '', *suite.render(results.data, results.newest_versions)]
 
     return '\n'.join(lines)

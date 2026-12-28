@@ -94,7 +94,32 @@ The state of a connection is in {attr}`~webrtc.RTCPeerConnection.connection_stat
 @pc.on('connectionstatechange')
 def on_state(_event):
     if pc.connection_state == 'failed':
-        pc.restart_ice()
+        pc.close()
+```
+
+To survive a change of network, restart ICE first, and give up if that doesn't help. The restart negotiates again, so
+it needs the peer to answer over your signalling channel:
+
+```python
+SECONDS_TO_RECONNECT = 10
+restarts = 0
+
+@pc.on('connectionstatechange')
+async def on_state(_event):
+    global restarts
+    if pc.connection_state == 'connected':
+        restarts = 0
+    if pc.connection_state != 'failed':
+        return
+    if restarts > 0:
+        pc.close()
+        return
+
+    restarts += 1
+    pc.restart_ice()
+    await asyncio.sleep(SECONDS_TO_RECONNECT)
+    if pc.connection_state != 'connected':
+        pc.close()
 ```
 
 Enums are strings: `pc.connection_state == webrtc.RTCPeerConnectionState.connected` and
@@ -120,4 +145,14 @@ to connect again.
 
 Calls pending when the connection closes are cancelled: they raise {obj}`asyncio.CancelledError`.
 
-A connection with handlers or a call in flight stays alive until it's closed (see [Events](events.md)).
+An open connection holds sockets and memory. If its peer vanishes, it becomes `'failed'` but stays open, even when
+nothing references it (see [Events](events.md)), so close it. A server that forgets to runs out of file descriptors,
+and then new connections never connect. `async with` closes a connection even after an error:
+
+```python
+async with webrtc.RTCPeerConnection() as pc:
+    ...
+```
+
+A forgotten connection emits a {obj}`ResourceWarning` once its event loop closed and it's garbage collected. Python hides
+these by default: run with `python -X dev` to see them. A connection that lives until the interpreter exits emits none.

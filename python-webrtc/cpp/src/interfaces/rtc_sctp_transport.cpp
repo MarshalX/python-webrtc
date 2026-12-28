@@ -6,6 +6,7 @@
 //
 
 #include "rtc_sctp_transport.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "../utils/parking.h"
@@ -16,7 +17,7 @@ namespace python_webrtc {
                                      webrtc::scoped_refptr<webrtc::SctpTransportInterface> transport)
       : _factory(std::move(factory)), _transport(std::move(transport)) {
     webrtc::scoped_refptr<webrtc::DtlsTransportInterface> dtlsTransport;
-    BlockingCallOn(_factory->workerThread(), [this, &dtlsTransport]() {
+    BlockingCallOn(_factory->workerThread(), [this, &dtlsTransport]() RTC_RUN_ON(_factory->workerThread()) {
       dtlsTransport = _transport->dtls_transport();
       _transport->RegisterObserver(this);
       registry().SetObserver(_transport.get(), this);
@@ -24,9 +25,8 @@ namespace python_webrtc {
       const auto information = _transport->Information();
       _lastState = information.state();
       _lastMaxChannels = information.MaxChannels();
-      // shown until its first change, unless read unbound
-      _surfacedState.Changed(true, _lastState);
-      _surfacedMaxChannels.Changed(true, _lastMaxChannels);
+      _surfacedState.ShowUntilFirstEvent(_lastState);
+      _surfacedMaxChannels.ShowUntilFirstEvent(_lastMaxChannels);
 
       if (_lastState == webrtc::SctpTransportState::kClosed) {
         Stop();
@@ -37,8 +37,7 @@ namespace python_webrtc {
   }
 
   RTCSctpTransport::~RTCSctpTransport() {
-    // callbacks run on the network thread, so after this none of them can be running or start again
-    BlockingCallOn(_factory->workerThread(), [this]() { Stop(); });
+    BlockingCallOn(_factory->workerThread(), [this]() RTC_RUN_ON(_factory->workerThread()) { Stop(); });
 
     _dtlsTransport = nullptr;
     _transport = nullptr;
@@ -61,21 +60,22 @@ namespace python_webrtc {
   }
 
   void RTCSctpTransport::Stop() {
-    // a newer wrapper of the transport may have taken its single observer slot
-    if (_observing && registry().TakeObserver(_transport.get(), this)) {
+    const bool stillTheObserver = _observing && registry().TakeObserver(_transport.get(), this);
+    if (stillTheObserver) {
       _transport->UnregisterObserver();
     }
     _observing = false;
   }
 
   void RTCSctpTransport::OnStateChange(webrtc::SctpTransportInformation info) {
+    AssertRunsOn(_factory->workerThread());
     if (info.state() != _lastState) {
-      _surfacedState.Changed(IsBound(), _lastState);
-      _surfacedMaxChannels.Changed(IsBound(), _lastMaxChannels);
+      _surfacedState.KeepShowing(IsBound(), _lastState);
+      _surfacedMaxChannels.KeepShowing(IsBound(), _lastMaxChannels);
       _lastState = info.state();
       _lastMaxChannels = info.MaxChannels();
       if (info.state() == webrtc::SctpTransportState::kConnected) {
-        Parking::At("sctp.connected");
+        Parking::StopHereIfHeld("sctp.connected");
       }
       Emit("statechange", info.state(), info.MaxChannels());
     }
@@ -87,8 +87,8 @@ namespace python_webrtc {
 
   void RTCSctpTransport::OnPeerConnectionClosed() {
     Unbind();
-    _surfacedState.Reset();
-    _surfacedMaxChannels.Reset();
+    _surfacedState.Clear();
+    _surfacedMaxChannels.Clear();
   }
 
   std::shared_ptr<RTCDtlsTransport> RTCSctpTransport::GetTransport() {
@@ -96,17 +96,17 @@ namespace python_webrtc {
   }
 
   webrtc::SctpTransportInformation RTCSctpTransport::Information() {
-    // the information is owned by the network thread
+    // libwebrtc: the network thread owns the information
     return BlockingCallOn(_factory->workerThread(), [this]() { return _transport->Information(); });
   }
 
   webrtc::SctpTransportState RTCSctpTransport::GetState() {
-    return _surfacedState.ShownOr(IsBound(), [this]() { return Information().state(); });
+    return _surfacedState.Read(IsBound(), [this]() { return Information().state(); });
   }
 
   void RTCSctpTransport::SurfaceState(webrtc::SctpTransportState state, std::optional<int> maxChannels) {
-    _surfacedState.Surface(state);
-    _surfacedMaxChannels.Surface(maxChannels);
+    _surfacedState.Show(state);
+    _surfacedMaxChannels.Show(maxChannels);
   }
 
   std::optional<double> RTCSctpTransport::GetMaxMessageSize() {
@@ -119,12 +119,13 @@ namespace python_webrtc {
   }
 
   std::optional<int> RTCSctpTransport::GetMaxChannels() {
-    // known once connected, as Python sees the state change along with its event
     auto state = GetState();
-    if (state == webrtc::SctpTransportState::kNew || state == webrtc::SctpTransportState::kConnecting) {
+    const bool notConnectedYet =
+        state == webrtc::SctpTransportState::kNew || state == webrtc::SctpTransportState::kConnecting;
+    if (notConnectedYet) {
       return {};
     }
-    return _surfacedMaxChannels.ShownOr(IsBound(), [this]() { return Information().MaxChannels(); });
+    return _surfacedMaxChannels.Read(IsBound(), [this]() { return Information().MaxChannels(); });
   }
 
 } // namespace python_webrtc

@@ -9,15 +9,14 @@
 
 #include "../media/encoded_frame.h"
 #include "../media/frame_transformer_bridge.h"
-#include "../media/media_stream_track_processor.h"
 #include "../media/rtc_rtp_script_transform.h"
 #include "../media/sframe_transform.h"
-#include "../media/track_generator.h"
 #include "../media/video_frame_buffer.h"
 #include "../utils/gil.h"
 #include "../utils/native_object.h"
 #include "media_stream.h"
 #include "media_stream_track.h"
+#include "media_stream_track_processor.h"
 #include "peer_connection_factory.h"
 #include "rtc_data_channel.h"
 #include "rtc_dtls_transport.h"
@@ -28,6 +27,7 @@
 #include "rtc_rtp_sender.h"
 #include "rtc_rtp_transceiver.h"
 #include "rtc_sctp_transport.h"
+#include "track_generator.h"
 
 #include <map>
 #include <string>
@@ -50,7 +50,6 @@ namespace python_webrtc {
     RTCDataChannel::Init(m);
     RTCPeerConnection::Init(m);
 
-    // the native objects alive, by type, so tests can check that none leaks
     m.def(
         "_alive",
         []() {
@@ -68,4 +67,10 @@ namespace python_webrtc {
         },
         nogil());
   }
+
+  void Interfaces::InitFrameReadersAndWriters(pybind11::module &m) {
+    MediaStreamTrackProcessor::Init(m);
+    TrackGenerator::Init(m);
+  }
+
 } // namespace python_webrtc

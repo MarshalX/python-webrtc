@@ -14,7 +14,6 @@
 
 namespace python_webrtc {
 
-  // The structs of api/rtp_parameters.h as plain values; webrtc.models.rtp_parameters converts them to Python models
   void bindRtpParameters(pybind11::module &m);
 
 } // namespace python_webrtc

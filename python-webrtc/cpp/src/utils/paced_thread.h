@@ -15,12 +15,12 @@
 #include <thread>
 #include <utility>
 
+#include <rtc_base/thread_annotations.h>
+
 #include "libwebrtc_thread.h"
 
 namespace python_webrtc {
 
-  // A thread calling a function at a steady pace (the synthetic microphone and camera), stopped when destroyed.
-  // The function runs on the thread only, so it may keep its state in its captures.
   class PacedThread {
   public:
     ~PacedThread() {
@@ -39,23 +39,22 @@ namespace python_webrtc {
     PacedThread(const PacedThread &) = delete;
     PacedThread &operator=(const PacedThread &) = delete;
 
-    // the first call is right away
     void Start(std::chrono::microseconds interval, std::function<void()> tick) {
       _thread = std::thread([this, interval, tick = std::move(tick)]() {
         TagNativeThread();
-        auto next = std::chrono::steady_clock::now();
+        auto nextTick = std::chrono::steady_clock::now();
         while (true) {
           {
             std::unique_lock<std::mutex> lock(_mutex);
-            if (_stop.wait_until(lock, next, [this]() { return _stopping; })) {
+            if (_stop.wait_until(lock, nextTick, [this]() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex) { return _stopping; })) {
               return;
             }
           }
           const auto now = std::chrono::steady_clock::now();
-          if (now - next > kLongestLagCaughtUp) {
-            next = now;
+          if (now - nextTick > kLongestLagCaughtUp) {
+            nextTick = now;
           }
-          next += interval;
+          nextTick += interval;
           tick();
         }
       });
@@ -66,7 +65,7 @@ namespace python_webrtc {
 
     std::mutex _mutex;
     std::condition_variable _stop;
-    bool _stopping = false;
+    bool _stopping RTC_GUARDED_BY(_mutex) = false;
     std::thread _thread;
   };
 

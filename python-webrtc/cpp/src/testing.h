@@ -10,11 +10,21 @@
 
 #include <pybind11/pybind11.h>
 
+#include <cstdint>
+#include <string>
+
 namespace python_webrtc {
+
+  class RTCPeerConnection;
 
   class Testing {
   public:
     static void Init(pybind11::module &m);
+
+  private:
+    static void AnnounceDataChannel(RTCPeerConnection &connection, const std::string &label, uint16_t priority);
+
+    static void BindDataChannels(pybind11::module &testing);
   };
 
 } // namespace python_webrtc

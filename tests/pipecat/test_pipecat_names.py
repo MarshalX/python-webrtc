@@ -7,7 +7,8 @@
 
 """The framework's names the package uses, and the package's names it imports, so a bump fails here first.
 
-``IMPORTED`` rows cite ``path:line`` at 6f777a0 (1.15.0); a row goes when its use does.
+The framework's private names keep the package behaving as the framework's own transports. ``IMPORTED`` rows cite
+``path:line`` at 6f777a0 (1.15.0); a row goes when its use does.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ import pytest
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.transports.base_transport import TransportParams
 
-from tests.isolation import isolated
-from webrtc.pipecat import install_alias
+from tests.helpers.isolation import isolated
+from webrtc.pipecat import SmallWebRTCConnection, install_alias
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,6 @@ class Name:
     name: str
 
 
-#: the private ones keep it behaving as the framework's own transports
 USED = [
     Name('pipecat.audio.utils', 'create_stream_resampler'),
     Name('pipecat.frames.frames', 'CancelFrame'),
@@ -187,6 +187,12 @@ def test_the_frame_fields_used_are_there(frame: str, fields: list[str]) -> None:
 @pytest.mark.parametrize('row', IMPORTED, ids=imported_id)
 def test_a_name_imported_is_ours(row: Imported) -> None:
     _ = lookup(importlib.import_module(f'webrtc.pipecat.{row.module}'), row.name)
+
+
+def test_the_transport_module_has_the_connection() -> None:
+    module = importlib.import_module('webrtc.pipecat.transport')
+
+    assert module.SmallWebRTCConnection is SmallWebRTCConnection
 
 
 @isolated

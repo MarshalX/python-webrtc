@@ -15,6 +15,7 @@
 
 #include "../enums/enums.h"
 #include "../media/relayed_video_track.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "rtc_peer_connection/rtc_peer_connection.h"
 
@@ -22,7 +23,7 @@ namespace python_webrtc {
 
   namespace {
 
-    // only the encoding members setParameters may change, the rest keep their current values
+    // spec: setParameters() may change only these members, the rest are read-only
     void applySettable(const webrtc::RtpEncodingParameters &requested, webrtc::RtpEncodingParameters &current) {
       current.active = requested.active;
       current.request_key_frame = requested.request_key_frame;
@@ -34,6 +35,12 @@ namespace python_webrtc {
       current.network_priority = requested.network_priority;
       current.adaptive_ptime = requested.adaptive_ptime;
       current.codec = requested.codec;
+    }
+
+    bool HaveSameLayers(const std::vector<webrtc::RtpEncodingParameters> &encodings,
+                        const std::vector<webrtc::RtpEncodingParameters> &others) {
+      return std::ranges::equal(encodings, others, {}, &webrtc::RtpEncodingParameters::rid,
+                                &webrtc::RtpEncodingParameters::rid);
     }
 
   } // namespace
@@ -59,7 +66,7 @@ namespace python_webrtc {
         .def_property_readonly("transform", nogil_fn(&RTCRtpSender::GetTransform))
         .def("_setTransform", &RTCRtpSender::SetTransform, nogil(), pybind11::arg("transform").none(true),
              "Sets the transform and returns the one it replaced.")
-        .def("_transceiverStopped", &RTCRtpSender::IsTransceiverStopped, nogil())
+        .def("_transceiverStopped", &RTCRtpSender::IsTransceiverStoppingOrGone, nogil())
         .def("_lastParameters", &RTCRtpSender::GetLastParameters, nogil())
         .def("_expireParameters", &RTCRtpSender::ExpireParameters, nogil(),
              pybind11::arg("transactionId") = std::nullopt)
@@ -103,7 +110,7 @@ namespace python_webrtc {
     if (auto *relayed = dynamic_cast<RelayedVideoTrack *>(track.get())) {
       track = relayed->track();
     }
-    // wrapped out of the lock: wrapping may wait for the signaling thread
+    // race: wrapped out of the lock, as wrapping may wait for the signaling thread
     auto wrapper = MediaStreamTrack::registry().GetOrCreate(_factory, track);
 
     const std::scoped_lock lock(_mutex);
@@ -140,7 +147,7 @@ namespace python_webrtc {
 
   std::shared_ptr<RTCDTMFSender> RTCRtpSender::GetDtmf() {
     auto dtmf = _sender->GetDtmfSender();
-    // see GetTrack
+    // race: wrapped out of the lock, as wrapping may wait for the signaling thread
     auto wrapper = RTCDTMFSender::registry().GetOrCreate(_factory, dtmf);
     const std::scoped_lock lock(_mutex);
     if (wrapper && _dtmf != wrapper) {
@@ -152,18 +159,18 @@ namespace python_webrtc {
 
   webrtc::RtpParameters RTCRtpSender::GetParameters() {
     {
-      // the same parameters until they expire
       const std::scoped_lock lock(_mutex);
-      if (_lastParameters && !_lastParametersExpired) {
+      const bool stillValid = _lastParameters && !_lastParametersExpired;
+      if (stillValid) {
         return *_lastParameters;
       }
     }
     auto parameters = _sender->GetParameters();
-    // the negotiated codecs this side can send (libwebrtc also lists remote codecs it doesn't know),
-    // read out of the lock: it's a call to the signaling thread
     auto connection = GetConnection();
+    // race: read out of the lock, as it waits for the signaling thread
     auto negotiated = connection ? connection->NegotiatedCodecs(_sender) : std::vector<webrtc::RtpCodecParameters>();
     if (!negotiated.empty()) {
+      // libwebrtc: it also lists the remote codecs it doesn't know
       parameters.codecs = std::move(negotiated);
     }
     const std::scoped_lock lock(_mutex);
@@ -177,9 +184,9 @@ namespace python_webrtc {
     return _lastParameters;
   }
 
-  void RTCRtpSender::ExpireParameters(const std::optional<std::string> &transactionId) {
+  void RTCRtpSender::ExpireParameters(const std::optional<std::string> &onlyOfTransactionId) {
     const std::scoped_lock lock(_mutex);
-    if (_lastParameters && (!transactionId || _lastParameters->transaction_id == *transactionId)) {
+    if (_lastParameters && (!onlyOfTransactionId || _lastParameters->transaction_id == *onlyOfTransactionId)) {
       _lastParametersExpired = true;
     }
   }
@@ -205,24 +212,19 @@ namespace python_webrtc {
         return;
       }
     }
-    // libwebrtc takes the transaction id of its own last parameters, once
+    // libwebrtc: it takes its own last parameters, once; what isn't settable, like SSRCs, may have changed since
     auto current = _sender->GetParameters();
-    // libwebrtc aborts the process on encodings that don't match its layers (like after renegotiation)
-    bool sameLayers = current.encodings.size() == parameters.encodings.size();
-    for (size_t i = 0; sameLayers && i < current.encodings.size(); ++i) {
-      sameLayers = current.encodings[i].rid == parameters.encodings[i].rid;
-    }
-    if (!sameLayers) {
+    // libwebrtc: it aborts the process on encodings that don't match its layers, like after renegotiation
+    if (!HaveSameLayers(current.encodings, parameters.encodings)) {
       completion.Fail(RTCCallbackException(webrtc::RTCErrorType::INVALID_MODIFICATION,
                                            "The encodings of the sender changed since getParameters()"));
       return;
     }
-    // the rest, like SSRCs, may have changed since getParameters
     for (size_t i = 0; i < current.encodings.size(); ++i) {
       applySettable(parameters.encodings[i], current.encodings[i]);
     }
     current.degradation_preference = parameters.degradation_preference;
-    // without a media channel (e.g. after a rollback) libwebrtc drops the callback: fails as abandoned
+    // libwebrtc: without a media channel, like after a rollback, it drops the callback, which fails as abandoned
     _sender->SetParametersAsync(current, [completion = std::move(completion)](webrtc::RTCError error) mutable {
       if (error.ok()) {
         completion.Succeed();
@@ -232,7 +234,8 @@ namespace python_webrtc {
     });
   }
 
-  bool RTCRtpSender::ReplaceTrack(std::optional<std::reference_wrapper<MediaStreamTrack>> track) {
+  RTCRtpSender::TrackIsUsable
+  RTCRtpSender::ReplaceTrack(std::optional<std::reference_wrapper<MediaStreamTrack>> track) {
     if (!_sender->SetTrack(track ? track->get().SentTrack().get() : nullptr)) {
       return false;
     }
@@ -258,7 +261,7 @@ namespace python_webrtc {
     connection->CollectStats(_sender, std::move(completion));
   }
 
-  bool RTCRtpSender::IsTransceiverStopped() {
+  bool RTCRtpSender::IsTransceiverStoppingOrGone() {
     auto connection = GetConnection();
     auto state = connection ? connection->ShownTransceiver(*this) : TransceiverState::Gone();
     return state.stopping || state.stopped;
@@ -271,19 +274,24 @@ namespace python_webrtc {
     source.generateKeyFrame = [weak = weak_from_this()](const std::vector<std::string> &rids) {
       auto self = weak.lock();
       if (!self) {
-        return FrameSource::KeyFrameResult::kRequested;
+        return true;
       }
       auto encodings = self->_sender->GetParameters().encodings;
+      const bool stopped = encodings.empty();
+      if (stopped) {
+        return true;
+      }
+      // libwebrtc: a single encoding may keep the rid of simulcast negotiated away
+      const bool simulcast = encodings.size() > 1;
       for (const auto &rid : rids) {
-        // a single encoding is no layer of a rid, even if it kept the rid of simulcast negotiated away
-        if (encodings.size() < 2 ||
-            std::ranges::none_of(encodings, [&](const auto &encoding) { return encoding.rid == rid; })) {
-          return FrameSource::KeyFrameResult::kUnknownRid;
+        const bool known = std::ranges::any_of(encodings, [&](const auto &encoding) { return encoding.rid == rid; });
+        if (!simulcast || !known) {
+          return false;
         }
       }
-      // fails only for a rid, checked above
+      // libwebrtc: it fails only for an unknown rid, checked above
       (void)self->_sender->GenerateKeyFrame(rids);
-      return FrameSource::KeyFrameResult::kRequested;
+      return true;
     };
     return source;
   }

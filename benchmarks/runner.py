@@ -51,7 +51,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCHMARKS = ROOT / 'benchmarks'
 RESULTS = BENCHMARKS / 'results'
 LIBRARIES = ('wrtc', 'aiortc', 'pion', 'libdatachannel', 'webrtc-rs')
-#: the libraries whose drivers send and receive audio and video; the others have data channels only
 MEDIA_LIBRARIES = ('wrtc', 'aiortc', 'pion')
 AIORTC_VENV = BENCHMARKS / '.venv-aiortc'
 EXE = '.exe' if sys.platform == 'win32' else ''
@@ -110,8 +109,7 @@ def _fetch_libdatachannel(vendor: pathlib.Path) -> None:
     subprocess.run([*clone, *shallow], check=True)
 
 
-def _openssl_root() -> list[str]:
-    """Where CMake finds OpenSSL on macOS, which ships none: Homebrew's, if installed."""
+def _openssl_of_homebrew() -> list[str]:
     if sys.platform != 'darwin':
         return []
     brew = shutil.which('brew')
@@ -133,17 +131,20 @@ def build_libdatachannel() -> pathlib.Path:
         build = source / 'build'
         generator: list[str] = ['-G', 'Ninja'] if shutil.which('ninja') is not None else []
         configure = [cmake, '-S', str(source), '-B', str(build), *generator, '-DCMAKE_BUILD_TYPE=Release']
-        subprocess.run([*configure, *_openssl_root()], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([*configure, *_openssl_of_homebrew()], check=True, stdout=subprocess.DEVNULL)
 
         compile_ = [cmake, '--build', str(build), '--config', 'Release', '--target', 'libdatachannel-driver']
-        subprocess.run([*compile_, '--parallel', _build_jobs()], check=True)
+        subprocess.run([*compile_, '--parallel', _every_core_unless_limited()], check=True)
     return LIBDATACHANNEL_BINARY
 
 
-def _build_jobs() -> str:
-    """Every core, as cargo uses, unless ``CMAKE_BUILD_PARALLEL_LEVEL`` says otherwise."""
+def _every_core_unless_limited() -> str:
     cores = os.cpu_count()
     return os.environ.get('CMAKE_BUILD_PARALLEL_LEVEL', str(cores if cores is not None else 1))
+
+
+def _mark_as_newer_than_its_sources(binary: pathlib.Path) -> None:
+    binary.touch()
 
 
 def build_webrtc_rs() -> pathlib.Path:
@@ -154,8 +155,7 @@ def build_webrtc_rs() -> pathlib.Path:
     if _stale(WEBRTC_RS_BINARY, sources):
         cargo = _tool('cargo', 'webrtc-rs')
         subprocess.run([cargo, 'build', '--release', '--locked'], cwd=source, check=True)
-        # cargo leaves a binary that's up to date untouched
-        WEBRTC_RS_BINARY.touch()
+        _mark_as_newer_than_its_sources(WEBRTC_RS_BINARY)
     return WEBRTC_RS_BINARY
 
 

@@ -37,11 +37,8 @@ namespace python_webrtc {
 
   enum class RTCIceComponent : uint8_t { kRtp, kRtcp };
 
-  // the media type of a kind of track ("audio" or "video")
   std::optional<webrtc::MediaType> mediaTypeOf(const std::string &kind);
 
-  // A C++ enum that Python sees as the str enum `name` of webrtc.enums, converted by the values listed here.
-  // Every file that binds one must include this header, or pybind11 silently uses its own caster.
   template <typename T>
   struct StrEnum {};
 
@@ -212,7 +209,7 @@ namespace python_webrtc {
     static constexpr auto name = pybind11::detail::const_name("RTCSctpTransportState");
     static constexpr auto values = std::to_array<std::pair<State, const char *>>({
         {State::kConnecting, "connecting"},
-        // libwebrtc only: the transport is connecting from its creation in the specification
+        // spec: a transport is connecting from its creation, there is no "new"
         {State::kNew, "connecting"},
         {State::kConnected, "connected"},
         {State::kClosed, "closed"},
@@ -254,7 +251,6 @@ namespace python_webrtc {
     });
   };
 
-  // NONE is None in Python
   template <>
   struct StrEnum<webrtc::RTCErrorDetailType> {
     using Detail = webrtc::RTCErrorDetailType;
@@ -316,7 +312,6 @@ namespace python_webrtc {
 
 namespace pybind11::detail {
 
-  // not the caster of py::enum_ and py::native_enum
   template <typename T>
   struct type_caster_enum_type_enabled<T, enable_if_t<python_webrtc::IsStrEnum<T>::value>> : std::false_type {};
 
@@ -327,8 +322,7 @@ namespace pybind11::detail {
   public:
     PYBIND11_TYPE_CASTER(T, const_name("webrtc.enums.") + Enum::name);
 
-    // a member of the Python enum, or its value: like a wrong type, another string is a TypeError (as it is for
-    // a WebIDL enum)
+    // spec: an unknown string is a TypeError, as for a WebIDL enum
     bool load(handle src, bool /*unused*/) {
       if (!isinstance<str>(src)) {
         return false;
@@ -345,9 +339,8 @@ namespace pybind11::detail {
 
     static handle cast(T src, return_value_policy /*unused*/, handle /*unused*/) {
       using Members = std::array<object, Enum::values.size()>;
-      PYBIND11_CONSTINIT static gil_safe_call_once_and_store<Members> storage;
-      // looked up on the first conversion, as webrtc.enums may be imported after this module
-      const auto &members = storage
+      PYBIND11_CONSTINIT static gil_safe_call_once_and_store<Members> importedOnFirstCast;
+      const auto &members = importedOnFirstCast
                                 .call_once_and_store_result([]() {
                                   auto type = module_::import("webrtc.enums").attr(Enum::name.text);
                                   Members result;

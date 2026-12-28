@@ -20,8 +20,7 @@ import sys
 import threading
 import time
 
-#: More than the self-test's memory limit
-MEMORY_MB = 300
+MORE_MB_THAN_THE_SELF_TEST_ALLOWS = 300
 
 
 def deadlock(_seed: int) -> None:
@@ -46,7 +45,7 @@ def leak(_seed: int) -> None:
 
 def memory(_seed: int) -> None:
     """Keeps more memory than allowed, and keeps talking so it isn't a hang."""
-    block = b'x' * (MEMORY_MB << 20)
+    block = b'x' * (MORE_MB_THAN_THE_SELF_TEST_ALLOWS << 20)
     while True:
         print(f'holding {len(block)} bytes')
         time.sleep(1)

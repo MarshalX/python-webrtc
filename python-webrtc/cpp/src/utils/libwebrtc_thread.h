@@ -8,13 +8,14 @@
 #ifndef PYTHON_WEBRTC_UTILS_LIBWEBRTC_THREAD_H_
 #define PYTHON_WEBRTC_UTILS_LIBWEBRTC_THREAD_H_
 
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <utility>
 
 #include <pybind11/pybind11.h>
+
+#include <rtc_base/thread_annotations.h>
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define WRTC_SANITIZED
@@ -38,13 +39,12 @@ namespace python_webrtc {
     return held;
   }
 
-  // for mutexes libwebrtc threads take (see BlockingCallOn)
   template <typename M>
-  class TrackedLock {
+  class RTC_SCOPED_LOCKABLE TrackedLock {
   public:
-    explicit TrackedLock(M &mutex) : _lock(mutex) { HeldTrackedLocks()++; }
+    explicit TrackedLock(M &mutex) RTC_EXCLUSIVE_LOCK_FUNCTION(mutex) : _lock(mutex) { HeldTrackedLocks()++; }
 
-    ~TrackedLock() { HeldTrackedLocks()--; }
+    ~TrackedLock() RTC_UNLOCK_FUNCTION() { HeldTrackedLocks()--; }
 
     TrackedLock(const TrackedLock &) = delete;
     TrackedLock &operator=(const TrackedLock &) = delete;
@@ -94,6 +94,24 @@ namespace python_webrtc {
   inline void CheckNativeThreadDetached(const char * /*where*/) {}
 #endif
 
+#ifdef WRTC_SANITIZED
+  inline void AssertInSanitizerBuilds(bool holds, const char *otherwise) {
+    if (!holds) {
+      (void)std::fprintf(stderr, "python-webrtc: %s\n", otherwise);
+      std::abort();
+    }
+  }
+#else
+  inline void AssertInSanitizerBuilds(bool /*holds*/, const char * /*otherwise*/) {}
+#endif
+
+  template <typename Thread>
+  void AssertRunsOn(Thread *thread) RTC_ASSERT_EXCLUSIVE_LOCK(thread) {
+#ifdef WRTC_SANITIZED
+    AssertInSanitizerBuilds(thread->IsCurrent(), "running on another thread than annotated");
+#endif
+  }
+
   template <typename Thread, typename F>
   decltype(auto) BlockingCallOn(const Thread &thread, F &&function) {
     if (HeldTrackedLocks() > 0 && !thread->IsCurrent()) {
@@ -112,37 +130,6 @@ namespace python_webrtc {
 #endif
     return thread->BlockingCall(std::forward<F>(function));
   }
-
-  inline std::atomic<int> &Forks() {
-    static std::atomic<int> forks{0};
-    return forks;
-  }
-
-  template <typename T>
-  class ForkLocal {
-  public:
-    T &Get() {
-      Holder *holder = _holder.load(std::memory_order_acquire);
-      const int forks = Forks().load();
-      if (holder == nullptr || holder->generation != forks) {
-        auto *fresh = new Holder{forks};
-        if (_holder.compare_exchange_strong(holder, fresh)) {
-          holder = fresh;
-        } else {
-          delete fresh;
-        }
-      }
-      return holder->instance;
-    }
-
-  private:
-    struct Holder {
-      int generation;
-      T instance;
-    };
-
-    std::atomic<Holder *> _holder{nullptr};
-  };
 
 } // namespace python_webrtc
 

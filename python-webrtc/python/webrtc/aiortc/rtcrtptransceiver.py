@@ -11,7 +11,9 @@ import contextlib
 from typing import TYPE_CHECKING
 
 import webrtc
-from webrtc.aiortc._utils import _MSID, _ORTC, _media_formats, _media_section, _ReadOnly
+from webrtc.aiortc._closing import run_every
+from webrtc.aiortc._sdp_sections import MSID, first_group, media_formats, media_section
+from webrtc.aiortc._utils import ORTC_UNSUPPORTED
 from webrtc.aiortc.rtcrtpreceiver import RTCRtpReceiver
 from webrtc.aiortc.rtcrtpsender import RTCRtpSender
 from webrtc.aiortc.sdp import parameters_to_sdp
@@ -28,24 +30,26 @@ def _native_codec(codec: RTCRtpCodecCapability) -> webrtc.RTCRtpCodec:
     return webrtc.RTCRtpCodec(codec.mimeType, codec.clockRate, codec.channels, fmtp if fmtp != '' else None)
 
 
+def _unique_by_last_position(codecs: list[RTCRtpCodecCapability]) -> list[RTCRtpCodecCapability]:
+    unique: list[RTCRtpCodecCapability] = []
+    for codec in reversed(codecs):
+        if codec not in unique:
+            unique.insert(0, codec)
+    return unique
+
+
 class RTCRtpTransceiver:
     _native: webrtc.RTCRtpTransceiver
     _pc: RTCPeerConnection
     _kind: str
     _sender: RTCRtpSender
     _receiver: RTCRtpReceiver
-    _stopped = False
-    # a stopped transceiver keeps its last direction
-    _direction: str | None = None
-    _preferred = False
-    kind: _ReadOnly[str] = _ReadOnly('_kind')
-    mid: _ReadOnly[str | None] = _ReadOnly('_native.mid')
-    receiver: _ReadOnly[RTCRtpReceiver] = _ReadOnly('_receiver')
-    sender: _ReadOnly[RTCRtpSender] = _ReadOnly('_sender')
-    stopped: _ReadOnly[bool] = _ReadOnly('_stopped')
+    _stopped: bool
+    _direction_when_stopped: str | None
+    _has_codec_preferences: bool
 
     def __init__(self, kind: str, receiver: RTCRtpReceiver, sender: RTCRtpSender, direction: str = 'sendrecv') -> None:
-        raise NotImplementedError(_ORTC)
+        raise NotImplementedError(ORTC_UNSUPPORTED)
 
     @classmethod
     def _of(cls, native: webrtc.RTCRtpTransceiver, pc: RTCPeerConnection) -> Self:
@@ -55,7 +59,31 @@ class RTCRtpTransceiver:
         transceiver._kind = str(native.receiver.track.kind)
         transceiver._sender = RTCRtpSender._of(native.sender, transceiver)
         transceiver._receiver = RTCRtpReceiver._of(native.receiver, transceiver)
+
+        transceiver._stopped = False
+        transceiver._direction_when_stopped = None
+        transceiver._has_codec_preferences = False
         return transceiver
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @property
+    def mid(self) -> str | None:
+        return self._native.mid
+
+    @property
+    def receiver(self) -> RTCRtpReceiver:
+        return self._receiver
+
+    @property
+    def sender(self) -> RTCRtpSender:
+        return self._sender
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     @property
     def currentDirection(self) -> str | None:
@@ -64,7 +92,9 @@ class RTCRtpTransceiver:
 
     @property
     def direction(self) -> str:
-        return self._direction if self._direction is not None else str(self._native.direction)
+        if self._direction_when_stopped is not None:
+            return self._direction_when_stopped
+        return str(self._native.direction)
 
     @direction.setter
     def direction(self, direction: str) -> None:
@@ -74,44 +104,40 @@ class RTCRtpTransceiver:
         sent = RTCRtpSender.getCapabilities(self.kind)
         received = RTCRtpReceiver.getCapabilities(self.kind)
         capabilities = [*sent.codecs, *received.codecs]
+        if any(codec not in capabilities for codec in codecs):
+            msg = 'Codec is not in capabilities'
+            raise ValueError(msg)
 
-        # a repeated codec keeps its last position
-        unique: list[RTCRtpCodecCapability] = []
-        for codec in reversed(codecs):
-            if codec not in capabilities:
-                msg = 'Codec is not in capabilities'
-                raise ValueError(msg)
-            if codec not in unique:
-                unique.insert(0, codec)
-
+        unique = _unique_by_last_position(codecs)
         try:
             self._native.set_codec_preferences([_native_codec(c) for c in unique])
         except webrtc.InvalidModificationError as e:
             raise ValueError(str(e)) from None
-        self._preferred = unique != []
+        self._has_codec_preferences = unique != []
 
     async def stop(self) -> None:
-        await self._receiver.stop()
-        await self._sender.stop()
-        self._direction = self.direction
+        self._pc._join_running_loop()
+        await run_every((self._receiver.stop, self._sender.stop, self._stop_native))
+
+    def _stop_native(self) -> None:
+        self._direction_when_stopped = self.direction
         if not self._pc._closed:
             self._native.stop()
         self._stopped = True
 
     def _announced_track_id(self, sdp: str) -> str | None:
-        mid = self.mid
-        if mid is not None:
-            found = _MSID.search(_media_section(sdp, mid))
-            if found is not None:
-                return found.group(1)
-        # before negotiation, the sender of a track the application added is announced with the track's id
-        sent = self._sender._sent
-        return sent.id if sent is not None else None
+        section = media_section(sdp, self.mid) if self.mid is not None else ''
+        track_id = first_group(MSID, section)
+        if track_id is not None:
+            return track_id
+
+        native_track = self._sender._native_track
+        return native_track.id if native_track is not None else None
 
     async def _send_first_answered_codec(self, answer: str) -> None:
-        # the core sends the offer's first codec it can, and some peers only take the answer's (RFC 3264 6.1)
+        # libwebrtc: a sender takes the offer's first codec, but some peers only decode the answer's (RFC 3264 6.1)
         sender = self._sender._native
-        for payload_type in _media_formats(_media_section(answer, self.mid)):
+        for payload_type in media_formats(media_section(answer, self.mid)):
             parameters = sender.get_parameters()
             codec = next((c for c in parameters.codecs if str(c.payload_type) == payload_type), None)
             if codec is None or parameters.encodings == []:

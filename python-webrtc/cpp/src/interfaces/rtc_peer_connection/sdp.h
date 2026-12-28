@@ -13,10 +13,12 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <api/candidate.h>
 #include <api/jsep.h>
+#include <api/rtc_error.h>
 
 #include "../../exceptions.h"
 #include "../../models/python_webrtc/rtc_ice_candidate.h"
@@ -24,31 +26,36 @@
 
 namespace python_webrtc {
 
-  // A remote TCP candidate on a port Fetch blocks is ignored, as the WebRTC specification requires
-  // (https://fetch.spec.whatwg.org/#bad-port)
+  // spec: a remote TCP candidate on a port Fetch blocks is ignored (https://fetch.spec.whatwg.org/#bad-port)
   bool isBlockedCandidate(const webrtc::Candidate &candidate);
 
   void removeBlockedCandidates(webrtc::SessionDescriptionInterface &description);
 
-  std::unique_ptr<webrtc::SessionDescriptionInterface> parseDescription(const RTCSessionDescriptionInit &init,
-                                                                        std::optional<RTCCallbackException> &error);
+  template <typename T>
+  using ParsedOrError = std::variant<std::unique_ptr<T>, RTCCallbackException>;
 
-  // the only change to a created description browsers reject
+  ParsedOrError<webrtc::SessionDescriptionInterface> parseDescription(const RTCSessionDescriptionInit &init);
+
+  ParsedOrError<webrtc::IceCandidate> parseCandidate(const std::string &candidate, const std::string &sdpMid,
+                                                     int sdpMLineIndex);
+
+  // spec: any change to a created description is rejected; browsers, as here, check only the first fingerprint
   bool fingerprintChanged(std::string_view created, std::string_view sdp);
 
-  // End-of-candidates candidates of a local description, one per transport (the first media section of each)
-  std::vector<IceCandidateInit> endOfCandidates(const webrtc::SessionDescriptionInterface *description);
+  std::vector<IceCandidateInit> endOfCandidatesPerTransport(const webrtc::SessionDescriptionInterface *description);
 
-  // Adds a=end-of-candidates to the media sections of a description (of these mids, or all of them)
-  std::string addEndOfCandidates(const std::string &sdp, const std::set<std::string> *mids = nullptr);
+  std::string addEndOfCandidates(const std::string &sdp, const std::set<std::string> *onlyMids = nullptr);
 
-  // The media sections a candidate is for (all of them for a null mid and index), into mids, and whether its ufrag
-  // is known. On the signaling thread.
-  std::optional<RTCCallbackException> candidateSections(const webrtc::SessionDescriptionInterface *remote,
-                                                        const std::optional<std::string> &sdpMid,
-                                                        std::optional<int> sdpMLineIndex,
-                                                        const std::optional<std::string> &usernameFragment,
-                                                        std::set<std::string> &mids);
+  webrtc::RTCError noRemoteDescriptionError();
+
+  struct CandidateSection {
+    std::optional<std::string> sdpMid;
+    std::optional<int> sdpMLineIndex;
+    std::optional<std::string> usernameFragment;
+  };
+
+  webrtc::RTCErrorOr<std::set<std::string>> midsOfCandidate(const webrtc::SessionDescriptionInterface *remote,
+                                                            const CandidateSection &section);
 
 } // namespace python_webrtc
 

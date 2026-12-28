@@ -52,7 +52,7 @@ namespace python_webrtc {
         }
         json += ']';
       } else {
-        // numbers, booleans, and maps of numbers by names of libwebrtc's
+        // libwebrtc: the rest are numbers, booleans, and maps of numbers by its own names
         json += attribute.ToString();
       }
     }

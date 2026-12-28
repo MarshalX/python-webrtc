@@ -8,6 +8,7 @@
 #ifndef PYTHON_WEBRTC_MEDIA_SFRAME_TRANSFORM_H_
 #define PYTHON_WEBRTC_MEDIA_SFRAME_TRANSFORM_H_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,18 +16,31 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <utility>
 
 #include <api/frame_transformer_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
-#include "../utils/mailbox.h"
+#include "../enums/enums.h"
+#include "../utils/binding.h"
 #include "../utils/native_object.h"
 #include "frame_transformer_bridge.h"
 #include "sframe.h"
 
 namespace python_webrtc {
+
+  template <>
+  struct StrEnum<SFrameError> {
+    static constexpr auto name = pybind11::detail::const_name("SFrameTransformErrorEventType");
+    static constexpr auto values = std::to_array<std::pair<SFrameError, const char *>>({
+        {SFrameError::kAuthentication, "authentication"},
+        {SFrameError::kKeyId, "keyID"},
+        {SFrameError::kSyntax, "syntax"},
+    });
+  };
 
   class SFrameTransform : public RtpTransform, public NativeObject<SFrameTransform>, public Emitter<SFrameTransform> {
   public:
@@ -49,14 +63,17 @@ namespace python_webrtc {
 
     [[nodiscard]] bool IsEncrypting() const { return _encrypting; }
 
-    int GetState();
+    bool IsAssociated();
 
     SFrameContext &Context() { return _context; }
 
     pybind11::object Encrypt(const pybind11::buffer &data);
 
-    // (plaintext or None, SFrameError, key id or None)
-    std::tuple<pybind11::object, int, std::optional<uint64_t>> Decrypt(const pybind11::buffer &data);
+    using PlaintextOrNone = pybind11::object;
+    using ErrorOrNone = std::optional<SFrameError>;
+    using KeyId = std::optional<uint64_t>;
+
+    std::tuple<PlaintextOrNone, ErrorOrNone, KeyId> Decrypt(const pybind11::buffer &data);
 
   private:
     friend class NativeObject<SFrameTransform>;
@@ -72,8 +89,7 @@ namespace python_webrtc {
     const std::shared_ptr<std::atomic<size_t>> _queuedErrors = std::make_shared<std::atomic<size_t>>(0);
 
     std::mutex _mutex;
-    webrtc::scoped_refptr<FrameTransformerBridge> _bridge;
-    bool _disassociated = false;
+    webrtc::scoped_refptr<FrameTransformerBridge> _bridge RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

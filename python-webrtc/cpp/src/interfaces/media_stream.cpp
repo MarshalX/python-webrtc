@@ -12,6 +12,7 @@
 
 #include <rtc_base/crypto_random.h>
 
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 
@@ -20,7 +21,8 @@ namespace python_webrtc {
   MediaStream::MediaStream(std::shared_ptr<PeerConnectionFactory> factory,
                            webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream)
       : _factory(std::move(factory)), _stream(std::move(stream)) {
-    BlockingCallOn(_factory->signalingThread(), [this]() { _known = TracksOnSignalingThread(); });
+    BlockingCallOn(_factory->signalingThread(),
+                   [this]() RTC_RUN_ON(_factory->signalingThread()) { _known = TracksOnSignalingThread(); });
     _factory->signalingThread()->PostTask(Guard([this]() { _stream->RegisterObserver(this); }));
   }
 
@@ -29,6 +31,7 @@ namespace python_webrtc {
   }
 
   void MediaStream::OnChanged() {
+    AssertRunsOn(_factory->signalingThread());
     const Tracks previous = std::exchange(_known, TracksOnSignalingThread());
     for (const auto &track : previous) {
       if (std::ranges::find(_known, track) == _known.end()) {
@@ -43,9 +46,9 @@ namespace python_webrtc {
   }
 
   MediaStream::Tracks MediaStream::tracks() {
-    return BlockingCallOn(_factory->signalingThread(), [this]() {
+    return BlockingCallOn(_factory->signalingThread(), [this]() RTC_RUN_ON(_factory->signalingThread()) {
       auto tracks = TracksOnSignalingThread();
-      tracks.insert(tracks.end(), _sharingId.begin(), _sharingId.end());
+      tracks.insert(tracks.end(), _refusedForSharedId.begin(), _refusedForSharedId.end());
       return tracks;
     });
   }
@@ -61,7 +64,7 @@ namespace python_webrtc {
     return tracks;
   }
 
-  std::vector<std::shared_ptr<MediaStreamTrack>> MediaStream::SyncTracks() {
+  std::vector<std::shared_ptr<MediaStreamTrack>> MediaStream::WrapTracks() {
     std::vector<std::shared_ptr<MediaStreamTrack>> tracks;
     for (const auto &track : this->tracks()) {
       tracks.push_back(MediaStreamTrack::registry().GetOrCreate(_factory, track));
@@ -92,7 +95,7 @@ namespace python_webrtc {
   bool MediaStream::GetActive() {
     auto active = false;
 
-    for (const auto &track : SyncTracks()) {
+    for (const auto &track : WrapTracks()) {
       active = active || track->active();
     }
 
@@ -100,11 +103,10 @@ namespace python_webrtc {
   }
 
   std::vector<std::shared_ptr<MediaStreamTrack>> MediaStream::GetTracks() {
-    return SyncTracks();
+    return WrapTracks();
   }
 
   std::optional<std::shared_ptr<MediaStreamTrack>> MediaStream::GetTrackById(const std::string &id) {
-    // by the id Python sees, which differs from the libwebrtc one for remote tracks
     for (const auto &track : GetTracks()) {
       if (track->GetId() == id) {
         return track;
@@ -114,13 +116,13 @@ namespace python_webrtc {
   }
 
   void MediaStream::AddTrack(const std::shared_ptr<MediaStreamTrack> &mediaStreamTrack) {
-    BlockingCallOn(_factory->signalingThread(), [&]() {
+    BlockingCallOn(_factory->signalingThread(), [&]() RTC_RUN_ON(_factory->signalingThread()) {
       const auto track = mediaStreamTrack->track();
       if (std::ranges::find(_known, track) != _known.end() ||
-          std::ranges::find(_sharingId, track) != _sharingId.end()) {
+          std::ranges::find(_refusedForSharedId, track) != _refusedForSharedId.end()) {
         return;
       }
-      // known before the change, which then fires no event, as one made by Python doesn't
+      // spec: a change made by the application fires no event, so OnChanged() has to know the track already
       _known.push_back(track);
       const bool audio = track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind;
       const bool added =
@@ -128,16 +130,16 @@ namespace python_webrtc {
                 : _stream->AddTrack(static_cast<webrtc::scoped_refptr<webrtc::VideoTrackInterface>>(*mediaStreamTrack));
       if (!added) {
         std::erase(_known, track);
-        _sharingId.push_back(track);
+        _refusedForSharedId.push_back(track);
       }
     });
   }
 
   void MediaStream::RemoveTrack(MediaStreamTrack &mediaStreamTrack) {
-    BlockingCallOn(_factory->signalingThread(), [&]() {
+    BlockingCallOn(_factory->signalingThread(), [&]() RTC_RUN_ON(_factory->signalingThread()) {
       const auto track = mediaStreamTrack.track();
-      // libwebrtc removes by id, so only a track it holds is passed on
-      if (std::erase(_sharingId, track) > 0 || std::erase(_known, track) == 0) {
+      // libwebrtc: it removes by id, so only a track it holds is passed on
+      if (std::erase(_refusedForSharedId, track) > 0 || std::erase(_known, track) == 0) {
         return;
       }
       if (track->kind() == webrtc::MediaStreamTrackInterface::kAudioKind) {

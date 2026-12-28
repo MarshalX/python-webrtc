@@ -11,10 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import TYPE_CHECKING, ClassVar, TypeVar
-
-from typing_extensions import TypedDict
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from webrtc.enums import (
     RTCIceCandidateType,
@@ -23,164 +20,105 @@ from webrtc.enums import (
     RTCIceServerTransportProtocol,
     RTCIceTcpCandidateType,
 )
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
+from webrtc.utils.webidl import enum_member_or
 
 if TYPE_CHECKING:
     import wrtc
     from webrtc.enums import RTCIceServerTransportProtocolValue
 
-_FOUNDATION = re.compile(r'[A-Za-z0-9+/]{1,32}')
-_DIGITS = re.compile(r'[0-9]+')
-_TOKEN = re.compile(r"[!#$%&'*+\-.^_`{|}~A-Za-z0-9]+")
+_EXTENSION_NAME = r"[!#$%&'*+\-.^_`{|}~A-Za-z0-9]+"
+_ANY_VALUE = r'[^ \r\n]+'
+_PORT = '[0-9]{1,5}'
 
-_MIN_TOKENS = 8  # foundation, component, transport, priority, address, port, "typ" and the type
-_RELATED_TOKENS = 4  # "raddr", the address, "rport" and the port
-_TCP_TYPE_TOKENS = 2  # "tcptype" and the type
-_PORTS = range(65536)
+# spec: RFC 8839, section 5.1, with the tcptype of RFC 6544, section 4.5
+_CANDIDATE_ATTRIBUTE = re.compile(
+    rf"""
+    (?:a=)?candidate:(?P<foundation>[A-Za-z0-9+/]{{1,32}})
+    [ ](?P<component_id>[0-9]{{1,3}})
+    [ ](?P<protocol>(?i:udp|tcp))
+    [ ](?P<priority>[0-9]{{1,10}})
+    [ ](?P<address>{_ANY_VALUE})
+    [ ](?P<port>{_PORT})
+    [ ]typ[ ](?P<type>(?i:host|srflx|prflx|relay))
+    (?:[ ]raddr[ ](?P<related_address>{_ANY_VALUE})[ ]rport[ ](?P<related_port>{_PORT}) | (?![ ]raddr[ ]))
+    (?:[ ]tcptype[ ](?P<tcp_type>(?i:active|passive|so)) | (?![ ]tcptype[ ]))
+    (?:[ ]{_EXTENSION_NAME}[ ]{_ANY_VALUE})*
+    \r?\n?
+    """,
+    re.VERBOSE | re.ASCII,
+)
+
 _COMPONENT_IDS = range(1, 257)
 _PRIORITIES = range(1, 2**31)
-_COMPONENTS = {1: 'rtp', 2: 'rtcp'}
-_PROTOCOLS = frozenset({'udp', 'tcp'})
-_TYPES = frozenset({'host', 'srflx', 'prflx', 'relay'})
-_TCP_TYPES = frozenset({'active', 'passive', 'so'})
-
-_T = TypeVar('_T')
-_EnumT = TypeVar('_EnumT', bound=Enum)
+_PORTS = range(65536)
+_COMPONENTS = {1: RTCIceComponent.rtp, 2: RTCIceComponent.rtcp}
 
 
-class _CandidateFields(TypedDict, total=False):
-    """The fields parsed from a candidate-attribute, by the names of the properties of RTCIceCandidate."""
-
-    foundation: str
-    component: str | None
-    priority: int
-    address: str | None
-    protocol: str
-    port: int
-    type: str
-    tcp_type: str | None
-    related_address: str | None
-    related_port: int | None
+class _ParsedCandidate(NamedTuple):
+    foundation: str | None = None
+    component: RTCIceComponent | None = None
+    priority: int | None = None
+    address: str | None = None
+    protocol: RTCIceProtocol | None = None
+    port: int | None = None
+    type: RTCIceCandidateType | None = None
+    tcp_type: RTCIceTcpCandidateType | None = None
+    related_address: str | None = None
+    related_port: int | None = None
 
 
-class _InvalidCandidateError(ValueError):
-    """A candidate-attribute that doesn't parse."""
+_UNPARSABLE = _ParsedCandidate()
 
 
-def _number(token: str, max_digits: int, valid: range) -> int | None:
-    if len(token) > max_digits or _DIGITS.fullmatch(token) is None:
-        return None
-
-    value = int(token)
-    return value if value in valid else None
-
-
-def _required(value: _T | None) -> _T:
-    if value is None:
-        raise _InvalidCandidateError
-    return value
+class _SignaledMembers(NamedTuple):
+    candidate: str
+    sdp_mid: str | None
+    sdp_m_line_index: int | None
+    username_fragment: str | None
 
 
-def _one_of(value: str, allowed: frozenset[str]) -> str:
-    if value not in allowed:
-        raise _InvalidCandidateError
-    return value
+def _parse_candidate(attribute: str, *, needs_related_address: bool = True) -> _ParsedCandidate:
+    match = _CANDIDATE_ATTRIBUTE.fullmatch(attribute)
+    if match is None:
+        return _UNPARSABLE
+
+    component_id = int(match['component_id'])
+    tcp_type: str | None = match['tcp_type']
+    related_port: str | None = match['related_port']
+    parsed = _ParsedCandidate(
+        foundation=match['foundation'],
+        component=_COMPONENTS.get(component_id),
+        priority=int(match['priority']),
+        address=match['address'],
+        protocol=RTCIceProtocol(match['protocol'].lower()),
+        port=int(match['port']),
+        type=RTCIceCandidateType(match['type'].lower()),
+        tcp_type=RTCIceTcpCandidateType(tcp_type.lower()) if tcp_type is not None else None,
+        related_address=match['related_address'],
+        related_port=int(related_port) if related_port is not None else None,
+    )
+
+    if component_id not in _COMPONENT_IDS or not _are_numbers_in_range(parsed) or _lacks_tcp_type(parsed):
+        return _UNPARSABLE
+    if needs_related_address and _lacks_related_address(parsed):
+        return _UNPARSABLE
+    return parsed
 
 
-def _parse_related(fields: _CandidateFields, rest: list[str], *, strict: bool) -> list[str]:
-    """Parses the related address and port into the fields, returns the tokens after them."""
-    if rest[:1] == ['raddr']:
-        if len(rest) < _RELATED_TOKENS or rest[2] != 'rport':
-            raise _InvalidCandidateError
-        fields['related_address'] = rest[1]
-        fields['related_port'] = _required(_number(rest[3], 5, _PORTS))
-        return rest[_RELATED_TOKENS:]
-    if fields.get('type') != 'host' and strict:
-        raise _InvalidCandidateError
-    return rest
+def _are_numbers_in_range(parsed: _ParsedCandidate) -> bool:
+    has_valid_related_port = parsed.related_port is None or parsed.related_port in _PORTS
+    return parsed.priority in _PRIORITIES and parsed.port in _PORTS and has_valid_related_port
 
 
-def _parse_tcp_type(fields: _CandidateFields, rest: list[str]) -> list[str]:
-    """Parses the tcptype into the fields, returns the tokens after it."""
-    if rest[:1] == ['tcptype']:
-        if len(rest) < _TCP_TYPE_TOKENS:
-            raise _InvalidCandidateError
-        fields['tcp_type'] = _one_of(rest[1].lower(), _TCP_TYPES)
-        return rest[_TCP_TYPE_TOKENS:]
-    if fields.get('protocol') == 'tcp' and fields.get('type') != 'relay':
-        raise _InvalidCandidateError
-    return rest
+def _lacks_tcp_type(parsed: _ParsedCandidate) -> bool:
+    needs_tcp_type = parsed.protocol == RTCIceProtocol.tcp and parsed.type != RTCIceCandidateType.relay
+    return needs_tcp_type and parsed.tcp_type is None
 
 
-def _base_fields(tokens: list[str]) -> _CandidateFields:
-    """The fields of the tokens up to the type."""
-    foundation, component, transport, priority, address, port, typ, cand_type = tokens
-    if typ != 'typ':
-        raise _InvalidCandidateError
-    component_id = _required(_number(component, 3, _COMPONENT_IDS))
-    if _FOUNDATION.fullmatch(foundation) is None:
-        raise _InvalidCandidateError
-
-    return {
-        'foundation': foundation,
-        'component': _COMPONENTS.get(component_id),
-        'priority': _required(_number(priority, 10, _PRIORITIES)),
-        'address': address,
-        'protocol': _one_of(transport.lower(), _PROTOCOLS),
-        'port': _required(_number(port, 5, _PORTS)),
-        'type': _one_of(cand_type.lower(), _TYPES),
-        'tcp_type': None,
-        'related_address': None,
-        'related_port': None,
-    }
-
-
-def _parse_fields(value: str, *, strict: bool) -> _CandidateFields:
-    # browsers parse an SDP line too
-    value = value.removeprefix('a=').removesuffix('\n').removesuffix('\r')
-    if '\n' in value or '\r' in value:
-        raise _InvalidCandidateError
-    if not value.startswith('candidate:'):
-        raise _InvalidCandidateError
-    tokens = value[len('candidate:') :].split(' ')
-    if len(tokens) < _MIN_TOKENS or not all(tokens):
-        raise _InvalidCandidateError
-
-    fields = _base_fields(tokens[:_MIN_TOKENS])
-    rest = _parse_related(fields, tokens[_MIN_TOKENS:], strict=strict)
-    rest = _parse_tcp_type(fields, rest)
-
-    # extensions are pairs of a token and a value without spaces (like an ufrag, with "/" and "+")
-    extension_names = rest[::2]
-    if len(rest) % 2 != 0 or not all(_TOKEN.fullmatch(name) for name in extension_names):
-        raise _InvalidCandidateError
-    return fields
-
-
-def _parse_candidate(value: str, *, strict: bool = True) -> _CandidateFields | None:
-    """Parses a candidate-attribute (RFC 8839, with the tcptype of RFC 6544).
-
-    When not strict, a candidate other than a host one may have no related address, since the native WebRTC
-    engine describes peer-reflexive candidates that way.
-
-    Returns:
-        :obj:`dict`: The fields, or :obj:`None` if the candidate doesn't parse.
-    """
-    try:
-        return _parse_fields(value, strict=strict)
-    except _InvalidCandidateError:
-        return None
-
-
-def _member_or_none(cls: type[_EnumT], value: object) -> _EnumT | None:
-    if value is None:
-        return None
-    # candidates with values the enum doesn't have are valid
-    try:
-        return cls(value)
-    except ValueError:
-        return None
+def _lacks_related_address(parsed: _ParsedCandidate) -> bool:
+    return parsed.type != RTCIceCandidateType.host and parsed.related_address is None
 
 
 @dataclass(frozen=True)
@@ -309,8 +247,7 @@ class RTCIceCandidate:
     relay_protocol: RTCIceServerTransportProtocol | RTCIceServerTransportProtocolValue | None = None
     url: str | None = None
     if TYPE_CHECKING:
-        # parsed from the candidate by __post_init__
-        _parsed: _CandidateFields = field(init=False, repr=False, compare=False)
+        _parsed: _ParsedCandidate = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.sdp_mid is None and self.sdp_m_line_index is None:
@@ -318,48 +255,25 @@ class RTCIceCandidate:
             raise TypeError(msg)
 
         object.__setattr__(self, 'candidate', str(self.candidate))
-        relay_protocol = _member_or_none(RTCIceServerTransportProtocol, self.relay_protocol)
+        relay_protocol = enum_member_or(RTCIceServerTransportProtocol, self.relay_protocol, default=None)
         object.__setattr__(self, 'relay_protocol', relay_protocol)
-        # the fields parsed from the candidate, not a field of the dataclass
-        parsed = _parse_candidate(self.candidate)
-        object.__setattr__(self, '_parsed', parsed if parsed is not None else _CandidateFields())
+        object.__setattr__(self, '_parsed', _parse_candidate(self.candidate))
 
     @staticmethod
-    def _members_of(
-        candidate: RTCIceCandidate | RTCIceCandidateInit,
-    ) -> tuple[str, str | None, int | None, str | None]:
-        """The candidate, sdp_mid, sdp_m_line_index and username_fragment of a candidate or of its init."""
-        text = candidate.candidate if candidate.candidate is not None else ''
-        return text, candidate.sdp_mid, candidate.sdp_m_line_index, candidate.username_fragment
+    def _members_of(candidate: RTCIceCandidate | RTCIceCandidateInit) -> _SignaledMembers:
+        attribute = candidate.candidate if candidate.candidate is not None else ''
+        return _SignaledMembers(attribute, candidate.sdp_mid, candidate.sdp_m_line_index, candidate.username_fragment)
 
     @classmethod
     def _peer_reflexive(cls, kwargs: wrtc._IceCandidateKwargs) -> RTCIceCandidate:
-        """A remote peer-reflexive candidate, only known from connectivity checks.
+        unsignaled = kwargs.copy()
+        unsignaled['candidate'] = ''
+        candidate = cls(**unsignaled)
 
-        Its candidate string and address aren't exposed, as the remote peer didn't signal them.
-
-        Args:
-            kwargs (:obj:`dict`): The arguments of the constructor, as the native candidate gives them.
-
-        Returns:
-            :obj:`webrtc.RTCIceCandidate`: The candidate.
-        """
-        fields = _parse_candidate(kwargs['candidate'], strict=False)
-        if fields is None:
-            fields = _CandidateFields()
-        init = kwargs.copy()
-        init['candidate'] = ''
-        candidate = cls(**init)
-
-        # libwebrtc knows no related address of it, which is port 0
-        parsed: _CandidateFields = {
-            **fields,
-            'address': None,
-            'related_address': None,
-            'related_port': 0,
-        }
-        # past the frozen __setattr__, as __post_init__ parsed the empty candidate string
-        vars(candidate)['_parsed'] = parsed
+        # libwebrtc: a peer-reflexive candidate is described without a related address, and its port is 0
+        parsed = _parse_candidate(kwargs['candidate'], needs_related_address=False)
+        exposed = parsed._replace(address=None, related_address=None, related_port=0)
+        vars(candidate)['_parsed'] = exposed
         return candidate
 
     @property
@@ -368,7 +282,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/foundation`.
         """
-        return self._parsed.get('foundation')
+        return self._parsed.foundation
 
     @property
     def component(self) -> RTCIceComponent | None:
@@ -376,7 +290,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/component`.
         """
-        return _member_or_none(RTCIceComponent, self._parsed.get('component'))
+        return self._parsed.component
 
     @property
     def priority(self) -> int | None:
@@ -384,7 +298,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/priority`.
         """
-        return self._parsed.get('priority')
+        return self._parsed.priority
 
     @property
     def address(self) -> str | None:
@@ -394,7 +308,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/address`.
         """
-        return self._parsed.get('address')
+        return self._parsed.address
 
     @property
     def protocol(self) -> RTCIceProtocol | None:
@@ -402,7 +316,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/protocol`.
         """
-        return _member_or_none(RTCIceProtocol, self._parsed.get('protocol'))
+        return self._parsed.protocol
 
     @property
     def port(self) -> int | None:
@@ -410,7 +324,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/port`.
         """
-        return self._parsed.get('port')
+        return self._parsed.port
 
     @property
     def type(self) -> RTCIceCandidateType | None:
@@ -418,7 +332,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/type`.
         """
-        return _member_or_none(RTCIceCandidateType, self._parsed.get('type'))
+        return self._parsed.type
 
     @property
     def tcp_type(self) -> RTCIceTcpCandidateType | None:
@@ -426,7 +340,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/tcpType`.
         """
-        return _member_or_none(RTCIceTcpCandidateType, self._parsed.get('tcp_type'))
+        return self._parsed.tcp_type
 
     @property
     def related_address(self) -> str | None:
@@ -434,7 +348,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/relatedAddress`.
         """
-        return self._parsed.get('related_address')
+        return self._parsed.related_address
 
     @property
     def related_port(self) -> int | None:
@@ -442,7 +356,7 @@ class RTCIceCandidate:
 
         See :mdn:`RTCIceCandidate/relatedPort`.
         """
-        return self._parsed.get('related_port')
+        return self._parsed.related_port
 
     def to_json(self) -> dict[str, str | int | None]:
         """Returns the candidate as a JSON-serializable dictionary, to signal it to the remote peer.
@@ -473,10 +387,10 @@ class RTCIceCandidate:
     #: Alias for :attr:`relay_protocol`
     relayProtocol: ClassVar[Alias[RTCIceServerTransportProtocol | None]] = alias('relay_protocol')
     #: Alias for :attr:`tcp_type`
-    tcpType: ClassVar = tcp_type
+    tcpType: ClassVar[Alias[RTCIceTcpCandidateType | None]] = alias('tcp_type')
     #: Alias for :attr:`related_address`
-    relatedAddress: ClassVar = related_address
+    relatedAddress: ClassVar[Alias[str | None]] = alias('related_address')
     #: Alias for :attr:`related_port`
-    relatedPort: ClassVar = related_port
+    relatedPort: ClassVar[Alias[int | None]] = alias('related_port')
     #: Alias for :attr:`to_json`
-    toJSON: ClassVar = to_json
+    toJSON = to_json  # ruff: ignore[implicit-class-var-in-dataclass]

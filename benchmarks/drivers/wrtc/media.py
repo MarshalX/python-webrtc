@@ -18,10 +18,8 @@ from benchmarks.protocol import now
 
 AUDIO_RATE = 48_000
 AUDIO_FRAMES = 960
-#: the length of a 20 ms chunk of the tone, in microseconds
-CHUNK_US = 20_000
-#: the MIME type and the parts of the fmtp line of each codec name of the protocol
-CODECS: dict[str, tuple[str, tuple[str, ...]]] = {
+TONE_CHUNK_US = 20_000
+MIME_TYPES_AND_FMTP_PARTS: dict[str, tuple[str, tuple[str, ...]]] = {
     'VP8': ('video/VP8', ()),
     'VP9': ('video/VP9', ('profile-id=0',)),
     'AV1': ('video/AV1', ()),
@@ -50,13 +48,13 @@ class ToneSource:
                 sample_rate=AUDIO_RATE,
                 number_of_frames=AUDIO_FRAMES,
                 number_of_channels=1,
-                timestamp=written * CHUNK_US,
+                timestamp=written * TONE_CHUNK_US,
                 data=chunk,
             )
             await writer.write(webrtc.AudioData(init))
             written += 1
 
-            due = start + written * CHUNK_US / 1_000_000
+            due = start + written * TONE_CHUNK_US / 1_000_000
             await asyncio.sleep(max(0.0, due - loop.time()))
 
 
@@ -78,7 +76,7 @@ class VideoSource:
         while True:
             data = raw[count % len(raw)]
             if numbered:
-                number = count % 2**frames.BITS
+                number = count % 2**frames.NUMBER_BITS
                 data = frames.numbered(data, width, number)
                 self.tally.numbers[number] = now()
 
@@ -99,7 +97,7 @@ class VideoSource:
 def codecs(codec: str) -> list[webrtc.RTCRtpCodec]:
     """The capabilities of a codec name of the protocol."""
     capabilities = webrtc.RTCRtpSender.get_capabilities('video')
-    mime, parts = CODECS[codec]
+    mime, parts = MIME_TYPES_AND_FMTP_PARTS[codec]
     if capabilities is None:
         return []
     return [c for c in capabilities.codecs if c.mime_type == mime and _has_parts(c, parts)]

@@ -29,8 +29,6 @@ namespace python_webrtc {
     std::string _msg;
   };
 
-  // An error of libwebrtc. Raised in Python as the subclass of webrtc.RTCException for its type
-  // (see webrtc/exceptions.py).
   class RTCException : public PythonWebRTCException {
   public:
     explicit RTCException(webrtc::RTCError error) : PythonWebRTCException(error.message()), _error(std::move(error)) {}
@@ -43,7 +41,6 @@ namespace python_webrtc {
     webrtc::RTCError _error;
   };
 
-  // An RTCException passed to a Python callback of an asynchronous operation instead of being raised
   class RTCCallbackException {
   public:
     explicit RTCCallbackException(webrtc::RTCError error, std::optional<int> sdpLineNumber = std::nullopt)
@@ -53,7 +50,6 @@ namespace python_webrtc {
 
     [[nodiscard]] const webrtc::RTCError &error() const { return _error; }
 
-    // the Python exception (a webrtc.RTCException subclass) for the error
     [[nodiscard]] pybind11::object ToPython() const;
 
   private:
@@ -61,10 +57,8 @@ namespace python_webrtc {
     std::optional<int> _sdpLineNumber;
   };
 
-  // The error of a method called on a closed connection, or on an object of one
   webrtc::RTCError closedError(const std::string &method, const std::string &interface = "RTCPeerConnection");
 
-  // the Python exception (a webrtc.RTCException subclass) for a libwebrtc error
   pybind11::object rtcErrorToPython(const webrtc::RTCError &error, std::optional<int> sdpLineNumber = std::nullopt);
 
   template <typename F>

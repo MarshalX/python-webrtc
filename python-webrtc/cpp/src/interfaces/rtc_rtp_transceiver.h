@@ -16,13 +16,14 @@
 
 #include <api/rtp_transceiver_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
 #include "../enums/enums.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 #include "rtc_rtp_receiver.h"
 #include "rtc_rtp_sender.h"
 #include "transceiver_state.h"
@@ -42,7 +43,6 @@ namespace python_webrtc {
 
     static Registry<RTCRtpTransceiver, webrtc::RtpTransceiverInterface> &registry();
 
-    // the connection of the transceiver, where stop() fails once it's closed; set by the connection
     void SetConnection(std::weak_ptr<RTCPeerConnection> connection);
 
     std::optional<std::string> GetMid();
@@ -65,7 +65,7 @@ namespace python_webrtc {
 
     void Stop();
 
-    // libwebrtc takes the codecs as a mutable view
+    // libwebrtc: it takes the codecs as a mutable view
     void SetCodecPreferences(std::vector<webrtc::RtpCodecCapability> codecs);
 
     std::vector<webrtc::RtpHeaderExtensionCapability> GetHeaderExtensionsToNegotiate();
@@ -80,12 +80,12 @@ namespace python_webrtc {
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> _transceiver;
 
-    // a transceiver pairs the same sender and receiver for its whole life
+    // spec: a transceiver pairs the same sender and receiver for its whole life
     std::shared_ptr<RTCRtpSender> _sender;
     std::shared_ptr<RTCRtpReceiver> _receiver;
 
     std::mutex _mutex;
-    std::weak_ptr<RTCPeerConnection> _connection;
+    std::weak_ptr<RTCPeerConnection> _connection RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

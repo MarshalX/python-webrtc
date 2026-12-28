@@ -21,13 +21,13 @@
 #include <utility>
 
 #include "dispatcher.h"
+#include "fork.h"
 #include "libwebrtc_thread.h"
 
 namespace python_webrtc {
 
   class AliveCounter {
   public:
-    // noexcept: counters are made at static initialization, where nothing can catch
     explicit AliveCounter(const char *name) noexcept {
       const std::scoped_lock lock(Mutex());
       Counters().emplace(name, this);
@@ -50,7 +50,6 @@ namespace python_webrtc {
     std::atomic<int> alive{0};
 
   private:
-    // leaked: read until the process ends
     static std::map<std::string, const AliveCounter *> &Counters() {
       static auto *counters = new std::map<std::string, const AliveCounter *>();
       return *counters;
@@ -68,7 +67,6 @@ namespace python_webrtc {
 
   class Binding;
 
-  // a leaf is destroyed where its last reference drops
   template <typename T>
   constexpr bool kIsLeaf = requires { requires T::kLeaf; };
 
@@ -116,11 +114,10 @@ namespace python_webrtc {
     }
 
   protected:
-    // runs after T's members: the count holds while T is destroyed
     ~NativeObject() {
 #ifdef WRTC_SANITIZED
-      // a throwing constructor destroys the half-made object where it was made
-      if (!kIsLeaf<T> && std::uncaught_exceptions() == 0 && !Dispatcher::IsCurrent()) {
+      const bool constructorThrew = std::uncaught_exceptions() > 0;
+      if (!kIsLeaf<T> && !constructorThrew && !Dispatcher::IsCurrent()) {
         (void)std::fprintf(stderr, "python-webrtc: %s destroyed off the Dispatcher, see NativeObject::Create\n",
                            T::kName);
         std::abort();
@@ -142,7 +139,6 @@ namespace python_webrtc {
     const std::shared_ptr<std::atomic<bool>> _alive = std::make_shared<std::atomic<bool>>(true);
   };
 
-  // out of the class: an in-class initializer would read T::kName before T is complete (MSVC)
   template <typename T>
   AliveCounter NativeObject<T>::_counter{T::kName};
 

@@ -24,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 if sys.platform != 'win32':
@@ -39,13 +40,14 @@ PYTHON = DIR / 'python'
 HTML = DIR / 'html'
 NEVER = DIR / 'NEVER.md'
 STAMP = DIR / 'stamp'
-# outside DIR, which a reset deletes
-LOCK = ROOT / 'build' / 'coverage.lock'
+LOCK_SURVIVING_A_RESET = ROOT / 'build' / 'coverage.lock'
 SOURCES = ROOT / 'python-webrtc' / 'cpp' / 'src'
 PACKAGE = ROOT / 'python-webrtc' / 'python' / 'webrtc'
 EXTENSION_DIR = ROOT / 'build' / 'asan' / 'python-webrtc' / 'cpp'
 CONFIG = ROOT / 'pyproject.toml'
 SANITIZERS = ROOT / '.github' / 'scripts' / 'sanitizers-macos.sh'
+
+LINE_BEFORE_ANY_FUNCTION = 0
 
 SUITE = 'suite'
 CHAOS = 'chaos'
@@ -64,8 +66,7 @@ class _Function(NamedTuple):
     ran: bool
 
 
-#: (file, first line) -> function; template instantiations share one key
-Functions = dict[tuple[str, int], _Function]
+FunctionsByLine = dict[tuple[str, int], _Function]
 
 
 class _Count(TypedDict):
@@ -83,7 +84,6 @@ class _NativeFunction(TypedDict):
     name: str
     count: int
     filenames: list[str]
-    #: line start, column start, line end, column end, count, file id, ...
     regions: list[list[int]]
 
 
@@ -130,8 +130,8 @@ def count_run(name: str) -> int:
 
 @contextlib.contextmanager
 def _locked() -> Generator[None]:
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK.open('w', encoding='utf-8') as lock:
+    LOCK_SURVIVING_A_RESET.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_SURVIVING_A_RESET.open('w', encoding='utf-8') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -166,7 +166,7 @@ def _ok(result: subprocess.CompletedProcess[str]) -> bool:
 
 
 def _llvm(*args: object, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-    # not Homebrew's LLVM, whose profile format differs
+    # os: Homebrew's LLVM reads another profile format than the one Apple's compiler writes
     return subprocess.run(['xcrun', *map(str, args)], input=stdin, capture_output=True, text=True, check=False)
 
 
@@ -204,9 +204,9 @@ def _merge_native(group: str) -> None:
     _unlink(raws)
 
 
-def _combine_python(group: str) -> None:
-    # without paths, combine takes <group>.* next to the data file and deletes them
-    if any(PYTHON.glob(f'{group}.*')):
+def _merge_and_delete_python_parts(group: str) -> None:
+    has_parts = any(PYTHON.glob(f'{group}.*'))
+    if has_parts:
         _coverage('combine', '--append', '--quiet', f'--data-file={PYTHON / group}')
 
 
@@ -215,7 +215,7 @@ def _collect() -> None:
     for group in GROUPS:
         if NATIVE_HERE:
             _merge_native(group)
-        _combine_python(group)
+        _merge_and_delete_python_parts(group)
 
 
 def collect() -> None:
@@ -295,12 +295,12 @@ def _demangle(names: list[str]) -> list[str]:
     return result.stdout.splitlines()
 
 
-def _cpp_functions(profile: pathlib.Path | None) -> Functions:
+def _cpp_functions(profile: pathlib.Path | None) -> FunctionsByLine:
     exported = _export(profile, '-skip-expansions') if profile is not None else None
     if exported is None:
         return {}
 
-    found: Functions = {}
+    found: FunctionsByLine = {}
     for function in exported['functions']:
         region = function['regions'][0]
         path = pathlib.Path(function['filenames'][region[_REGION_FILE_ID]])
@@ -314,12 +314,12 @@ def _cpp_functions(profile: pathlib.Path | None) -> Functions:
     return {key: function._replace(name=name) for (key, function), name in zip(found.items(), names)}
 
 
-def _python_functions(data: pathlib.Path | None) -> Functions:
+def _python_functions(data: pathlib.Path | None) -> FunctionsByLine:
     report = _python_report(data) if data is not None else None
     if report is None:
         return {}
 
-    found: Functions = {}
+    found: FunctionsByLine = {}
     for file, entry in report['files'].items():
         relative = pathlib.Path(os.path.relpath(ROOT / file, PACKAGE.parent)).as_posix()
         for name, function in entry['functions'].items():
@@ -328,21 +328,28 @@ def _python_functions(data: pathlib.Path | None) -> Functions:
                 continue
             ran = summary['covered_lines'] > 0
             if name == '':
-                # the module's own code at line 0, since a function may start at line 1
-                found[relative, 0] = _Function('<module>', ran)
+                found[relative, LINE_BEFORE_ANY_FUNCTION] = _Function('<module>', ran)
             else:
                 found[relative, function['start_line']] = _Function(name, ran)
     return found
 
 
-def _never(functions: Functions) -> Functions:
-    return {key: function for key, function in functions.items() if not function.ran}
+@dataclass(frozen=True)
+class _Reached:
+    language: str
+    by_any_run: FunctionsByLine
+    by_suite: FunctionsByLine
+    by_chaos: FunctionsByLine
 
+    def never_executed(self) -> FunctionsByLine:
+        return {key: function for key, function in self.by_any_run.items() if not function.ran}
 
-def _missed_by(reached: Functions, missed: Functions) -> Functions:
-    return {
-        key: function for key, function in reached.items() if function.ran and key in missed and not missed[key].ran
-    }
+    def missed_by_chaos(self) -> FunctionsByLine:
+        return {
+            key: function
+            for key, function in self.by_suite.items()
+            if function.ran and key in self.by_chaos and not self.by_chaos[key].ran
+        }
 
 
 def _by_file(functions: Iterable[tuple[str, int]]) -> dict[str, list[int]]:
@@ -352,47 +359,45 @@ def _by_file(functions: Iterable[tuple[str, int]]) -> dict[str, list[int]]:
     return files
 
 
-def _section(title: str, listed: Functions, every: Functions) -> list[str]:
-    if every == {}:
-        return [f'## {title}: no data', '']
+def _list_of_functions(language: str, listed: FunctionsByLine, *, out_of: FunctionsByLine) -> list[str]:
+    if out_of == {}:
+        return [f'## {language}: no data', '']
 
-    totals = _by_file(every)
-    lines = [f'## {title}: {len(listed)} of {len(every)} functions', '']
+    lines_of_file = _by_file(out_of)
+    text = [f'## {language}: {len(listed)} of {len(out_of)} functions', '']
     for file, starts in _by_file(listed).items():
-        if len(starts) == len(totals[file]):
-            lines.append(f'- `{file}`: all {len(starts)}')
+        if len(starts) == len(lines_of_file[file]):
+            text.append(f'- `{file}`: all {len(starts)}')
             continue
-        lines.append(f'- `{file}`: {len(starts)} of {len(totals[file])}')
-        lines += [f'  - {line} `{listed[file, line].name}`' for line in starts]
-    return [*lines, '']
-
-
-def _suite_only(title: str, suite: Functions, chaos: Functions, *, every: Functions) -> list[str]:
-    both_ran = suite != {} and chaos != {}
-    return _section(title, _missed_by(suite, chaos), every if both_ran else {})
-
-
-def _split(cpp: Functions, python: Functions) -> list[str]:
-    suite_cpp = _cpp_functions(_native_data([SUITE]))
-    chaos_cpp = _cpp_functions(_native_data([CHAOS]))
-    suite_python = _python_functions(_python_data([SUITE]))
-    chaos_python = _python_functions(_python_data([CHAOS]))
-    return [
-        '# The suite reaches, chaos never does',
-        '',
-        *_suite_only('C++', suite_cpp, chaos_cpp, every=cpp),
-        *_suite_only('Python', suite_python, chaos_python, every=python),
-    ]
+        text.append(f'- `{file}`: {len(starts)} of {len(lines_of_file[file])}')
+        text += [f'  - {line} `{listed[file, line].name}`' for line in starts]
+    return [*text, '']
 
 
 def _write_never(profile: pathlib.Path | None, data: pathlib.Path | None) -> None:
-    cpp = _cpp_functions(profile)
-    python = _python_functions(data)
-    lines = ['# Never executed', '', 'Functions by file and first line, of the suite and the hunt together.', '']
-    lines += _section('C++', _never(cpp), cpp)
-    lines += _section('Python', _never(python), python)
-    lines += _split(cpp, python)
-    NEVER.write_text('\n'.join(lines), encoding='utf-8')
+    cpp = _Reached(
+        'C++',
+        by_any_run=_cpp_functions(profile),
+        by_suite=_cpp_functions(_native_data([SUITE])),
+        by_chaos=_cpp_functions(_native_data([CHAOS])),
+    )
+    python = _Reached(
+        'Python',
+        by_any_run=_python_functions(data),
+        by_suite=_python_functions(_python_data([SUITE])),
+        by_chaos=_python_functions(_python_data([CHAOS])),
+    )
+
+    text = ['# Never executed', '', 'Functions by file and first line, of the suite and the hunt together.', '']
+    for reached in (cpp, python):
+        text += _list_of_functions(reached.language, reached.never_executed(), out_of=reached.by_any_run)
+
+    text += ['# The suite reaches, chaos never does', '']
+    for reached in (cpp, python):
+        both_ran = reached.by_suite != {} and reached.by_chaos != {}
+        every_function: FunctionsByLine = reached.by_any_run if both_ran else {}
+        text += _list_of_functions(reached.language, reached.missed_by_chaos(), out_of=every_function)
+    NEVER.write_text('\n'.join(text), encoding='utf-8')
 
 
 def _render_cpp(profile: pathlib.Path | None) -> str:
@@ -451,7 +456,7 @@ def main() -> None:
     commands.add_parser('run', help='the suite once, then the report; other arguments go to pytest')
     commands.add_parser('report', help='HTML and NEVER.md of the suite, make asan and the hunt')
     commands.add_parser('collect', help='merge what the runs left; sanitizers-macos.sh after a build')
-    # argparse.REMAINDER would reject a leading option such as -k
+    # cpython: argparse.REMAINDER would reject a leading option such as -k
     args, pytest_args = parser.parse_known_args()
     if args.command != 'run' and pytest_args != []:
         parser.error(f'unrecognized arguments: {" ".join(pytest_args)}')

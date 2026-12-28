@@ -21,7 +21,7 @@ from typing_extensions import override
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-#: From TEST-NET-1 (RFC 5737), so it's no host's
+# spec: RFC 5737 reserves TEST-NET-1 for documentation, so it's no host's
 MAPPED_ADDRESS = '192.0.2.10'
 
 _MAGIC_COOKIE = 0x2112A442
@@ -41,8 +41,7 @@ class StunServer(asyncio.DatagramProtocol):
     def __init__(self, *, silent: bool, mirror: bool) -> None:
         self.silent = silent
         self.mirror = mirror
-        #: The Binding requests received
-        self.requests = 0
+        self.received_requests = 0
         self._transport: asyncio.DatagramTransport | None = None
 
     @property
@@ -67,7 +66,7 @@ class StunServer(asyncio.DatagramProtocol):
         if message_type != _BINDING_REQUEST or cookie != _MAGIC_COOKIE:
             return
 
-        self.requests += 1
+        self.received_requests += 1
         if self.silent or self._transport is None:
             return
         mapped = str(addr[0]) if self.mirror else MAPPED_ADDRESS
@@ -79,7 +78,6 @@ class StunServer(asyncio.DatagramProtocol):
 
 
 def _binding_success(transaction: bytes, address: str, port: int) -> bytes:
-    """A Binding success response with the XOR-MAPPED-ADDRESS of an IPv4 address and port."""
     xor_port = port ^ (_MAGIC_COOKIE >> 16)
     xor_address = int(ipaddress.IPv4Address(address)) ^ _MAGIC_COOKIE
     value = struct.pack('!BBHI', 0, _IPV4, xor_port, xor_address)

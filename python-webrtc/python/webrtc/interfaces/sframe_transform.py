@@ -15,21 +15,21 @@ doesn't support it, H.264 and AV1 can't be used, and VP8 may recover from a lost
 from __future__ import annotations
 
 import asyncio
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Generic, Literal, Union, cast
 
 from typing_extensions import Buffer, TypeVar, override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import SFrameCipherSuite, SFrameTransformErrorEventType, SFrameType
-from webrtc.exceptions import InvalidRangeError, NotSupportedError
-from webrtc.interfaces.rtc_rtp_script_transform import _ASSOCIATED
+from webrtc.exceptions import InvalidModificationError, InvalidRangeError, NotSupportedError
 from webrtc.models.events import SFrameTransformErrorEvent, SFrameTransformErrorEventInit
 from webrtc.models.rtc_encoded_frame import RTCEncodedAudioFrame, RTCEncodedVideoFrame
 from webrtc.models.sframe_transform_options import RTCRtpSFrameEncryptorOptions, SFrameTransformOptions
+from webrtc.runtime.event_target import UniformEventTarget
+from webrtc.runtime.native_object import WebRTCObject
 from webrtc.streams import ReadableStream, TransformStream, WritableStream
-from webrtc.utils.events import UniformEventTarget
+from webrtc.utils.webidl import is_integer
 
 if TYPE_CHECKING:
     from webrtc.streams import TransformStreamDefaultController
@@ -41,17 +41,12 @@ SFrameChunk = Union[RTCEncodedVideoFrame, RTCEncodedAudioFrame, bytes]
 
 _C = TypeVar('_C', bound=SFrameChunk, default=Union[RTCEncodedVideoFrame, RTCEncodedAudioFrame])
 
-# the identifiers of the cipher suites, of RFC 9605 Section 8.1 and draft-barnes-sframe-iana-256
-_CIPHER_SUITE_IDS = {suite: index + 1 for index, suite in enumerate(SFrameCipherSuite)}
-_ERROR_TYPES = {
-    1: SFrameTransformErrorEventType.authentication,
-    2: SFrameTransformErrorEventType.key_id,
-    3: SFrameTransformErrorEventType.syntax,
-}
+# spec: SFrameCipherSuite is in the order of the ids of RFC 9605 Section 8.1 and draft-barnes-sframe-iana-256
+_CIPHER_SUITE_IDS = {suite: suite_id for suite_id, suite in enumerate(SFrameCipherSuite, start=1)}
 _MAX_KEY_ID = 2**64 - 1
 
 
-def _key(key: Buffer) -> bytes:
+def _key_bytes(key: Buffer) -> bytes:
     try:
         return bytes(memoryview(key))
     except TypeError:
@@ -59,8 +54,8 @@ def _key(key: Buffer) -> bytes:
         raise TypeError(msg) from None
 
 
-def _key_id(key_id: int) -> int:
-    if isinstance(key_id, bool) or not isinstance(key_id, int):
+def _checked_key_id(key_id: int) -> int:
+    if not is_integer(key_id):
         msg = f'key_id must be an int, not {type(key_id).__name__}'
         raise TypeError(msg)
     if not 0 <= key_id <= _MAX_KEY_ID:
@@ -69,7 +64,7 @@ def _key_id(key_id: int) -> int:
     return key_id
 
 
-def _buffer(chunk: object) -> memoryview:
+def _as_buffer(chunk: object) -> memoryview:
     try:
         return memoryview(cast('Buffer', chunk))
     except TypeError:
@@ -77,7 +72,7 @@ def _buffer(chunk: object) -> memoryview:
         raise TypeError(msg) from None
 
 
-def _native(options: SFrameTransformOptions, *, encrypting: bool) -> wrtc.SFrameTransform:
+def _create_native(options: SFrameTransformOptions, *, encrypting: bool) -> wrtc.SFrameTransform:
     if not isinstance(options, SFrameTransformOptions):
         msg = f'options must be an SFrameTransformOptions, not {type(options).__name__}'
         raise TypeError(msg)
@@ -87,14 +82,13 @@ def _native(options: SFrameTransformOptions, *, encrypting: bool) -> wrtc.SFrame
 def _error_event(name: str, *args: object) -> SFrameTransformErrorEvent:
     error, key_id, frame = args
     if isinstance(frame, wrtc.RTCEncodedFrame):
-        # a frame libwebrtc gave, of no transformer
         cls = RTCEncodedVideoFrame if frame.video else RTCEncodedAudioFrame
-        frame = cls._from_native(frame, 0, 0)
+        frame = cls._from_native(frame)
     if not isinstance(frame, (RTCEncodedVideoFrame, RTCEncodedAudioFrame, bytes)):
         msg = f'An SFrame error is of a frame or bytes, not {type(frame).__name__}'
         raise TypeError(msg)
 
-    error_type = _ERROR_TYPES[cast('int', error)]
+    error_type = cast('SFrameTransformErrorEventType', error)
     reported_key_id = cast('int | None', key_id) if error_type == SFrameTransformErrorEventType.key_id else None
     init = SFrameTransformErrorEventInit(error_type, frame, reported_key_id)
     return SFrameTransformErrorEvent(name, init)
@@ -122,11 +116,11 @@ class _SFrameEncryptorManager:
             webrtc.InvalidRangeError: If the key id doesn't fit 64 bits.
             webrtc.InvalidModificationError: If the key can't be derived.
         """
-        raw = _key(key)
-        key_id = _key_id(key_id)
+        raw = _key_bytes(key)
+        key_id = _checked_key_id(key_id)
         if not self._native_obj.setEncryptionKey(raw, key_id):
             msg = 'The key can not be derived'
-            raise webrtc.InvalidModificationError(msg)
+            raise InvalidModificationError(msg)
 
     #: Alias for :meth:`set_encryption_key`
     setEncryptionKey = set_encryption_key
@@ -152,11 +146,11 @@ class _SFrameDecryptorManager:
             webrtc.InvalidRangeError: If the key id doesn't fit 64 bits.
             webrtc.InvalidModificationError: If the key can't be derived.
         """
-        raw = _key(key)
-        key_id = _key_id(key_id)
+        raw = _key_bytes(key)
+        key_id = _checked_key_id(key_id)
         if not self._native_obj.addDecryptionKey(raw, key_id):
             msg = 'The key can not be derived'
-            raise webrtc.InvalidModificationError(msg)
+            raise InvalidModificationError(msg)
 
     async def remove_decryption_key(self, key_id: int) -> None:
         """Removes the key of a key id. From now on, frames with that id fail with a ``keyID`` error.
@@ -168,7 +162,7 @@ class _SFrameDecryptorManager:
             TypeError: If the key id isn't an :obj:`int`.
             webrtc.InvalidRangeError: If the key id doesn't fit 64 bits.
         """
-        self._native_obj.removeDecryptionKey(_key_id(key_id))
+        self._native_obj.removeDecryptionKey(_checked_key_id(key_id))
 
     @staticmethod
     def _create_event(name: str, *args: object) -> SFrameTransformErrorEvent:
@@ -205,10 +199,8 @@ class RTCRtpSFrameEncryptor(_SFrameEncryptorManager, WebRTCObject[wrtc.SFrameTra
     _class = wrtc.SFrameTransform
 
     def __init__(self, options: RTCRtpSFrameEncryptorOptions) -> None:
-        native = _native(options, encrypting=True)
-        # a plain SFrameTransformOptions has no type: it's per-frame
-        sframe_type = SFrameType(getattr(options, 'type', SFrameType.per_frame))
-        if sframe_type == SFrameType.per_packet:
+        native = _create_native(options, encrypting=True)
+        if isinstance(options, RTCRtpSFrameEncryptorOptions) and SFrameType(options.type) == SFrameType.per_packet:
             msg = 'per-packet SFrame needs the SFrame packetization of RTP, which is not supported'
             raise NotSupportedError(msg)
         super().__init__(native)
@@ -245,30 +237,19 @@ class RTCRtpSFrameDecryptor(
     _class = wrtc.SFrameTransform
 
     def __init__(self, options: SFrameTransformOptions) -> None:
-        super().__init__(_native(options, encrypting=False))
+        super().__init__(_create_native(options, encrypting=False))
         _ = self._attach()
 
     @override
     def _open(self) -> bool:
-        # a detached transform fires no more, even queued events
-        return super()._open() and self._native_obj.state == _ASSOCIATED
-
-    @override
-    def _activity(self) -> str | None:
-        if not self._open() or len(self.event_names()) == 0:
-            return None
-        return 'associated with handlers'
+        return super()._open() and self._native_obj.associated
 
 
-class _SFrameStreamTransformer(Generic[_C]):
-    def __init__(self, stream: _SFrameStream[_C], *, encrypting: bool) -> None:
-        self._stream = stream
-        self._encrypting = encrypting
-
+class _FrameTransformer(ABC):
     def transform(self, chunk: object, controller: TransformStreamDefaultController[SFrameInput, SFrameChunk]) -> None:
         frame = chunk if isinstance(chunk, (RTCEncodedVideoFrame, RTCEncodedAudioFrame)) else None
-        data = frame.data if frame is not None else _buffer(chunk)
-        out = self._encrypt(data) if self._encrypting else self._decrypt(data, frame)
+        data = frame.data if frame is not None else _as_buffer(chunk)
+        out = self._convert(data, frame)
         if out is None:
             return
         if frame is not None:
@@ -277,36 +258,41 @@ class _SFrameStreamTransformer(Generic[_C]):
         else:
             controller.enqueue(out)
 
-    def _encrypt(self, data: Buffer) -> bytes | None:
+    @abstractmethod
+    def _convert(self, data: Buffer, frame: RTCEncodedVideoFrame | RTCEncodedAudioFrame | None) -> bytes | None: ...
+
+
+class _EncryptingTransformer(_FrameTransformer, Generic[_C]):
+    def __init__(self, stream: SFrameEncryptorStream[_C]) -> None:
+        self._stream = stream
+
+    @override
+    def _convert(self, data: Buffer, frame: RTCEncodedVideoFrame | RTCEncodedAudioFrame | None) -> bytes | None:
         return self._stream._native_obj.encrypt(data)
 
-    def _decrypt(self, data: Buffer, frame: RTCEncodedVideoFrame | RTCEncodedAudioFrame | None) -> bytes | None:
+
+class _DecryptingTransformer(_FrameTransformer, Generic[_C]):
+    def __init__(self, stream: SFrameDecryptorStream[_C]) -> None:
+        self._stream = stream
+
+    @override
+    def _convert(self, data: Buffer, frame: RTCEncodedVideoFrame | RTCEncodedAudioFrame | None) -> bytes | None:
         out, error, key_id = self._stream._native_obj.decrypt(data)
-        stream = self._stream
-        if out is None and isinstance(stream, SFrameDecryptorStream):
-            # the event is queued, like a task
-            reported = frame if frame is not None else bytes(data)
-            _ = asyncio.get_running_loop().call_soon(stream._dispatch, 'error', error, key_id, reported)
+        if out is None:
+            undecrypted = frame if frame is not None else bytes(data)
+            # spec: the error event is fired from a task of its own
+            _ = asyncio.get_running_loop().call_soon(self._stream._dispatch, 'error', error, key_id, undecrypted)
         return out
 
 
 class _SFrameStream(WebRTCObject[wrtc.SFrameTransform], Generic[_C]):
-    """A GenericTransformStream of SFrame. Frames or buffers written to ``writable`` are read back transformed.
-
-    The type parameter is its chunk type. It's encoded frames by default, to match the streams of the transformer
-    it's piped between. Use ``bytes`` for buffers, as in ``SFrameEncryptorStream[bytes]``, or :obj:`SFrameChunk`
-    for both.
-    """
-
     __slots__ = ('_transform',)
 
     _class = wrtc.SFrameTransform
 
-    def __init__(self, native: wrtc.SFrameTransform, *, encrypting: bool) -> None:
+    def __init__(self, native: wrtc.SFrameTransform, transformer: _FrameTransformer) -> None:
         super().__init__(native)
-        self._transform = TransformStream[SFrameInput, SFrameChunk](
-            _SFrameStreamTransformer(self, encrypting=encrypting)
-        )
+        self._transform = TransformStream[SFrameInput, SFrameChunk](transformer)
 
     @property
     def readable(self) -> ReadableStream[_C]:
@@ -352,7 +338,7 @@ class SFrameEncryptorStream(_SFrameEncryptorManager, _SFrameStream[_C]):
     __slots__ = ()
 
     def __init__(self, options: SFrameTransformOptions) -> None:
-        super().__init__(_native(options, encrypting=True), encrypting=True)
+        super().__init__(_create_native(options, encrypting=True), _EncryptingTransformer(self))
 
 
 class SFrameDecryptorStream(
@@ -378,5 +364,5 @@ class SFrameDecryptorStream(
     __slots__ = ()
 
     def __init__(self, options: SFrameTransformOptions) -> None:
-        super().__init__(_native(options, encrypting=False), encrypting=False)
+        super().__init__(_create_native(options, encrypting=False), _DecryptingTransformer(self))
         _ = self._attach()

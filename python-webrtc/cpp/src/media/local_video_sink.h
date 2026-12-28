@@ -13,13 +13,13 @@
 
 #include <api/video/video_frame.h>
 #include <api/video/video_sink_interface.h>
+#include <rtc_base/thread_annotations.h>
 
-#include "../utils/libwebrtc_thread.h"
+#include "../utils/fork.h"
 
 namespace python_webrtc {
 
-  // A sink of ours on a track (a processor, a monitor): it sees the frames of the track's source, never the ones a
-  // source adapts for an encoder. Registered while it exists, as sinks reach a source through libwebrtc's tracks.
+  // libwebrtc: a sink reaches the source through a track, which hides whose it is
   class LocalVideoSink : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
   public:
     LocalVideoSink() {
@@ -46,7 +46,7 @@ namespace python_webrtc {
   private:
     struct Registry {
       std::mutex mutex;
-      std::set<const webrtc::VideoSinkInterface<webrtc::VideoFrame> *> sinks;
+      std::set<const webrtc::VideoSinkInterface<webrtc::VideoFrame> *> sinks RTC_GUARDED_BY(mutex);
     };
 
     static Registry &Sinks() {

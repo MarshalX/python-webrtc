@@ -10,7 +10,8 @@
 OpenH264 Video Codec provided by Cisco Systems, Inc.
 
 :func:`install` downloads Cisco's prebuilt binary for macOS (x64, arm64), Linux (x64, arm64, glibc 2.34 or newer)
-or Windows (x64), checks its SHA-256 and loads it.
+or Windows (x64), checks its SHA-256 and loads it. Cisco serves it over plain HTTP, so only that check proves that it's
+the right file.
 
 Cisco's patent license covers the binary only under the conditions of its license (see THIRD_PARTY_LICENSES.md).
 The application must let its users enable and disable it, show :data:`NOTICE` where they do, and reproduce
@@ -27,12 +28,12 @@ import os
 import platform
 import sys
 import tempfile
-import threading
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 import wrtc
-from webrtc.utils import lifetime
+from webrtc.runtime import lifetime
 
 __all__ = ['LICENSE', 'NOTICE', 'VERSION', 'disable', 'install', 'isEnabled', 'is_enabled']
 
@@ -49,53 +50,49 @@ LICENSE = importlib.resources.files('webrtc').joinpath('openh264_license.txt').r
 
 _URL = 'http://ciscobinary.openh264.org/'
 
-# Cisco serves plain http, so these pins are the integrity check
+
+class _Binary(NamedTuple):
+    file_name: str
+    sha256: str
+
+
 _BINARIES = {
-    ('darwin', 'arm64'): (
-        'libopenh264-2.6.0-mac-arm64.dylib',
-        '6db362ee5abdab572311aeadb96d3f44b0617d9a4a4b9f4db4cb5ac4d968da71',
+    ('darwin', 'arm64'): _Binary(
+        file_name='libopenh264-2.6.0-mac-arm64.dylib',
+        sha256='6db362ee5abdab572311aeadb96d3f44b0617d9a4a4b9f4db4cb5ac4d968da71',
     ),
-    ('darwin', 'x64'): (
-        'libopenh264-2.6.0-mac-x64.dylib',
-        '38b2ed6d1d45b6a3e408c734173f2d67ab44a10d0e154ff3489b89877cd60e7e',
+    ('darwin', 'x64'): _Binary(
+        file_name='libopenh264-2.6.0-mac-x64.dylib',
+        sha256='38b2ed6d1d45b6a3e408c734173f2d67ab44a10d0e154ff3489b89877cd60e7e',
     ),
-    ('linux', 'x64'): (
-        'libopenh264-2.6.0-linux64.8.so',
-        '27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b',
+    ('linux', 'x64'): _Binary(
+        file_name='libopenh264-2.6.0-linux64.8.so',
+        sha256='27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b',
     ),
-    ('linux', 'arm64'): (
-        'libopenh264-2.6.0-linux-arm64.8.so',
-        'a78aea7970150f46bcd3bb7994c9e6dd90bd7a9ea785920f5a73f6964e3fcda7',
+    ('linux', 'arm64'): _Binary(
+        file_name='libopenh264-2.6.0-linux-arm64.8.so',
+        sha256='a78aea7970150f46bcd3bb7994c9e6dd90bd7a9ea785920f5a73f6964e3fcda7',
     ),
-    ('win32', 'x64'): (
-        'openh264-2.6.0-win64.dll',
-        'dab5f2a872777f9a58b69bfa9fbcf20d9f82f2d6ec91383fd70bff49bd34ac9f',
+    ('win32', 'x64'): _Binary(
+        file_name='openh264-2.6.0-win64.dll',
+        sha256='dab5f2a872777f9a58b69bfa9fbcf20d9f82f2d6ec91383fd70bff49bd34ac9f',
     ),
 }
 
-# Cisco builds its Linux binaries against glibc 2.34
-_GLIBC = (2, 34)
+_OLDEST_GLIBC = (2, 34)
+_READABLE_BY_EVERYONE = 0o644
 
-# one download and unpack at a time, from any event loop
-_lock = threading.Lock()
-
-
-def _renew_lock() -> None:
-    # a thread of the parent may have held it
-    global _lock  # ruff: ignore[global-statement]
-    _lock = threading.Lock()
-
-
-lifetime.in_forked_child(_renew_lock)
+# race: event loops of several threads may install at once
+_install_lock = lifetime.fork_safe_lock()
 
 
 def _platform() -> tuple[str, str]:
+    system = 'linux' if sys.platform.startswith('linux') else sys.platform
     machine = platform.machine().lower()
     if machine in {'x86_64', 'amd64'}:
         machine = 'x64'
     elif machine == 'aarch64':
         machine = 'arm64'
-    system = 'linux' if sys.platform.startswith('linux') else sys.platform
     return system, machine
 
 
@@ -118,20 +115,22 @@ def _dotted(version: tuple[int, int]) -> str:
 
 def _check_glibc() -> None:
     glibc = _glibc()
-    if glibc is not None and glibc >= _GLIBC:
+    if glibc is not None and glibc >= _OLDEST_GLIBC:
         return
     found = f'glibc {_dotted(glibc)}' if glibc is not None else 'no glibc'
-    msg = f"Cisco's OpenH264 binary needs glibc {_dotted(_GLIBC)} or newer, this system has {found}"
+    msg = f"Cisco's OpenH264 binary needs glibc {_dotted(_OLDEST_GLIBC)} or newer, this system has {found}"
     raise RuntimeError(msg)
 
 
 def _cache_dir() -> Path:
-    # the same directory the build caches libwebrtc in
-    variables = (('WRTC_CACHE_DIR', ''), ('LOCALAPPDATA', 'python-webrtc'), ('XDG_CACHE_HOME', 'python-webrtc'))
-    for variable, suffix in variables:
-        value = os.environ.get(variable)
-        if value is not None and value != '':
-            return Path(value, suffix)
+    own_directory = os.environ.get('WRTC_CACHE_DIR', '')
+    if own_directory != '':
+        return Path(own_directory)
+
+    for variable in ('LOCALAPPDATA', 'XDG_CACHE_HOME'):
+        shared_directory = os.environ.get(variable, '')
+        if shared_directory != '':
+            return Path(shared_directory, 'python-webrtc')
     return Path.home() / '.cache' / 'python-webrtc'
 
 
@@ -142,7 +141,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, 'wb') as file:
             _ = file.write(data)
-        temporary.chmod(0o644)  # mkstemp's 0600 would keep a shared cache from others
+        # os: mkstemp makes a file that only its owner can read, and a cache may be shared
+        temporary.chmod(_READABLE_BY_EVERYONE)
         _ = temporary.replace(path)
     except BaseException:
         temporary.unlink()
@@ -189,30 +189,21 @@ def _load(cache_dir: Path | None) -> str:
     if system == 'linux':
         _check_glibc()
 
-    name, sha256 = binary
     directory = cache_dir if cache_dir is not None else _cache_dir() / f'openh264-{VERSION}'
-    library = directory / name
-    with _lock:
+    library = directory / binary.file_name
+    with _install_lock:
         if not library.exists():
-            _unpack(directory / f'{name}.bz2', library, sha256)
+            archive = _cached_or_downloaded(directory / f'{binary.file_name}.bz2')
+            _check_sha256(archive, binary)
+            _atomic_write(library, bz2.decompress(archive))
         return wrtc.loadOpenH264(str(library))
 
 
-def _unpack(archive: Path, library: Path, sha256: str) -> None:
-    """Writes the library out of its archive, once the archive matches its SHA-256."""
-    data = _read_archive(archive)
-    actual = hashlib.sha256(data).hexdigest()
-    if actual != sha256:
-        msg = f'{archive.name} has SHA-256 {actual}, expected {sha256}'
-        raise RuntimeError(msg)
-    _atomic_write(library, bz2.decompress(data))
+def _cached_or_downloaded(cached: Path) -> bytes:
+    if cached.exists():
+        return cached.read_bytes()
 
-
-def _read_archive(path: Path) -> bytes:
-    """The cached archive, or the one downloaded from Cisco."""
-    if path.exists():
-        return path.read_bytes()
-    url = f'{_URL}{path.name}'
+    url = f'{_URL}{cached.name}'
     try:
         with urllib.request.urlopen(url, timeout=60) as response:  # ruff: ignore[suspicious-url-open-usage]
             data: bytes = response.read()
@@ -220,6 +211,13 @@ def _read_archive(path: Path) -> bytes:
     except OSError as e:
         msg = f"Can't download {url}: {e}"
         raise RuntimeError(msg) from e
+
+
+def _check_sha256(archive: bytes, binary: _Binary) -> None:
+    actual = hashlib.sha256(archive).hexdigest()
+    if actual != binary.sha256:
+        msg = f'{binary.file_name}.bz2 has SHA-256 {actual}, expected {binary.sha256}'
+        raise RuntimeError(msg)
 
 
 def disable() -> None:

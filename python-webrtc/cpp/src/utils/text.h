@@ -14,7 +14,7 @@
 
 namespace python_webrtc {
 
-  // Text that may come from the remote peer, which libwebrtc doesn't validate: what isn't UTF-8 becomes U+FFFD
+  // libwebrtc: it doesn't validate the text of the remote peer
   inline pybind11::object DecodeUtf8(std::string_view text) {
     auto decoded = pybind11::reinterpret_steal<pybind11::object>(
         PyUnicode_DecodeUTF8(text.data(), static_cast<Py_ssize_t>(text.size()), "replace"));

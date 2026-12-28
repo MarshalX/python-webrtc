@@ -15,6 +15,8 @@ namespace python_webrtc {
   class Interfaces {
   public:
     static void Init(pybind11::module &m);
+
+    static void InitFrameReadersAndWriters(pybind11::module &m);
   };
 
 } // namespace python_webrtc

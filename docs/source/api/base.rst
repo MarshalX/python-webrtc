@@ -1,4 +1,0 @@
-WebRTCObject
-============
-
-.. automodule:: webrtc.base

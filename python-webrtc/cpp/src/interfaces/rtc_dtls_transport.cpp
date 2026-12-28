@@ -11,6 +11,7 @@
 
 #include "../exceptions.h"
 #include "../utils/buffer.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "../utils/parking.h"
@@ -46,24 +47,27 @@ namespace python_webrtc {
       : _factory(std::move(factory)), _transport(std::move(transport)) {
     _iceTransport = RTCIceTransport::registry().GetOrCreate(_factory, _transport->ice_transport());
 
-    BlockingCallOn(_factory->workerThread(), [this]() {
+    BlockingCallOn(_factory->workerThread(), [this]() RTC_RUN_ON(_factory->workerThread()) {
       _transport->RegisterObserver(this);
       registry().SetObserver(_transport.get(), this);
       _observing = true;
 
       auto information = _transport->Information();
-      _state = information.state();
-      _certificates = copyCertificates(information);
+      {
+        const std::scoped_lock lock(_mutex);
+        _state = information.state();
+        _certificates = copyCertificates(information);
+      }
 
-      if (_state == webrtc::DtlsTransportState::kClosed) {
+      if (information.state() == webrtc::DtlsTransportState::kClosed) {
         Stop();
       }
     });
   }
 
   RTCDtlsTransport::~RTCDtlsTransport() {
-    // callbacks run on the network thread, so after this none of them can be running or start again
-    BlockingCallOn(_factory->workerThread(), [this]() { Unobserve(); });
+    // race: callbacks run on the network thread, so none is running or starts once this returns
+    BlockingCallOn(_factory->workerThread(), [this]() RTC_RUN_ON(_factory->workerThread()) { Unobserve(); });
 
     _iceTransport = nullptr;
     _transport = nullptr;
@@ -77,7 +81,7 @@ namespace python_webrtc {
         .def("getRemoteCertificates",
              [](RTCDtlsTransport &self) {
                pybind11::list certificates;
-               for (const auto &certificate : self.GetRemoteCertificates()) {
+               for (const auto &certificate : self.GetRemoteDerCertificates()) {
                  certificates.append(Bytes(certificate.data(), certificate.size()));
                }
                return certificates;
@@ -94,12 +98,13 @@ namespace python_webrtc {
   RTCDtlsTransport::ReadAndWrapInOneTask(const std::shared_ptr<PeerConnectionFactory> &factory, const Reader &read) {
     return BlockingCallOn(factory->signalingThread(), [&]() {
       auto transport = read();
-      Parking::At("transport.read");
+      Parking::StopHereIfHeld("transport.read");
       return registry().GetOrCreate(factory, transport);
     });
   }
 
   void RTCDtlsTransport::OnStateChange(webrtc::DtlsTransportInformation information) {
+    AssertRunsOn(_factory->workerThread());
     bool changed = false;
     webrtc::DtlsTransportState previous{};
     {
@@ -107,23 +112,23 @@ namespace python_webrtc {
       previous = _state;
       changed = _state != information.state();
       if (changed) {
-        _surfacedState.Changed(IsBound(), previous);
+        _surfacedState.KeepShowing(IsBound(), previous);
       }
       _state = information.state();
       _certificates = copyCertificates(information);
     }
 
     if (changed) {
-      Parking::At("dtls.statechange");
+      Parking::StopHereIfHeld("dtls.statechange");
       if (information.state() == webrtc::DtlsTransportState::kFailed) {
-        // libwebrtc tells no more than that the handshake failed
+        // libwebrtc: it tells no more than that the handshake failed
         webrtc::RTCError error(webrtc::RTCErrorType::OPERATION_ERROR_WITH_DATA, "The DTLS transport failed");
         error.set_error_detail(webrtc::RTCErrorDetailType::DTLS_FAILURE);
         Emit("error", RTCCallbackException(std::move(error)));
       }
       auto emitter = _stateEmitter.Get();
       if (!emitter || !emitter(previous, information.state())) {
-        _surfacedState.Changed(IsBound(), previous);
+        _surfacedState.KeepShowing(IsBound(), previous);
         Emit("statechange", information.state());
       }
     }
@@ -134,12 +139,13 @@ namespace python_webrtc {
   }
 
   void RTCDtlsTransport::OnError(webrtc::RTCError rtcError) {
+    AssertRunsOn(_factory->workerThread());
     Emit("error", RTCCallbackException(std::move(rtcError)));
   }
 
   void RTCDtlsTransport::Unobserve() {
-    // a newer wrapper of the transport may have taken its single observer slot
-    if (_observing && registry().TakeObserver(_transport.get(), this)) {
+    const bool stillTheObserver = _observing && registry().TakeObserver(_transport.get(), this);
+    if (stillTheObserver) {
       _transport->UnregisterObserver();
     }
     _observing = false;
@@ -152,7 +158,7 @@ namespace python_webrtc {
 
   void RTCDtlsTransport::OnPeerConnectionClosed() {
     Unbind();
-    _surfacedState.Reset();
+    _surfacedState.Clear();
   }
 
   std::shared_ptr<RTCIceTransport> RTCDtlsTransport::GetIceTransport() {
@@ -165,10 +171,10 @@ namespace python_webrtc {
       const std::scoped_lock lock(_mutex);
       state = _state;
     }
-    return _surfacedState.Shown(IsBound(), state);
+    return _surfacedState.Read(IsBound(), [state]() { return state; });
   }
 
-  std::vector<webrtc::Buffer> RTCDtlsTransport::GetRemoteCertificates() {
+  std::vector<webrtc::Buffer> RTCDtlsTransport::GetRemoteDerCertificates() {
     const std::scoped_lock lock(_mutex);
     std::vector<webrtc::Buffer> certificates;
     certificates.reserve(_certificates.size());
@@ -179,20 +185,20 @@ namespace python_webrtc {
   }
 
   void RTCDtlsTransport::SurfaceState(webrtc::DtlsTransportState state) {
-    _surfacedState.Surface(state);
+    _surfacedState.Show(state);
   }
 
   void RTCDtlsTransport::SetStateEmitter(std::function<StateEmitter> emitter) {
     _stateEmitter.Set(std::move(emitter));
   }
 
-  webrtc::DtlsTransportState RTCDtlsTransport::GetCurrentState() {
+  webrtc::DtlsTransportState RTCDtlsTransport::GetLiveState() {
     const std::scoped_lock lock(_mutex);
     return _state;
   }
 
   void RTCDtlsTransport::StateChanged(bool bound, webrtc::DtlsTransportState previous) {
-    _surfacedState.Changed(bound, previous);
+    _surfacedState.KeepShowing(bound, previous);
   }
 
   void RTCDtlsTransport::EmitStateChange(webrtc::DtlsTransportState state) {

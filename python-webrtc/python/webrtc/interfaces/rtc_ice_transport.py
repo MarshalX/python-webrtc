@@ -10,21 +10,27 @@
 from __future__ import annotations
 
 import re
-from typing import Callable, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Callable, Literal, TypeVar, cast, overload
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import RTCIceGathererState, RTCIceRole, RTCIceTransportState
-from webrtc.exceptions import InvalidStateError
-from webrtc.models.events import Event, RTCPeerConnectionIceEvent, RTCPeerConnectionIceEventInit
+from webrtc.exceptions import InvalidStateError, InvalidSyntaxError
+from webrtc.models.events import RTCPeerConnectionIceEvent, RTCPeerConnectionIceEventInit
 from webrtc.models.rtc_configuration import RTCIceGatherOptions, RTCIceServer
 from webrtc.models.rtc_ice_candidate import RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidatePair, RTCIceParameters
-from webrtc.utils.events import AnyHandler, EventTarget, HandlerDecorator
+from webrtc.runtime.event_target import EventTarget, HandlerDecorator
+from webrtc.runtime.handlers import AnyHandler
+from webrtc.runtime.loops import LoopState
+from webrtc.runtime.native_object import WebRTCObject
 
-# RFC 8839: ice-char is ALPHA / DIGIT / "+" / "/", the username fragment is 4 to 256 of them, the password 22 to 256
+if TYPE_CHECKING:
+    import webrtc
+    from webrtc.runtime.event import Event
+    from webrtc.runtime.kept import Kept
+
+# spec: the ice-ufrag and ice-pwd of RFC 8839 Section 5.4
 _UFRAG = re.compile(r'[A-Za-z0-9+/]{4,256}')
 _PASSWORD = re.compile(r'[A-Za-z0-9+/]{22,256}')
 
@@ -52,11 +58,11 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
             agent doesn't report it.
     """
 
-    __slots__ = ('_candidates',)
+    __slots__ = ('_candidates_by_attribute',)
 
     _class = wrtc.RTCIceTransport
-    #: by candidate-attribute, so a candidate is the same object each time
-    _candidates: dict[str, webrtc.RTCIceCandidate]
+    _final_events = frozenset({'statechange'})
+    _candidates_by_attribute: dict[str, webrtc.RTCIceCandidate]
 
     @overload
     def on(self, name: _IceTransportStateEvent, handler: None = None) -> HandlerDecorator[Event]: ...
@@ -100,43 +106,38 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
 
     def __init__(self) -> None:
         super().__init__()
-        # a standalone transport delivers its events to the loop it's created on
         _ = self._attach()
 
     @override
     def _init_native(self, native_obj: wrtc.RTCIceTransport | None) -> None:
         super()._init_native(native_obj)
-        self._candidates = {}
+        self._candidates_by_attribute = {}
 
     def _candidate_of(self, native: wrtc.IceCandidateInit) -> webrtc.RTCIceCandidate:
-        """The candidate object of a native candidate, the same one each time."""
-        kwargs = native.kwargs()
-        key = kwargs['candidate']
-        if key not in self._candidates:
-            self._candidates[key] = RTCIceCandidate(**kwargs)
-        return self._candidates[key]
-
-    def _remember(self, candidate: webrtc.RTCIceCandidate) -> None:
-        """Makes a candidate the object of its native candidate, unless there's one already."""
-        _ = self._candidates.setdefault(candidate.candidate, candidate)
+        members = native.kwargs()
+        attribute = members['candidate']
+        known = self._candidates_by_attribute.get(attribute)
+        if known is not None:
+            return known
+        return self._candidates_by_attribute.setdefault(attribute, RTCIceCandidate(**members))
 
     @override
     def _open(self) -> bool:
-        # once stopped or closed, even queued candidates don't fire
         return super()._open() and not self._native_obj._stopped
 
     @override
-    def _activity(self) -> str | None:
-        state = self.state
-        # failed isn't terminal: an ICE restart revives the transport (webrtc-pc RTCIceTransportState)
-        closed = state == RTCIceTransportState.closed or not self._open()
-        if closed or len(self.event_names()) == 0:
-            return None
-        return f'{state.value} with handlers'
+    def _keeper(self) -> Kept | None:
+        if self._connection is not None:
+            return super()._keeper()
+        loop_state = self._state()
+        return loop_state.kept if loop_state is not None else None
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
-        # the states change along with their events
+    def _over(self) -> bool:
+        return self.state == RTCIceTransportState.closed or not self._open()
+
+    @override
+    def _apply_event(self, name: str, *args: object) -> None:
         if name == 'statechange':
             (state,) = cast('tuple[RTCIceTransportState]', args)
             self._native_obj._surfaceState(state)
@@ -144,16 +145,17 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
             (gathering_state,) = cast('tuple[RTCIceGathererState]', args)
             self._native_obj._surfaceGatheringState(gathering_state)
         elif name == 'selectedcandidatepairchange':
-            (pair,) = cast('tuple[tuple[wrtc.IceCandidateInit, wrtc.IceCandidateInit, bool]]', args)
+            (pair,) = cast('tuple[wrtc.IceCandidatePair]', args)
             self._native_obj._surfaceSelectedPair(pair)
-        elif name == 'icecandidate' and len(args) > 0 and args[0] is not None:
-            self._native_obj._surfaceCandidate()
+        elif name == 'icecandidate':
+            (candidate,) = cast('tuple[wrtc.IceCandidateInit | None]', args)
+            if candidate is not None:
+                self._native_obj._surfaceCandidate()
 
     @override
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
         if name == 'icecandidate':
-            # the end of candidates has none
-            native = cast('wrtc.IceCandidateInit | None', args[0]) if len(args) > 0 else None
+            (native,) = cast('tuple[wrtc.IceCandidateInit | None]', args)
             candidate = self._candidate_of(native) if native is not None else None
             return RTCPeerConnectionIceEvent(name, RTCPeerConnectionIceEventInit(candidate))
         return super()._create_event(name, *args)
@@ -184,7 +186,7 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         self._check_open('gather')
         if self.gathering_state != RTCIceGathererState.new:
             msg = 'The transport gathers its candidates already'
-            raise webrtc.InvalidStateError(msg)
+            raise InvalidStateError(msg)
 
         options = options if options is not None else RTCIceGatherOptions()
         servers = options.ice_servers if options.ice_servers is not None else ()
@@ -216,10 +218,10 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         ufrag, password = parameters.username_fragment, parameters.password
         if ufrag is None or _UFRAG.fullmatch(ufrag) is None:
             msg = f'{ufrag!r} is not a valid ICE username fragment'
-            raise webrtc.InvalidSyntaxError(msg)
+            raise InvalidSyntaxError(msg)
         if password is None or _PASSWORD.fullmatch(password) is None:
             msg = 'the ICE password is not valid'
-            raise webrtc.InvalidSyntaxError(msg)
+            raise InvalidSyntaxError(msg)
         if role not in {RTCIceRole.controlling, RTCIceRole.controlled}:
             msg = 'role must be controlling or controlled'
             raise ValueError(msg)
@@ -250,7 +252,7 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         sdp_mid = candidate.sdp_mid if candidate.sdp_mid is not None else ''
         sdp_m_line_index = candidate.sdp_m_line_index if candidate.sdp_m_line_index is not None else 0
         self._native_obj.addRemoteCandidate(candidate.candidate, sdp_mid, sdp_m_line_index, candidate.username_fragment)
-        self._remember(candidate)
+        _ = self._candidates_by_attribute.setdefault(candidate.candidate, candidate)
 
     def stop(self) -> None:
         """Stops a standalone transport for good.
@@ -261,8 +263,7 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
             webrtc.InvalidStateError: If it belongs to a connection.
         """
         self._check_standalone('stop')
-        with self._changing():
-            self._unbound(self._native_obj.stop())
+        self._let_go(LoopState.find(self._native_obj.stop()))
 
     def get_selected_candidate_pair(self) -> webrtc.RTCIceCandidatePair | None:
         """Returns the local and the remote candidate the transport sends and receives with.
@@ -278,12 +279,11 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         pair = self._native_obj.getSelectedCandidatePair()
         if pair is None:
             return None
-        local, remote, remote_peer_reflexive = pair
-        if remote_peer_reflexive:
-            remote_candidate = RTCIceCandidate._peer_reflexive(remote.kwargs())
+        if pair.remoteIsPeerReflexive:
+            remote_candidate = RTCIceCandidate._peer_reflexive(pair.remote.kwargs())
         else:
-            remote_candidate = RTCIceCandidate(**remote.kwargs())
-        local_candidate = RTCIceCandidate(**local.kwargs())
+            remote_candidate = RTCIceCandidate(**pair.remote.kwargs())
+        local_candidate = RTCIceCandidate(**pair.local.kwargs())
         return RTCIceCandidatePair(local_candidate, remote_candidate)
 
     def get_local_candidates(self) -> list[webrtc.RTCIceCandidate]:
@@ -322,8 +322,10 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         Returns:
             :obj:`webrtc.RTCIceParameters`, optional: The parameters, or :obj:`None` without a local description.
         """
-        parameters = self._native_obj.getLocalParameters()
-        return RTCIceParameters(*parameters, ice_lite=False) if parameters is not None else None
+        credentials = self._native_obj.getLocalParameters()
+        if credentials is None:
+            return None
+        return RTCIceParameters(credentials.usernameFragment, credentials.password, ice_lite=False)
 
     def get_remote_parameters(self) -> webrtc.RTCIceParameters | None:
         """Returns the remote username fragment and password of the transport, with ``ice_lite`` unknown.
@@ -335,8 +337,10 @@ class RTCIceTransport(WebRTCObject[wrtc.RTCIceTransport], EventTarget[_IceTransp
         Returns:
             :obj:`webrtc.RTCIceParameters`, optional: The parameters, or :obj:`None` without a remote description.
         """
-        parameters = self._native_obj.getRemoteParameters()
-        return RTCIceParameters(*parameters) if parameters is not None else None
+        credentials = self._native_obj.getRemoteParameters()
+        if credentials is None:
+            return None
+        return RTCIceParameters(credentials.usernameFragment, credentials.password)
 
     @property
     def component(self) -> webrtc.RTCIceComponent:

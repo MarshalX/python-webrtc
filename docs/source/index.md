@@ -71,6 +71,9 @@ signaling.send(pc.localDescription);
 Names follow the specifications in snake_case (`create_offer`), and the camelCase originals (`createOffer`) work
 too. Enums compare equal to the strings of the specification, and dictionaries are typed dataclasses.
 
+End every connection with `pc.close()`, or open it with `async with webrtc.RTCPeerConnection() as pc:`. An open one keeps
+its sockets and memory, see [Closing](guides/connections.md#closing).
+
 :::{note}
 Pre-1.0: until the 1.0.0 release, compatibility between versions isn't guaranteed.
 :::

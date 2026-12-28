@@ -12,10 +12,10 @@
 #include <mutex>
 #include <utility>
 
+#include <rtc_base/thread_annotations.h>
+
 namespace python_webrtc {
 
-  // A function another object sets (like the connection of a transport), which may be set on one thread while it's
-  // called on another. It's called out of the lock: calls block on libwebrtc threads, which may be setting it.
   template <typename Signature>
   class LockedFunction {
   public:
@@ -24,6 +24,7 @@ namespace python_webrtc {
       _function = std::move(function);
     }
 
+    // race: called out of the lock, as a call waits for libwebrtc threads, which may be setting it
     std::function<Signature> Get() {
       const std::scoped_lock lock(_mutex);
       return _function;
@@ -31,7 +32,7 @@ namespace python_webrtc {
 
   private:
     std::mutex _mutex;
-    std::function<Signature> _function;
+    std::function<Signature> _function RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

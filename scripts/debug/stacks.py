@@ -31,6 +31,7 @@ from typing import NamedTuple
 
 MAX_PROCESSES = 8
 PYTHON_STACKS_WAIT = 2
+PRELOADS_THAT_BREAK_DEBUGGERS = frozenset({'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES'})
 GDB = ['gdb', '-nx', '-batch', '-ex', 'set pagination off']
 
 
@@ -61,7 +62,7 @@ def _processes() -> list[Process]:
             pid, ppid, pgid, rss, stat, comm = line.split(None, 5)
         except ValueError:
             continue
-        # macOS shows the path of the executable
+        # os: ps shows the path of the executable on macOS, and only its name on Linux
         name = pathlib.PurePath(comm).name
         rows.append(Process(int(pid), int(ppid), int(pgid), int(rss), stat, name))
     return rows
@@ -70,7 +71,7 @@ def _processes() -> list[Process]:
 def tree(root: int) -> list[Process]:
     """The live processes of a tree, the root first: its descendants, and the members of its process group."""
     alive = [process for process in _processes() if not process.stat.startswith('Z')]
-    # a descendant may have left the group with setsid, an orphan is reparented to init but stays in the group
+    # os: a descendant may have left the group with setsid, an orphan is reparented to init but stays in the group
     members = {root} | {process.pid for process in alive if process.pgid == root}
 
     parents = list(members)
@@ -104,8 +105,7 @@ def _commands(pid: int, out_dir: pathlib.Path) -> list[_Command]:
 
 
 def _run(command: list[str], path: pathlib.Path, timeout: int) -> bool:
-    # the sanitizer runtimes break debuggers they are preloaded into
-    env = {name: value for name, value in os.environ.items() if name not in {'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES'}}
+    env = {name: value for name, value in os.environ.items() if name not in PRELOADS_THAT_BREAK_DEBUGGERS}
 
     timed_out = False
     if shutil.which(command[0]) is None:
@@ -127,8 +127,8 @@ def _run(command: list[str], path: pathlib.Path, timeout: int) -> bool:
             output = f'{command[0]} timed out after {timeout} s\n'
             timed_out = True
 
-    # sample writes its report itself
-    if not path.exists():
+    tool_wrote_its_report = path.exists()
+    if not tool_wrote_its_report:
         path.write_text(output, encoding='utf-8')
     return timed_out
 
@@ -140,7 +140,7 @@ def send(pid: int, signum: int) -> None:
 
 def _snapshot(pid: int, out_dir: pathlib.Path) -> None:
     for command, path, timeout in _commands(pid, out_dir):
-        # a debugger killed on its timeout may leave the process stopped
+        # os: a debugger killed on its timeout may leave the process stopped
         if _run(command, path, timeout) and sys.platform != 'win32':
             send(pid, signal.SIGCONT)
 
@@ -154,7 +154,7 @@ def collect(root: int, out_dir: pathlib.Path, *, signal_root: bool) -> list[Proc
 
     root_found = processes != [] and processes[0].pid == root
     is_python = root_found and processes[0].comm.lower().startswith('python')
-    # SIGUSR1 kills a process that hasn't registered it with faulthandler; a Python one dumps to its stderr
+    # os: SIGUSR1 kills a process that hasn't registered it with faulthandler
     if signal_root and is_python and sys.platform != 'win32':
         send(root, signal.SIGUSR1)
         time.sleep(PYTHON_STACKS_WAIT)

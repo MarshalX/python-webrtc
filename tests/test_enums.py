@@ -16,7 +16,7 @@ import pytest
 
 import webrtc
 import webrtc.enums
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 
 def test_members_are_their_values() -> None:
@@ -87,7 +87,7 @@ def test_invalid_values_are_type_errors(pc: webrtc.RTCPeerConnection) -> None:
         webrtc.RTCPeerConnection(webrtc.RTCConfiguration(bundle_policy=mistyped('nonsense')))
 
 
-def test_data_channel_priority(pc: webrtc.RTCPeerConnection) -> None:
+def test_every_data_channel_priority_round_trips(pc: webrtc.RTCPeerConnection) -> None:
     """Every priority of a data channel round-trips through libwebrtc."""
     for priority in webrtc.RTCPriorityType:
         channel = pc.create_data_channel('x', webrtc.RTCDataChannelInit(priority=priority.value))

@@ -107,30 +107,28 @@ def _command(parser: argparse.ArgumentParser) -> Command:
         cases=namespace.case,
         out=namespace.out,
     )
-    return _select(parser, command)
+    return _command_with_selected_suites(parser, command)
 
 
-def _select(parser: argparse.ArgumentParser, command: Command) -> Command:
-    """The command with only the suites that have a selected case; an error for a pattern that matches no case."""
+def _command_with_selected_suites(parser: argparse.ArgumentParser, command: Command) -> Command:
     if len(command.cases) == 0:
         return command
 
-    # nothing runs yet, so nothing logs
-    options = command.options(io.BytesIO())
+    unused_log = io.BytesIO()
+    options = command.options(unused_log)
     names = {suite: SUITES[suite].cases(options) for suite in command.suites}
     every_name = [name for cases in names.values() for name in cases]
     unmatched = [
         pattern for pattern in command.cases if not any(fnmatch.fnmatchcase(name, pattern) for name in every_name)
     ]
     if len(unmatched) != 0:
-        parser.error(f'--case {", ".join(unmatched)} matches no case; the cases are:{_listing(names)}')
+        parser.error(f'--case {", ".join(unmatched)} matches no case; the cases are:{_listing_by_suite(names)}')
 
     suites = [suite for suite, cases in names.items() if any(options.selects(name) for name in cases)]
     return dataclasses.replace(command, suites=suites)
 
 
-def _listing(names: dict[str, list[str]]) -> str:
-    """The cases of each suite, a line each, under the suite's name."""
+def _listing_by_suite(names: dict[str, list[str]]) -> str:
     lines: list[str] = []
     for suite, cases in names.items():
         lines.append(f'{suite}:')

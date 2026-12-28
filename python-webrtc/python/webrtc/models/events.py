@@ -12,38 +12,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
-from typing_extensions import Never
-
 from webrtc.enums import SFrameTransformErrorEventType
-from webrtc.models.dictionary import Dictionary
+from webrtc.runtime.event import Event
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
     import webrtc
     from webrtc.enums import SFrameTransformErrorEventTypeValue
-
-
-class Event:
-    """An event of a WebRTC object. Events that carry nothing but their name are of this class.
-
-    See :mdn:`Event`.
-
-    Args:
-        type (:obj:`str`): The name of the event, like ``'signalingstatechange'``.
-
-    Attributes:
-        type (:obj:`str`): The name of the event. See :mdn:`Event/type`.
-        target (:obj:`webrtc.EventTarget`, optional): The object that emitted the event, or :obj:`None` until
-            it's dispatched. See :mdn:`Event/target`.
-    """
-
-    def __init__(self, type: str) -> None:
-        self.type = type
-        self.target: webrtc.EventTarget[Never] | None = None
-
-    def __repr__(self) -> str:
-        fields = ', '.join(f'{name}={value!r}' for name, value in vars(self).items() if name != 'target')
-        return f'{type(self).__name__}({fields})'
 
 
 @dataclass

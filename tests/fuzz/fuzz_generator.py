@@ -26,7 +26,8 @@ with atheris.instrument_imports():
     import webrtc
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent.parent))
-from tests.helpers import connect, mistyped
+from tests.helpers.negotiation import connect
+from tests.helpers.typed import mistyped
 
 EXPECTED = (TypeError, ValueError, BufferError, webrtc.NotSupportedError, webrtc.InvalidStateError)
 PIXEL_FORMATS = list(webrtc.VideoPixelFormat)
@@ -67,16 +68,21 @@ class Session:
         processor = webrtc.MediaStreamTrackProcessor(webrtc.MediaStreamTrackProcessorInit(event.track))
         self.processors.append(processor)
 
+    async def replace_errored_generator(self, kind: webrtc.MediaTypeValue) -> None:
+        generator = webrtc.MediaStreamTrackGenerator(kind)
+        await self.senders[kind].replace_track(generator)
+        self.writers[kind] = generator.writable.get_writer()
+
     async def write(self, kind: webrtc.MediaTypeValue, chunk: webrtc.AudioData | webrtc.VideoFrame) -> None:
         try:
             await self.writers[kind].write(chunk)
         except EXPECTED:
-            # an errored stream fails every write after: send a new generator
-            generator = webrtc.MediaStreamTrackGenerator(kind)
-            await self.senders[kind].replace_track(generator)
-            self.writers[kind] = generator.writable.get_writer()
-        # lets the media threads and the processors run
-        await asyncio.sleep(0)
+            await self.replace_errored_generator(kind)
+        await let_processors_run()
+
+
+async def let_processors_run() -> None:
+    await asyncio.sleep(0)
 
 
 def is_positive_int(value: object) -> TypeGuard[int]:
@@ -110,6 +116,11 @@ def audio_data(inp: Input) -> webrtc.AudioData:
     )
 
 
+MOST_PLANES = 4
+MOST_BYTES_PER_SAMPLE = 2
+MOST_BYTES_PER_PIXEL = MOST_PLANES * MOST_BYTES_PER_SAMPLE
+
+
 def video_frame(inp: Input) -> webrtc.VideoFrame:
     format = inp.choice(PIXEL_FORMATS)
     width = inp.small(64) + 1 if inp.flag() else inp.choice(WIDTHS)
@@ -119,8 +130,7 @@ def video_frame(inp: Input) -> webrtc.VideoFrame:
     )
     if inp.flag():
         init.rotation = inp.choice([0, 90, 180, 270])
-    # enough for every format: 4 planes of 16-bit samples at most
-    return webrtc.VideoFrame(inp.buffer(width * height * 8), init)
+    return webrtc.VideoFrame(inp.buffer(width * height * MOST_BYTES_PER_PIXEL), init)
 
 
 session = Session()

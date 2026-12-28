@@ -26,10 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 PING_DRAIN = 1.0
-#: how long a flood may hold the event loop, as long as the lag probe's interval
-FLOOD_SLICE = 0.005
-#: the open files to allow when the hard limit is unlimited, as Go does on macOS
-OPEN_FILES = 10240
+LONGEST_FLOOD_OF_THE_LOOP = 0.005
+OPEN_FILES_WHEN_UNLIMITED = 10240
 
 
 class Channel(abc.ABC):
@@ -82,7 +80,7 @@ class Channel(abc.ABC):
         self.set_low_threshold(low)
         payload = bytes(size)
         end = now() + seconds
-        slice_end = now() + FLOOD_SLICE
+        slice_end = now() + LONGEST_FLOOD_OF_THE_LOOP
 
         while (remaining := end - now()) > 0:
             if self.buffered_amount >= high:
@@ -93,9 +91,8 @@ class Channel(abc.ABC):
 
             self.send(payload)
             if now() > slice_end:
-                # a library that never fills the buffer would block the loop for the whole flood
                 await asyncio.sleep(0)
-                slice_end = now() + FLOOD_SLICE
+                slice_end = now() + LONGEST_FLOOD_OF_THE_LOOP
 
     async def ping(self, *, size: int, rate: float, seconds: float) -> list[float]:
         """Sends numbered messages at a rate to an echoing peer, and returns their round trip times in ms."""
@@ -107,7 +104,6 @@ class Channel(abc.ABC):
             self._pings[number] = now()
             self.send(number.to_bytes(4, 'big') + bytes(size - 4))
 
-        # the replies still in flight
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._answered_all.wait(), PING_DRAIN)
         self._pings.clear()
@@ -120,10 +116,8 @@ class Driver(abc.ABC):
     def __init__(self, server: Server) -> None:
         self.server = server
         self.channels: dict[int, Channel] = {}
-        #: what each sending or sinking connection wrote or read
         self.tallies: dict[int, Tally] = {}
-        #: the sinks that read frame numbers, by connection
-        self.numbered: dict[int, bool] = {}
+        self.reads_frame_numbers: dict[int, bool] = {}
 
     @abc.abstractmethod
     async def sent_bytes(self, pc: int) -> int:
@@ -161,7 +155,7 @@ class Driver(abc.ABC):
         """Makes the app read every frame the connection receives; ``remb`` is for drivers that don't decode."""
         del remb
         self.tallies[pc] = Tally()
-        self.numbered[pc] = numbered
+        self.reads_frame_numbers[pc] = numbered
         return {}
 
     async def media_stats(self, pc: int) -> MediaStats:
@@ -184,11 +178,10 @@ class Driver(abc.ABC):
 
 
 def _raise_file_limit() -> None:
-    """Allows as many sockets as the system does, as Go does by itself, for hundreds of connections."""
     if sys.platform == 'win32':
         return
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    wanted = max(soft, OPEN_FILES) if hard == resource.RLIM_INFINITY else hard
+    wanted = max(soft, OPEN_FILES_WHEN_UNLIMITED) if hard == resource.RLIM_INFINITY else hard
     if wanted > soft:
         with contextlib.suppress(ValueError, OSError):
             resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))

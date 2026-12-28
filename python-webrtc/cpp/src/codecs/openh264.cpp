@@ -40,7 +40,6 @@ namespace {
     std::mutex mutex;
     Library library;
     std::atomic<bool> loaded{false};
-    // Cisco's license: the user can disable and re-enable it, which only stops offering H.264
     std::atomic<bool> enabled{false};
   };
 
@@ -104,6 +103,10 @@ namespace {
            std::to_string(version.uRevision);
   }
 
+  bool HasTheVtablesOfOurHeaders(const OpenH264Version &version) {
+    return version.uMajor == OPENH264_MAJOR && version.uMinor == OPENH264_MINOR;
+  }
+
   std::string Load(const std::string &path) {
     auto &current = state();
     const std::scoped_lock lock(current.mutex);
@@ -124,16 +127,15 @@ namespace {
       Resolve(handle, "WelsDestroyDecoder", candidate.destroyDecoder);
       Resolve(handle, "WelsGetCodecVersionEx", candidate.version);
 
-      // the interfaces are C++ vtables, so the binary must match the headers we're built against
       OpenH264Version version{};
       candidate.version(&version);
-      if (version.uMajor != OPENH264_MAJOR || version.uMinor != OPENH264_MINOR) {
+      if (!HasTheVtablesOfOurHeaders(version)) {
         Close(handle);
         throw std::runtime_error("OpenH264 " + VersionString(version) + " doesn't match " +
                                  VersionString(g_stCodecVersion));
       }
 
-      // never unloaded: encoders and decoders may outlive any owner we could tie it to
+      // race: never unloaded, as encoders and decoders may outlive any owner
       current.library = candidate;
       current.loaded = true;
     }
@@ -157,7 +159,7 @@ namespace {
 
 } // namespace
 
-// the entry points the upstream encoder and our decoder call, forwarded to the loaded library
+// libwebrtc: its H264EncoderImpl links to these symbols
 extern "C" {
 int WelsCreateSVCEncoder(ISVCEncoder **encoder) {
   return state().loaded ? state().library.createEncoder(encoder) : 1;
@@ -196,10 +198,10 @@ namespace python_webrtc {
     if (!state().enabled) {
       return {};
     }
-    // the encoder produces Constrained Baseline, which decoders of these profiles all accept
-    return Formats({webrtc::H264Profile::kProfileConstrainedBaseline, webrtc::H264Profile::kProfileBaseline,
-                    webrtc::H264Profile::kProfileMain},
-                   true);
+    const std::vector<webrtc::H264Profile> profilesDecodingConstrainedBaseline{
+        webrtc::H264Profile::kProfileConstrainedBaseline, webrtc::H264Profile::kProfileBaseline,
+        webrtc::H264Profile::kProfileMain};
+    return Formats(profilesDecodingConstrainedBaseline, true);
   }
 
   std::unique_ptr<webrtc::VideoEncoder> OpenH264EncoderAdapter::CreateEncoder(const webrtc::Environment &env,

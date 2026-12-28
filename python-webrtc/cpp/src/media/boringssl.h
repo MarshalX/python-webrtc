@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-// libwebrtc links BoringSSL without its headers: declared as in boringssl@572a4c68475d284b34675f45ddbb9c158ef3c2ae
+// libwebrtc: links BoringSSL without its headers, these match boringssl@572a4c68475d284b34675f45ddbb9c158ef3c2ae
 // NOLINTBEGIN(readability-identifier-naming,readability-identifier-length,modernize-use-using,bugprone-reserved-identifier)
 extern "C" {
 

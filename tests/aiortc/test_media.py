@@ -22,8 +22,8 @@ import pytest
 from typing_extensions import ParamSpec, TypeVar, override
 
 import webrtc
-from tests.helpers import wait_until
-from tests.timing import seconds
+from tests.helpers.timing import seconds
+from tests.helpers.waiting import wait_until
 from webrtc.aiortc import (
     AudioStreamTrack,
     MediaStreamTrack,
@@ -38,8 +38,8 @@ from webrtc.aiortc import (
     RTCStatsReport,
     RTCTransportStats,
     VideoStreamTrack,
+    _sent_media,  # ruff: ignore[import-private-name]
     rtcrtpreceiver,
-    rtcrtpsender,
 )
 from webrtc.aiortc.contrib.media import MediaBlackhole, MediaPlayer, MediaRelay
 from webrtc.aiortc.rtcrtpreceiver import RemoteStreamTrack
@@ -54,8 +54,7 @@ _P = ParamSpec('_P')
 _T = TypeVar('_T')
 
 TIMEOUT = seconds(10)
-#: no STUN server, so gathering is local
-CONFIGURATION = RTCConfiguration(iceServers=[])
+CONFIGURATION_WITHOUT_STUN = RTCConfiguration(iceServers=[])
 
 
 class CountingTrack(VideoStreamTrack):
@@ -75,7 +74,7 @@ class CountingTrack(VideoStreamTrack):
 
 def new_pair() -> tuple[RTCPeerConnection, RTCPeerConnection]:
     """A caller and a callee gathering local candidates only."""
-    return RTCPeerConnection(CONFIGURATION), RTCPeerConnection(CONFIGURATION)
+    return RTCPeerConnection(CONFIGURATION_WITHOUT_STUN), RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
 
 
 def local_description(pc: RTCPeerConnection) -> RTCSessionDescription:
@@ -172,7 +171,7 @@ async def test_relay_of_a_remote_track_stays_native() -> None:
         assert sender._native.track == relayed._native
         assert remote._reader is None
         assert relayed._reader is None
-        assert sender._pump is None
+        assert sender._own_pump is None
     finally:
         await close(source, relay_in, relay_out, sink)
 
@@ -244,8 +243,8 @@ async def test_disabled_receiver_keeps_no_audio() -> None:
         receiver._enabled = True
         after = await recv_audio(track)
 
-        # a second of audio is 50 frames
-        assert track._queue.qsize() < 10
+        frames_sent_while_disabled = 50
+        assert track._queue.qsize() < frames_sent_while_disabled / 5
         assert before.pts is not None
         assert after.pts is not None
         assert after.pts - before.pts > 0.5 * before.sample_rate
@@ -262,7 +261,9 @@ async def test_audio_pts_skip_the_chunks_dropped_unread() -> None:
         assert processor is not None
 
         await wait_until(
-            lambda: processor.discarded_frames >= rtcrtpreceiver._AUDIO_BUFFER, 'a second of audio dropped', TIMEOUT
+            lambda: processor.discarded_frames >= rtcrtpreceiver._ONE_SECOND_OF_AUDIO,
+            'a second of audio dropped',
+            TIMEOUT,
         )
         after = await recv_audio(track)
 
@@ -298,7 +299,6 @@ async def test_queue_drains_the_frames_nobody_read() -> None:
         first = await recv_video(track)
         queue = track._queue
         assert isinstance(queue, asyncio.Queue)
-        # however slow the decoder is
         await wait_until(lambda: queue.qsize() >= 5, 'frames to queue')
 
         queued: list[Frame] = []
@@ -327,7 +327,7 @@ def frame_number(frame: Frame) -> int:
 
 def has_waiting_read(track: RemoteStreamTrack) -> bool:
     processor = track._processor
-    source = processor._source if processor is not None else None
+    source = processor._source_unless_recreated if processor is not None else None
     controller = source._controller if source is not None else None
     return controller is not None and controller._has_pending_reads()
 
@@ -339,6 +339,13 @@ async def waiting_recv(track: RemoteStreamTrack) -> asyncio.Future[Frame]:
     return reading
 
 
+async def time_out(reading: asyncio.Future[Frame]) -> None:
+    """Ends a read as wait_for() does on its timeout."""
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+
+
 @pytest.mark.asyncio
 async def test_queue_size_keeps_the_frame_of_a_waiting_recv() -> None:
     generator = webrtc.VideoTrackGenerator()
@@ -347,19 +354,18 @@ async def test_queue_size_keeps_the_frame_of_a_waiting_recv() -> None:
     try:
         reading = await waiting_recv(track)
 
-        # qsize() runs before the wakeup
         written = writer.write(numbered_frame(1))
-        _ = track._queue.qsize()
+        _size_before_recv_wakes = track._queue.qsize()
         await written
         first = await asyncio.wait_for(reading, TIMEOUT)
 
         reading = await waiting_recv(track)
         processor = track._processor
         assert processor is not None
-        assert processor._source is not None
+        assert processor._source_unless_recreated is not None
         written = [writer.write(numbered_frame(2)), writer.write(numbered_frame(3))]
-        processor._source.deliver()
-        _ = track._queue.qsize()
+        processor._source_unless_recreated.deliver()
+        _size_before_recv_wakes = track._queue.qsize()
         await asyncio.gather(*written)
         second = await asyncio.wait_for(reading, TIMEOUT)
         third = await asyncio.wait_for(track.recv(), TIMEOUT)
@@ -376,10 +382,7 @@ async def test_recv_timed_out_leaves_the_next_frame_to_the_next_recv() -> None:
     track = RemoteStreamTrack._of(generator.track, None)
     try:
         reading = await waiting_recv(track)
-        # what wait_for() does on its timeout
-        reading.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await reading
+        await time_out(reading)
 
         await writer.write(numbered_frame(1))
         await writer.write(numbered_frame(2))
@@ -400,11 +403,8 @@ async def test_recv_canceled_after_its_read_settled_keeps_the_frame() -> None:
         assert track._reader is not None
         request = track._reader._read_requests.popleft()
 
-        # the timeout lands in the same loop turn as the frame
         request.set_result(webrtc.ReadableStreamReadResult(numbered_frame(1), done=False))
-        reading.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await reading
+        await time_out(reading)
 
         await writer.write(numbered_frame(2))
         frame = await asyncio.wait_for(track.recv(), TIMEOUT)
@@ -444,13 +444,13 @@ async def test_audio_drop_after_a_taken_chunk_cuts_after_it() -> None:
         reading = await waiting_recv(track)
         processor = track._processor
         assert processor is not None
-        assert processor._source is not None
+        assert processor._source_unless_recreated is not None
 
-        written = [writer.write(filled_chunk(1))]
-        processor._source.deliver()
-        # before recv() resumes: 2 is dropped for 3, the queue holding one chunk
-        written += [writer.write(filled_chunk(2)), writer.write(filled_chunk(3))]
-        await asyncio.gather(*written)
+        taken = writer.write(filled_chunk(1))
+        processor._source_unless_recreated.deliver()
+        dropped_unread = writer.write(filled_chunk(2))
+        replacing_it = writer.write(filled_chunk(3))
+        await asyncio.gather(taken, dropped_unread, replacing_it)
         assert processor.discarded_frames == 1
         await wait_until(lambda: reading.done() or has_waiting_read(track), 'recv() to take 3')
         if not reading.done():
@@ -484,18 +484,18 @@ async def test_relay_of_a_python_track_pumps_once() -> None:
         first = await relayed_call(relay, source, pcs)
         second = await relayed_call(relay, source, pcs)
 
-        shared = first._relayed
+        shared = first._relay_pump
         assert shared is not None
-        assert second._relayed is shared
-        assert first._pump is None
-        pump = shared._pump
+        assert second._relay_pump is shared
+        assert first._own_pump is None
+        pump = shared._task
         assert pump is not None
 
         stopped = first.track
         assert stopped is not None
         stopped.stop()
         assert first.track is None
-        assert second._relayed is shared
+        assert second._relay_pump is shared
         assert not pump.done()
 
         await close(*pcs)
@@ -551,7 +551,7 @@ async def test_blackhole_of_a_remote_track_reads_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_codec_preferences() -> None:
+async def test_a_preferred_codec_is_negotiated() -> None:
     """A preferred codec is negotiated, and others raise aiortc's error."""
     caller, callee = new_pair()
     tracks = received_tracks(callee)
@@ -577,7 +577,7 @@ async def test_codec_preferences() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stats() -> None:
+async def test_stats_have_only_the_types_of_aiortc_with_datetimes() -> None:
     """getStats() gives aiortc's stats types only, with datetimes."""
     caller, callee = new_pair()
     tracks = received_tracks(callee)
@@ -605,7 +605,7 @@ async def test_stats() -> None:
 
 
 @pytest.mark.asyncio
-async def test_replace_track() -> None:
+async def test_replace_track_feeds_the_sender_and_leaves_the_old_track_live() -> None:
     """replaceTrack() is sync, feeds the same sender and leaves the old track live."""
     caller, callee = new_pair()
     tracks = received_tracks(callee)
@@ -642,7 +642,7 @@ async def test_close_stops_tracks_and_pumps() -> None:
         ended = asyncio.Event()
         remote.on('ended', ended.set)
 
-        pump = sender._pump
+        pump = sender._own_pump
         assert pump is not None
 
         await caller.close()
@@ -704,7 +704,7 @@ async def test_stopped_pump_closes_the_frame_it_was_converting(cancel: str) -> N
         converted = asyncio.wrap_future(gate.held)
 
         if cancel == 'replaceTrack':
-            pump = sender._pump
+            pump = sender._own_pump
             assert pump is not None
             sender.replaceTrack(None)
             _ = await asyncio.gather(pump, return_exceptions=True)
@@ -781,86 +781,25 @@ async def test_full_range_frames_are_sent_in_limited_range() -> None:
         plane.update(bytes(plane.buffer_size))
     luma = webrtc.VideoFrameCopyToOptions(format='I420')
 
-    with rtcrtpsender._native_video_frame(frame) as native:
+    with _sent_media._native_video_frame(frame) as native:
         pixels = bytearray(native.allocation_size(luma))
         _ = await native.copy_to(pixels, luma)
 
     assert pixels[0] == 16
 
 
-def test_audio_of_many_channels_is_stereo() -> None:
-    """Six-channel audio comes out as stereo frames."""
-    frames = rtcrtpreceiver._AudioFrames('stereo', 48000)
-    init = webrtc.AudioDataInit(
-        format='s16', sample_rate=48000, number_of_frames=480, number_of_channels=6, timestamp=0, data=bytes(5760)
-    )
-
-    converted = [frame for _ in range(4) for frame in frames.convert(webrtc.AudioData(init))]
-
-    assert converted != []
-    assert all(isinstance(f, av.AudioFrame) and (f.layout.name, f.samples) == ('stereo', 960) for f in converted)
-
-
-def test_mono_audio_is_copied_to_both_channels() -> None:
-    """Mono chunks, as mono Opus decodes, come out as stereo frames with the same samples in each channel."""
-    frames = rtcrtpreceiver._AudioFrames('stereo', 48000)
-    samples = bytes(range(256)) * 3 + bytes(192)
-    init = webrtc.AudioDataInit(
-        format='s16', sample_rate=48000, number_of_frames=480, number_of_channels=1, timestamp=0, data=samples
-    )
-
-    [frame] = [frame for _ in range(2) for frame in frames.convert(webrtc.AudioData(init))]
-
-    assert isinstance(frame, av.AudioFrame)
-    assert (frame.layout.name, frame.samples) == ('stereo', 960)
-    interleaved = memoryview(frame.planes[0]).cast('h')
-    mono = memoryview(samples).cast('h')
-    assert list(interleaved[0::2]) == list(interleaved[1::2]) == list(mono) * 2
-
-
-def test_audio_pts_follow_the_clock_only_across_a_cut() -> None:
-    frames = rtcrtpreceiver._AudioFrames('stereo', 48000)
-
-    def chunk(timestamp: int) -> webrtc.AudioData:
-        init = webrtc.AudioDataInit(
-            format='s16',
-            sample_rate=48000,
-            number_of_frames=480,
-            number_of_channels=2,
-            timestamp=timestamp,
-            data=bytes(1920),
-        )
-        return webrtc.AudioData(init)
-
-    contiguous = [frame.pts for timestamp in (0, 12_000, 19_000, 31_000) for frame in frames.convert(chunk(timestamp))]
-    frames.drop_partial()
-    after_cut = [frame.pts for timestamp in (3_000_000, 3_010_000) for frame in frames.convert(chunk(timestamp))]
-
-    assert contiguous == [0, 960]
-    assert after_cut == [3 * 48000]
-
-
-def test_pts_keep_increasing_when_rtp_timestamps_start() -> None:
-    """A frame without an RTP timestamp doesn't make the later ones negative."""
-    timestamps = rtcrtpreceiver._VideoFrames()
-
-    pts = [timestamps.map(90_000_000, rtp=False), timestamps.map(5000), timestamps.map(8000)]
-
-    assert pts == [0, 1, 3001]
-
-
 def test_track_added_before_a_loop_runs() -> None:
     """A track can be added before the loop runs, and it's sent once connected."""
-    caller = RTCPeerConnection(CONFIGURATION)
+    caller = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
     sender = caller.addTrack(VideoStreamTrack())
 
     async def run() -> None:
-        callee = RTCPeerConnection(CONFIGURATION)
+        callee = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
         tracks = received_tracks(callee)
         try:
             await negotiate(caller, callee)
             _ = await recv_video(await next_track(tracks))
-            assert sender._pump is not None
+            assert sender._own_pump is not None
         finally:
             await close(caller, callee)
 
@@ -878,18 +817,17 @@ def test_a_flipped_frame_is_sent_bottom_up(format: str) -> None:
     source.link_to(flip)
     flip.link_to(sink)
     graph.configure()
-    # rows get lighter downwards
-    frame = av.VideoFrame(16, 16, 'gray')
-    [plane] = frame.planes
+    lighter_downwards = av.VideoFrame(16, 16, 'gray')
+    [plane] = lighter_downwards.planes
     plane.update(bytes(16 * row for row in range(16) for _ in range(plane.line_size)))
-    frame = frame.reformat(format=format)
+    frame = lighter_downwards.reformat(format=format)
     frame.pts, frame.time_base = 0, fractions.Fraction(1, 90000)
     source.push(frame)
     flipped = sink.pull()
     assert isinstance(flipped, av.VideoFrame)
     assert any(plane.line_size < 0 for plane in flipped.planes)
 
-    with rtcrtpsender._native_video_frame(flipped) as native:
+    with _sent_media._native_video_frame(flipped) as native:
         luma = bytes(asyncio.run(_i420(native)))[: 16 * 16 : 16]
 
     assert list(luma) == sorted(luma, reverse=True)

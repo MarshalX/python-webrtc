@@ -25,75 +25,89 @@ namespace python_webrtc {
 
   namespace {
 
-    // libwebrtc times frames with its monotonic clock, Python with the Unix epoch (like the RTP sources)
     constexpr double kUsPerMs = 1000;
 
-    double EpochMs(webrtc::Timestamp time) {
-      return (static_cast<double>(time.us()) / kUsPerMs) +
+    double UnixMsOfMonotonic(webrtc::Timestamp monotonic) {
+      return (static_cast<double>(monotonic.us()) / kUsPerMs) +
              static_cast<double>(webrtc::TimeUTCMillis() - webrtc::TimeMillis());
     }
 
     using Value = std::variant<bool, int64_t, double, std::string, std::vector<int64_t>>;
-    using Metadata = std::vector<std::pair<const char *, Value>>;
+
+    struct Metadata {
+      std::vector<std::pair<const char *, Value>> entries;
+
+      void Set(const char *name, Value value) { entries.emplace_back(name, std::move(value)); }
+    };
 
     std::vector<int64_t> Integers(auto &&values) {
       return {values.begin(), values.end()};
     }
 
+    void SetVideoMetadata(Metadata &metadata, const webrtc::TransformableVideoFrameInterface &video) {
+      const auto videoMetadata = video.Metadata();
+      metadata.Set("contributingSources", Integers(videoMetadata.GetCsrcs()));
+      if (auto frameId = videoMetadata.GetFrameId()) {
+        metadata.Set("frameId", *frameId);
+      }
+      if (auto dependencies = videoMetadata.GetDependencies()) {
+        metadata.Set("dependencies", Integers(*dependencies));
+      }
+      metadata.Set("width", static_cast<int64_t>(videoMetadata.GetWidth()));
+      metadata.Set("height", static_cast<int64_t>(videoMetadata.GetHeight()));
+      metadata.Set("spatialIndex", static_cast<int64_t>(videoMetadata.GetSpatialIndex()));
+      metadata.Set("temporalIndex", static_cast<int64_t>(videoMetadata.GetTemporalIndex()));
+      if (auto timestamp = video.GetPresentationTimestamp()) {
+        metadata.Set("timestamp", timestamp->us());
+      }
+      metadata.Set("keyFrame", video.IsKeyFrame());
+      if (auto rid = video.Rid()) {
+        metadata.Set("rid", *rid);
+      }
+    }
+
+    double LinearAudioLevel(uint8_t minusDbov) {
+      constexpr double base = 10;
+      constexpr double dbPerDecade = 20;
+      constexpr uint8_t silence = 127;
+      return minusDbov >= silence ? 0.0 : std::pow(base, -static_cast<double>(minusDbov) / dbPerDecade);
+    }
+
+    void SetAudioMetadata(Metadata &metadata, const webrtc::TransformableAudioFrameInterface &audio) {
+      metadata.Set("contributingSources", Integers(audio.GetContributingSources()));
+      if (auto sequenceNumber = audio.SequenceNumber()) {
+        metadata.Set("sequenceNumber", static_cast<int64_t>(*sequenceNumber));
+      }
+      if (auto level = audio.AudioLevel()) {
+        metadata.Set("audioLevel", LinearAudioLevel(*level));
+      }
+    }
+
     Metadata MetadataOf(const webrtc::TransformableFrameInterface &frame) {
       Metadata metadata;
-      auto set = [&](const char *name, Value value) { metadata.emplace_back(name, std::move(value)); };
-      set("synchronizationSource", static_cast<int64_t>(frame.GetSsrc()));
-      set("payloadType", static_cast<int64_t>(frame.GetPayloadType()));
-      set("rtpTimestamp", static_cast<int64_t>(
-                              std::visit([](auto timestamp) { return timestamp.value; }, frame.GetRtpTimestampInfo())));
+      metadata.Set("synchronizationSource", static_cast<int64_t>(frame.GetSsrc()));
+      metadata.Set("payloadType", static_cast<int64_t>(frame.GetPayloadType()));
+      metadata.Set("rtpTimestamp", static_cast<int64_t>(std::visit([](auto timestamp) { return timestamp.value; },
+                                                                   frame.GetRtpTimestampInfo())));
       if (auto time = frame.ReceiveTime()) {
-        set("receiveTime", EpochMs(*time));
+        metadata.Set("receiveTime", UnixMsOfMonotonic(*time));
       }
       if (auto time = frame.CaptureTime()) {
-        // a received frame has the capture time of the remote clock, since the NTP epoch (1900)
+        // libwebrtc: a received frame has the capture time of the remote clock, since the NTP epoch (1900)
         const bool received = frame.GetDirection() == webrtc::TransformableFrameInterface::Direction::kReceiver;
         const auto ntpEpochMs = static_cast<double>(webrtc::kNtpJan1970Millisecs);
-        const double remoteMs = (static_cast<double>(time->us()) / kUsPerMs) - ntpEpochMs;
-        set("captureTime", received ? remoteMs : EpochMs(*time));
+        const double remoteUnixMs = (static_cast<double>(time->us()) / kUsPerMs) - ntpEpochMs;
+        metadata.Set("captureTime", received ? remoteUnixMs : UnixMsOfMonotonic(*time));
       }
       if (auto offset = frame.SenderCaptureTimeOffset()) {
-        set("senderCaptureTimeOffset", offset->ms<double>());
+        metadata.Set("senderCaptureTimeOffset", offset->ms<double>());
       }
-      set("mimeType", frame.GetMimeType());
+      metadata.Set("mimeType", frame.GetMimeType());
 
       if (const auto *video = dynamic_cast<const webrtc::TransformableVideoFrameInterface *>(&frame)) {
-        const auto videoMetadata = video->Metadata();
-        set("contributingSources", Integers(videoMetadata.GetCsrcs()));
-        if (auto frameId = videoMetadata.GetFrameId()) {
-          set("frameId", *frameId);
-        }
-        if (auto dependencies = videoMetadata.GetDependencies()) {
-          set("dependencies", Integers(*dependencies));
-        }
-        set("width", static_cast<int64_t>(videoMetadata.GetWidth()));
-        set("height", static_cast<int64_t>(videoMetadata.GetHeight()));
-        set("spatialIndex", static_cast<int64_t>(videoMetadata.GetSpatialIndex()));
-        set("temporalIndex", static_cast<int64_t>(videoMetadata.GetTemporalIndex()));
-        if (auto timestamp = frame.GetPresentationTimestamp()) {
-          set("timestamp", timestamp->us());
-        }
-        set("keyFrame", video->IsKeyFrame());
-        if (auto rid = video->Rid()) {
-          set("rid", *rid);
-        }
+        SetVideoMetadata(metadata, *video);
       } else if (const auto *audio = dynamic_cast<const webrtc::TransformableAudioFrameInterface *>(&frame)) {
-        set("contributingSources", Integers(audio->GetContributingSources()));
-        if (auto sequenceNumber = audio->SequenceNumber()) {
-          set("sequenceNumber", static_cast<int64_t>(*sequenceNumber));
-        }
-        if (auto level = audio->AudioLevel()) {
-          // -dBov, as the linear level of the RTP sources, 127 being silence
-          constexpr double base = 10;
-          constexpr double dbPerDecade = 20;
-          constexpr uint8_t silent = 127;
-          set("audioLevel", *level >= silent ? 0.0 : std::pow(base, -static_cast<double>(*level) / dbPerDecade));
-        }
+        SetAudioMetadata(metadata, *audio);
       }
       return metadata;
     }
@@ -113,7 +127,7 @@ namespace python_webrtc {
   }
 
   pybind11::bytearray EncodedFrame::GetData() {
-    // copied once, under _mutex taken with the GIL held (GIL, then _mutex: its holders never wait for the GIL)
+    // race: the lock is taken with the GIL held, as its holders never wait for the GIL
     const std::scoped_lock lock(_mutex);
     return _frame ? ByteArray(_frame->GetData()) : pybind11::bytearray();
   }
@@ -127,7 +141,7 @@ namespace python_webrtc {
       }
     }
     pybind11::dict dict;
-    for (const auto &[name, value] : metadata) {
+    for (const auto &[name, value] : metadata.entries) {
       dict[name] = pybind11::cast(value);
     }
     return dict;

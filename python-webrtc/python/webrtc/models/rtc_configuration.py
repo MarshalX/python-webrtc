@@ -15,12 +15,11 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
-import webrtc
 import wrtc
 from webrtc.enums import RTCBundlePolicy, RTCIceTransportPolicy, RTCRtcpMuxPolicy, RTCRtpHeaderEncryptionPolicy
 from webrtc.exceptions import InvalidAccessError, InvalidSyntaxError
-from webrtc.models.dictionary import Dictionary
 from webrtc.models.rtc_certificate import RTCCertificate
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
@@ -33,29 +32,30 @@ if TYPE_CHECKING:
         RTCRtpHeaderEncryptionPolicyValue,
     )
 
-# the longest TURN username, as browsers limit it
-_MAX_USERNAME_LENGTH = 509
+_MAX_TURN_USERNAME_LENGTH = 509
 _MAX_PORT = 65535
 _MAX_CANDIDATE_POOL_SIZE = 255
 
-# RFC 7064 and RFC 7065: scheme ":" host [ ":" port ] [ "?transport=" transport ], with udp and tcp transports only
-_URL = re.compile(
-    r'(?P<scheme>[^:]*):(?P<host>\[[^\]]*\]|[^:?]*)(?::(?P<port>[0-9]*))?(?:\?transport=(?P<transport>[^&]*))?'
+# spec: RFC 7064, section 3.1, and RFC 7065, section 3.1
+_STUN_OR_TURN_URL = re.compile(
+    r"""
+    (?P<scheme>stuns?|turns?)
+    :(?P<host>\[[^\]]*\]|[^:?]*)
+    (?::(?P<port>[0-9]*))?
+    (?:\?transport=(?P<transport>[^&]*))?
+    """,
+    re.VERBOSE,
 )
-# RFC 3986 reg-name, without percent-encoding
-_REG_NAME = re.compile(r"[A-Za-z0-9\-._~!$&'()*+,;=]+")
+# spec: reg-name of RFC 3986, section 3.2.2, without percent-encoding
+_REGISTERED_NAME = re.compile(r"[A-Za-z0-9\-._~!$&'()*+,;=]+")
+_TURN_SCHEMES = frozenset({'turn', 'turns'})
 
 
-def _check_url(url: str) -> str:
-    """Returns the scheme of a STUN or TURN server URL.
-
-    Raises:
-        webrtc.InvalidSyntaxError: If the URL doesn't match RFC 7064 or RFC 7065.
-    """
-    match = _URL.fullmatch(url)
-    if match is None or match['scheme'] not in {'stun', 'stuns', 'turn', 'turns'}:
+def _scheme_of_valid_url(url: str) -> str:
+    match = _STUN_OR_TURN_URL.fullmatch(url)
+    if match is None:
         msg = f'{url!r} is not a valid STUN or TURN URL'
-        raise webrtc.InvalidSyntaxError(msg)
+        raise InvalidSyntaxError(msg)
 
     scheme: str = match['scheme']
     host: str = match['host']
@@ -65,24 +65,24 @@ def _check_url(url: str) -> str:
 
     if port is not None and (port == '' or int(port) > _MAX_PORT):
         msg = f'{url!r} has an invalid port'
-        raise webrtc.InvalidSyntaxError(msg)
-    if transport is not None and (scheme.startswith('stun') or transport not in {'udp', 'tcp'}):
+        raise InvalidSyntaxError(msg)
+    if transport is not None and (scheme not in _TURN_SCHEMES or transport not in {'udp', 'tcp'}):
         msg = f'{url!r} has an invalid transport'
-        raise webrtc.InvalidSyntaxError(msg)
+        raise InvalidSyntaxError(msg)
     return scheme
 
 
 def _check_host(url: str, host: str) -> None:
-    """Checks the host of a STUN or TURN URL: a bracketed IPv6 address or a registered name."""
-    if host.startswith('['):
+    is_ipv6 = host.startswith('[')
+    if is_ipv6:
         try:
             _ = ipaddress.IPv6Address(host[1:-1])
         except ValueError:
             msg = f'{url!r} has an invalid IPv6 address'
-            raise webrtc.InvalidSyntaxError(msg) from None
-    elif _REG_NAME.fullmatch(host) is None:
+            raise InvalidSyntaxError(msg) from None
+    elif _REGISTERED_NAME.fullmatch(host) is None:
         msg = f'{url!r} has an invalid host'
-        raise webrtc.InvalidSyntaxError(msg)
+        raise InvalidSyntaxError(msg)
 
 
 @dataclass
@@ -106,7 +106,6 @@ class RTCIceServer(Dictionary):
 
     @classmethod
     def _to_native_list(cls, servers: Iterable[RTCIceServer]) -> list[wrtc.IceServerInit]:
-        """The native servers of a list of servers."""
         return [server._to_native() for server in servers]
 
     def _to_native(self) -> wrtc.IceServerInit:
@@ -115,21 +114,23 @@ class RTCIceServer(Dictionary):
             msg = 'urls of an ICE server must not be empty'
             raise InvalidSyntaxError(msg)
 
-        # every URL is parsed before the credentials are checked
-        schemes = [_check_url(url) for url in urls]
-        if any(scheme in {'turn', 'turns'} for scheme in schemes):
-            if self.username is None or self.credential is None or self.credential == '':
-                msg = 'a TURN server needs a username and a credential'
-                raise InvalidAccessError(msg)
-            if len(self.username) > _MAX_USERNAME_LENGTH:
-                msg = f'the username of a TURN server is longer than {_MAX_USERNAME_LENGTH}'
-                raise InvalidAccessError(msg)
+        schemes = {_scheme_of_valid_url(url) for url in urls}
+        if not schemes.isdisjoint(_TURN_SCHEMES):
+            self._check_turn_credentials()
 
         native = wrtc.IceServerInit()
         native.urls = urls
         native.username = self.username
         native.credential = self.credential
         return native
+
+    def _check_turn_credentials(self) -> None:
+        if self.username is None or self.credential is None or self.credential == '':
+            msg = 'a TURN server needs a username and a credential'
+            raise InvalidAccessError(msg)
+        if len(self.username) > _MAX_TURN_USERNAME_LENGTH:
+            msg = f'the username of a TURN server is longer than {_MAX_TURN_USERNAME_LENGTH}'
+            raise InvalidAccessError(msg)
 
 
 @dataclass
@@ -145,7 +146,7 @@ class RTCIceGatherOptions(Dictionary):
     gather_policy: RTCIceTransportPolicy | RTCIceTransportPolicyValue = RTCIceTransportPolicy.all
     ice_servers: list[RTCIceServer] | None = None
 
-    _dictionaries: ClassVar = {'ice_servers': RTCIceServer}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'ice_servers': RTCIceServer}
 
     #: Alias for :attr:`gather_policy`
     gatherPolicy: ClassVar[Alias[RTCIceTransportPolicy | RTCIceTransportPolicyValue]] = alias('gather_policy')
@@ -201,18 +202,9 @@ class RTCConfiguration(Dictionary):
         RTCRtpHeaderEncryptionPolicy.negotiate
     )
 
-    _dictionaries: ClassVar = {'ice_servers': RTCIceServer}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'ice_servers': RTCIceServer}
 
     def _to_native(self) -> wrtc.ConfigurationInit:
-        """Validates the configuration and creates the native one.
-
-        Returns:
-            :obj:`wrtc.ConfigurationInit`: The native configuration.
-
-        Raises:
-            ValueError: If ``ice_candidate_pool_size`` or ``port_range`` is out of range.
-            webrtc.InvalidAccessError: If a certificate has expired.
-        """
         native = wrtc.ConfigurationInit()
         native.iceServers = RTCIceServer._to_native_list(self.ice_servers)
         native.iceTransportPolicy = self.ice_transport_policy
@@ -220,21 +212,21 @@ class RTCConfiguration(Dictionary):
         native.rtcpMuxPolicy = self.rtcp_mux_policy
         if self.rtcp_mux_policy == RTCRtcpMuxPolicy.negotiate:
             warnings.warn("rtcp_mux_policy 'negotiate' is deprecated", DeprecationWarning, stacklevel=3)
+        native.alwaysNegotiateDataChannels = bool(self.always_negotiate_data_channels)
+        native.tcpListen = bool(self.tcp_listen)
+        native.rtpHeaderEncryptionPolicy = self.rtp_header_encryption_policy
 
         pool_size = self.ice_candidate_pool_size
         if not isinstance(pool_size, int) or not 0 <= pool_size <= _MAX_CANDIDATE_POOL_SIZE:
             msg = f'ice_candidate_pool_size must be from 0 to {_MAX_CANDIDATE_POOL_SIZE}, not {pool_size}'
             raise ValueError(msg)
         native.iceCandidatePoolSize = pool_size
-        native.alwaysNegotiateDataChannels = bool(self.always_negotiate_data_channels)
-        native.tcpListen = bool(self.tcp_listen)
-        native.rtpHeaderEncryptionPolicy = self.rtp_header_encryption_policy
 
         if self.certificates is not None:
             for certificate in self.certificates:
                 if certificate._expired():
                     msg = 'the certificate has expired'
-                    raise webrtc.InvalidAccessError(msg)
+                    raise InvalidAccessError(msg)
             native.certificates = [certificate._native_obj for certificate in self.certificates]
 
         if self.port_range is not None:

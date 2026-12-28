@@ -13,11 +13,11 @@ from __future__ import annotations
 import pytest
 
 import webrtc
-from tests.helpers import exchange_offer_answer
+from tests.helpers.negotiation import exchange_offer_answer
 
 
 @pytest.mark.asyncio
-async def test_1(pc: webrtc.RTCPeerConnection) -> None:
+async def test_a_transceiver_stopped_before_the_first_offer_is_not_in_it(pc: webrtc.RTCPeerConnection) -> None:
     """A transceiver added and stopped before the initial offer should not get an m-section in it."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.sendonly)
     audio = pc.add_transceiver(webrtc.MediaType.audio, init)
@@ -30,7 +30,7 @@ async def test_1(pc: webrtc.RTCPeerConnection) -> None:
     assert 'm=video' in offer.sdp, 'offer should contain a video m-section'
 
 
-def test_2(pc: webrtc.RTCPeerConnection) -> None:
+def test_a_never_negotiated_receiver_has_no_transport_before_or_after_stop(pc: webrtc.RTCPeerConnection) -> None:
     """A transceiver added and stopped should not crash when getting receiver's transport."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.sendonly)
     pc.add_transceiver(webrtc.MediaType.audio, init)
@@ -42,7 +42,9 @@ def test_2(pc: webrtc.RTCPeerConnection) -> None:
 
 
 @pytest.mark.asyncio
-async def test_3(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_transceiver_added_and_stopped_is_not_in_the_next_offer(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """During renegotiation, a transceiver added and stopped should not get an m-section in the offer."""
     audio = caller.add_transceiver(webrtc.MediaType.audio)
     await exchange_offer_answer(caller, callee)
@@ -71,19 +73,25 @@ async def _test_inactive_m_section(
 
 
 @pytest.mark.asyncio
-async def test_4(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_stopped_sendonly_transceiver_is_offered_inactive(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """A stopped sendonly transceiver should generate an inactive m-section in the offer."""
     await _test_inactive_m_section(caller, callee, webrtc.RTCRtpTransceiverDirection.sendonly)
 
 
 @pytest.mark.asyncio
-async def test_5(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_stopped_inactive_transceiver_is_offered_inactive(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """A stopped inactive transceiver should generate an inactive m-section in the offer."""
     await _test_inactive_m_section(caller, callee, webrtc.RTCRtpTransceiverDirection.inactive)
 
 
 @pytest.mark.asyncio
-async def test_6(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_local_description_can_be_set_after_a_local_stop(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """If a transceiver is stopped locally, setting a locally generated answer should still work."""
     transceiver = caller.add_transceiver(webrtc.MediaType.audio)
     await exchange_offer_answer(caller, callee)
@@ -94,7 +102,9 @@ async def test_6(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnect
 
 
 @pytest.mark.asyncio
-async def test_7(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_local_description_can_be_set_after_a_remote_stop(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """If a transceiver is stopped remotely, setting a locally generated answer should still work."""
     caller.add_transceiver(webrtc.MediaType.audio)
     await exchange_offer_answer(caller, callee)
@@ -105,7 +115,9 @@ async def test_7(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnect
 
 
 @pytest.mark.asyncio
-async def test_8(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_stopped_transceiver_disappears_after_a_negotiation(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """If a transceiver is stopped, transceivers, senders and receivers should disappear after offer/answer."""
     transceiver = caller.add_transceiver(webrtc.MediaType.audio)
     await exchange_offer_answer(caller, callee)
@@ -125,7 +137,9 @@ async def test_8(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnect
 
 
 @pytest.mark.asyncio
-async def test_9(caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection) -> None:
+async def test_a_stopped_transceiver_ends_up_stopped(
+    caller: webrtc.RTCPeerConnection, callee: webrtc.RTCPeerConnection
+) -> None:
     """If a transceiver is stopped, transceivers should end up in state stopped."""
     caller.add_transceiver(webrtc.MediaType.audio)
     await exchange_offer_answer(caller, callee)

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar, Union
 
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 
@@ -398,7 +398,25 @@ class MediaTrackConstraintSet(Dictionary):
             from other sounds.
     """
 
-    _dictionaries: ClassVar = {
+    width: ConstrainULong | None = None
+    height: ConstrainULong | None = None
+    aspect_ratio: ConstrainDouble | None = None
+    frame_rate: ConstrainDouble | None = None
+    resize_mode: ConstrainDOMString | None = None
+    device_id: ConstrainDOMString | None = None
+    group_id: ConstrainDOMString | None = None
+    sample_rate: ConstrainULong | None = None
+    sample_size: ConstrainULong | None = None
+    channel_count: ConstrainULong | None = None
+    echo_cancellation: ConstrainBooleanOrDOMString | None = None
+    auto_gain_control: ConstrainBoolean | None = None
+    noise_suppression: ConstrainBoolean | None = None
+    facing_mode: ConstrainDOMString | None = None
+    latency: ConstrainDouble | None = None
+    background_blur: ConstrainBoolean | None = None
+    voice_isolation: ConstrainBoolean | None = None
+
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
         'width': ConstrainULongRange,
         'height': ConstrainULongRange,
         'aspect_ratio': ConstrainDoubleRange,
@@ -417,24 +435,6 @@ class MediaTrackConstraintSet(Dictionary):
         'background_blur': ConstrainBooleanParameters,
         'voice_isolation': ConstrainBooleanParameters,
     }
-
-    width: ConstrainULong | None = None
-    height: ConstrainULong | None = None
-    aspect_ratio: ConstrainDouble | None = None
-    frame_rate: ConstrainDouble | None = None
-    resize_mode: ConstrainDOMString | None = None
-    device_id: ConstrainDOMString | None = None
-    group_id: ConstrainDOMString | None = None
-    sample_rate: ConstrainULong | None = None
-    sample_size: ConstrainULong | None = None
-    channel_count: ConstrainULong | None = None
-    echo_cancellation: ConstrainBooleanOrDOMString | None = None
-    auto_gain_control: ConstrainBoolean | None = None
-    noise_suppression: ConstrainBoolean | None = None
-    facing_mode: ConstrainDOMString | None = None
-    latency: ConstrainDouble | None = None
-    background_blur: ConstrainBoolean | None = None
-    voice_isolation: ConstrainBoolean | None = None
 
     #: Alias for :attr:`aspect_ratio`
     aspectRatio: ClassVar[Alias[ConstrainDouble | None]] = alias('aspect_ratio')
@@ -481,9 +481,12 @@ class MediaTrackConstraints(MediaTrackConstraintSet):
             doesn't fail the constraints.
     """
 
-    _dictionaries: ClassVar = {**MediaTrackConstraintSet._dictionaries, 'advanced': MediaTrackConstraintSet}
-
     advanced: list[MediaTrackConstraintSet] | None = None
+
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
+        **MediaTrackConstraintSet._nested_types,
+        'advanced': MediaTrackConstraintSet,
+    }
 
 
 @dataclass
@@ -502,4 +505,7 @@ class MediaStreamConstraints(Dictionary):
     video: bool | MediaTrackConstraints = False
     audio: bool | MediaTrackConstraints = False
 
-    _dictionaries: ClassVar = {'video': MediaTrackConstraints, 'audio': MediaTrackConstraints}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {
+        'video': MediaTrackConstraints,
+        'audio': MediaTrackConstraints,
+    }

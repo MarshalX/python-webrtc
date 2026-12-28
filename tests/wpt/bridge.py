@@ -38,14 +38,11 @@ _T = TypeVar('_T')
 Result = dict[str, object]
 Buffer = Union[bytes, bytearray, memoryview]
 
-# The loop of the test, set by the runner: code called from JS may not see it as the running loop
-LOOP: asyncio.AbstractEventLoop | None = None
+LOOP_OF_THE_TEST: asyncio.AbstractEventLoop | None = None
 
-# what the shim turns into JS errors of their type, anything else reaches JS as a plain Error
-BRIDGED_ERRORS = (TypeError, ValueError, OverflowError, webrtc.PythonWebRTCExceptionBase)
+ERRORS_THE_SHIM_KEEPS_THE_TYPE_OF = (TypeError, ValueError, OverflowError, webrtc.PythonWebRTCExceptionBase)
 
-# Python objects without a native object, exposed to JS as interfaces
-_PLAIN_INTERFACES = (
+_INTERFACES_WITHOUT_A_NATIVE_OBJECT = (
     webrtc.RTCIceCandidate,
     webrtc.VideoFrame,
     webrtc.AudioData,
@@ -63,13 +60,12 @@ _PLAIN_INTERFACES = (
 )
 
 
-# WebIDL names that aren't the camelCase of the snake_case ones
-_IDL_NAMES = {'key_id': 'keyID'}
+_IDL_NAMES_THAT_ARE_NOT_CAMEL_CASE = {'key_id': 'keyID'}
 
 
 def _camel_case(name: str) -> str:
-    if name in _IDL_NAMES:
-        return _IDL_NAMES[name]
+    if name in _IDL_NAMES_THAT_ARE_NOT_CAMEL_CASE:
+        return _IDL_NAMES_THAT_ARE_NOT_CAMEL_CASE[name]
     first, *rest = name.split('_')
     return first + ''.join(part.title() for part in rest)
 
@@ -80,13 +76,12 @@ def _event_to_js(event: webrtc.Event) -> dict[str, object]:
 
 
 def _dictionary_to_js(value: DataclassInstance) -> dict[str, object]:
-    # a dictionary in WebIDL, where missing members are left out
     members = ((field.name, getattr(value, field.name)) for field in dataclasses.fields(value))
-    return {_camel_case(name): to_js(member) for name, member in members if member is not None}
+    present = ((name, member) for name, member in members if member is not None)
+    return {_camel_case(name): to_js(member) for name, member in present}
 
 
 def _enum_to_js(value: enum.Enum) -> object:
-    # the values of the enums are the WebIDL ones
     return value.value
 
 
@@ -99,13 +94,12 @@ def _blob_to_js(value: webrtc.Blob) -> object:
 
 
 def _description_to_js(value: webrtc.RTCSessionDescriptionInit) -> object:
-    # a dictionary in WebIDL, but a WebRTCObject (it holds a native one) here, not a dataclass
     return value.to_json()
 
 
 def _wrapper_to_js(value: webrtc.WebRTCObject[object]) -> object:
-    # Wrappers are created per access, but they hash as the native object they share, which identifies it
-    return {'__type': type(value).__name__, '__id': hash(value), '__obj': value}
+    id_of_the_native_object = hash(value)
+    return {'__type': type(value).__name__, '__id': id_of_the_native_object, '__obj': value}
 
 
 def _plain_to_js(value: object) -> object:
@@ -118,9 +112,9 @@ def _error_to_js(value: BaseException) -> object:
 
 def _one_stats_to_js(stats: webrtc.RTCStats) -> object:
     members = _dictionary_to_js(stats)
-    # address is nullable: null when the address isn't exposed
     if isinstance(stats, webrtc.RTCIceCandidateStats):
-        members['address'] = stats.address
+        address_or_null = stats.address
+        members['address'] = address_or_null
     return members
 
 
@@ -129,8 +123,8 @@ def _stats_to_js(value: webrtc.RTCStatsReport) -> object:
 
 
 def _bytes_to_js(value: bytes) -> object:
-    # PythonMonkey shares a bytearray as a Uint8Array, the shim copies it
-    return {'__bytes': bytearray(value)}
+    shared_as_an_uint8_array = bytearray(value)
+    return {'__bytes': shared_as_an_uint8_array}
 
 
 def _dict_to_js(value: dict[object, object]) -> object:
@@ -141,14 +135,13 @@ def _sequence_to_js(value: list[object] | tuple[object, ...]) -> object:
     return [to_js(item) for item in value]
 
 
-# in order: the first type that matches converts the value
-_CONVERTERS: list[tuple[type | tuple[type, ...], Callable[..., object]]] = [
+_CONVERTERS_BY_FIRST_MATCH: list[tuple[type | tuple[type, ...], Callable[..., object]]] = [
     (enum.Enum, _enum_to_js),
     (webrtc.DOMRectReadOnly, _rect_to_js),
     (webrtc.Blob, _blob_to_js),
     (webrtc.RTCSessionDescriptionInit, _description_to_js),
     (webrtc.WebRTCObject, _wrapper_to_js),
-    (_PLAIN_INTERFACES, _plain_to_js),
+    (_INTERFACES_WITHOUT_A_NATIVE_OBJECT, _plain_to_js),
     (BaseException, _error_to_js),
     (webrtc.RTCStatsReport, _stats_to_js),
     (bytes, _bytes_to_js),
@@ -160,7 +153,7 @@ _CONVERTERS: list[tuple[type | tuple[type, ...], Callable[..., object]]] = [
 
 def to_js(value: object) -> object:
     """A Python value as the shim reads it."""
-    for types, convert in _CONVERTERS:
+    for types, convert in _CONVERTERS_BY_FIRST_MATCH:
         if isinstance(value, types):
             return convert(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -169,15 +162,14 @@ def to_js(value: object) -> object:
 
 
 def _to_enum(value: dict[str, object]) -> object:
-    # named after its webrtc counterpart, whose values are the WebIDL ones
     enum_cls = getattr(webrtc.enums, str(value['__enum']))
     try:
         return enum_cls(value['value'])
     except ValueError:
-        if bool(value.get('strict', True)):
+        is_enum_in_webidl = bool(value.get('strict', True))
+        if is_enum_in_webidl:
             msg = f"'{value['value']}' is not a valid value for enumeration {value['__enum']}"
             raise TypeError(msg) from None
-        # A DOMString in WebIDL rather than an enum, so it's up to the library to reject it
         return value['value']
 
 
@@ -185,7 +177,6 @@ def _object_from_js(value: list[object] | memoryview | dict[str, object]) -> obj
     if isinstance(value, list):
         return [from_js(item) for item in value]
     if isinstance(value, memoryview):
-        # an ArrayBuffer or a view of one
         return bytes(value)
     return _dict_from_js(value)
 
@@ -194,10 +185,8 @@ def _dict_from_js(value: dict[str, object]) -> object:
     if '__enum' in value:
         return _to_enum(value)
     if '__model' in value:
-        # a WebIDL dictionary the library has a keyword model for
         return getattr(webrtc, str(value['__model']))(**from_js(value['kwargs']))
     if '__json' in value:
-        # a WebIDL dictionary as JS has it, which the library converts with its from_json
         return getattr(webrtc, str(value['__json'])).from_json(from_js(value['value']))
     return {key: from_js(item) for key, item in value.items()}
 
@@ -214,7 +203,6 @@ def from_js(value: object) -> object:
 
 
 def _error_kind(exc: BaseException) -> str:
-    """The most specific class of an exception that the shim knows."""
     known = (cls.__name__ for cls in type(exc).__mro__ if cls.__module__ in {'webrtc.exceptions', 'wrtc', 'builtins'})
     return next(known, 'Error')
 
@@ -238,31 +226,30 @@ def _error(exc: BaseException) -> Result:
 def _guard(func: Callable[[], object]) -> Result:
     try:
         return {'ok': to_js(func())}
-    except BRIDGED_ERRORS as e:
+    except ERRORS_THE_SHIM_KEEPS_THE_TYPE_OF as e:
         return _error(e)
 
 
 async def _guard_async(awaitable: Callable[[], Awaitable[object]]) -> Result:
     try:
         return {'ok': to_js(await awaitable())}
-    except BRIDGED_ERRORS as e:
+    except ERRORS_THE_SHIM_KEEPS_THE_TYPE_OF as e:
         return _error(e)
     except asyncio.CancelledError:
         if sys.version_info >= (3, 11):
             task = asyncio.current_task()
-            if task is not None and not task.cancelling():
-                # an operation its connection's close aborted: a promise that never settles
-                never: asyncio.Future[Result] = asyncio.get_running_loop().create_future()
-                return await never
+            aborted_by_a_close = task is not None and not task.cancelling()
+            if aborted_by_a_close:
+                never_settled: asyncio.Future[Result] = asyncio.get_running_loop().create_future()
+                return await never_settled
         raise
 
 
 def _start(coroutine: Coroutine[object, object, Result]) -> asyncio.Future[Result]:
-    # Started eagerly so the synchronous steps of the method run when it's called, not on the next iteration of
-    # the loop. Before Python 3.12 they run one iteration later, so results that depend on event order may differ.
+    # cpython: before 3.12 no task starts eagerly, so the synchronous steps of a method run an iteration late
     if sys.version_info >= (3, 12):
-        return asyncio.Task(coroutine, loop=LOOP, eager_start=True)
-    return asyncio.ensure_future(coroutine, loop=LOOP)
+        return asyncio.Task(coroutine, loop=LOOP_OF_THE_TEST, eager_start=True)
+    return asyncio.ensure_future(coroutine, loop=LOOP_OF_THE_TEST)
 
 
 def get_attr(obj: object, name: str) -> Result:
@@ -274,7 +261,6 @@ def set_attr(obj: object, name: str, value: object) -> Result:
 
 
 def _from_js_as(kind: type[_T], value: object) -> _T:
-    """A value from the shim that converts to a type, like a dictionary the library has a model of."""
     result = from_js(value)
     if not isinstance(result, kind):
         msg = f'expected {kind.__name__} from JS, got {type(result).__name__}'
@@ -283,7 +269,6 @@ def _from_js_as(kind: type[_T], value: object) -> _T:
 
 
 def _call(obj: object, name: str, arguments: dict[str, object]) -> object:
-    """Calls a method with {'args': [...], 'kwargs': {...}} from JS."""
     args = arguments['args']
     kwargs = arguments.get('kwargs')
     if not isinstance(args, list):
@@ -318,7 +303,7 @@ def await_attr(obj: object, name: str) -> asyncio.Future[Result]:
     async def attr() -> object:
         return await getattr(obj, name)
 
-    return asyncio.ensure_future(_guard_async(attr), loop=LOOP)
+    return asyncio.ensure_future(_guard_async(attr), loop=LOOP_OF_THE_TEST)
 
 
 def video_frame_copy_to(frame: webrtc.VideoFrame, destination: Buffer, options: object) -> asyncio.Future[Result]:
@@ -387,8 +372,7 @@ def subscribe(obj: webrtc.EventTarget[Never], name: str, callback: Callable[[obj
         callback(to_js(event))
 
     def add_listener() -> None:
-        # nothing to return to JS: on() returns the handler
-        _ = cast('NamedEvents', obj).on(name, deliver)
+        _handler = cast('NamedEvents', obj).on(name, deliver)
 
     return _guard(add_listener)
 
@@ -403,9 +387,8 @@ def get_buffer(obj: object, name: str) -> Result:
 
     def get() -> list[object]:
         value = getattr(obj, name)
-        # the data of an encoded frame written to its transformer, an ArrayBuffer transferred in a browser
-        detached = bool(getattr(obj, '_detached', False))
-        return [id(value), value, detached]
+        transferred_by_writing_its_frame = bool(getattr(obj, '_detached', False))
+        return [id(value), value, transferred_by_writing_its_frame]
 
     return _guard(get)
 

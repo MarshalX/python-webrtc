@@ -21,7 +21,7 @@ import pytest
 from fastapi.routing import APIRoute
 
 import webrtc.pipecat
-from tests.isolation import isolated
+from tests.helpers.isolation import isolated
 from webrtc.pipecat import install_alias
 
 TRANSPORT = 'pipecat.transports.smallwebrtc'
@@ -119,8 +119,8 @@ def test_the_runners_routes_take_ours() -> None:
     app = fastapi.FastAPI()
     args = argparse.Namespace(downloads_folder=None, ice_servers=[], esp32=False, host='localhost')
 
-    # the routes are gated on a package the alias makes unneeded, which may be missing
-    with mock.patch.object(run, '_transport_routes_enabled', return_value=True):
+    without_the_package_the_alias_replaces = mock.patch.object(run, '_transport_routes_enabled', return_value=True)
+    with without_the_package_the_alias_replaces:
         run._setup_webrtc_routes(app, args, {})
 
     routes = {(route.path, method) for route in app.routes if isinstance(route, APIRoute) for method in route.methods}

@@ -11,20 +11,22 @@
 
 #include <rtc_base/time_utils.h>
 
+#include "../utils/libwebrtc_thread.h"
 #include "frame_adaptation.h"
 
 namespace python_webrtc {
 
-  RelayedVideoTrack::RelayedVideoTrack(webrtc::scoped_refptr<webrtc::VideoTrackInterface> track)
-      : _track(std::move(track)) {}
+  RelayedVideoTrack::RelayedVideoTrack(webrtc::scoped_refptr<webrtc::VideoTrackInterface> track,
+                                       webrtc::Thread *workerThread)
+      : _track(std::move(track)), _workerThread(workerThread) {}
 
   RelayedVideoTrack::~RelayedVideoTrack() {
-    RTC_DCHECK(_sinks.empty());
+    AssertInSanitizerBuilds(_sinks.empty(), "a relayed track is destroyed with sinks attached");
   }
 
   void RelayedVideoTrack::AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame> *sink,
                                           const webrtc::VideoSinkWants &wants) {
-    RTC_DCHECK_RUN_ON(&_worker);
+    AssertRunsOn(_workerThread);
     auto &restamper = _sinks[sink];
     if (!restamper) {
       restamper = std::make_unique<Restamper>(sink);
@@ -37,7 +39,7 @@ namespace python_webrtc {
   }
 
   void RelayedVideoTrack::RemoveSink(webrtc::VideoSinkInterface<webrtc::VideoFrame> *sink) {
-    RTC_DCHECK_RUN_ON(&_worker);
+    AssertRunsOn(_workerThread);
     auto node = _sinks.extract(sink);
     if (!node.empty()) {
       _track->RemoveSink(node.mapped().get());

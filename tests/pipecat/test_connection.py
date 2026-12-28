@@ -18,12 +18,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 import webrtc
-from tests.helpers import QUIET_PERIOD, mistyped, wait_until, write_video, writing
+from tests.helpers.media import write_video, writing
+from tests.helpers.timing import seconds
+from tests.helpers.typed import mistyped
+from tests.helpers.waiting import QUIET_PERIOD, wait_until
 from tests.pipecat._client import SENDRECV, BrowserClient, add_candidates, connect_client
 from tests.pipecat._stun import MAPPED_ADDRESS, stun_server
-from tests.timing import seconds
 from webrtc.pipecat import connection as connection_module
-from webrtc.pipecat.connection import IceServer, SmallWebRTCConnection, _covers  # ruff: ignore[import-private-name]
+from webrtc.pipecat.connection import IceServer, SmallWebRTCConnection
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -116,9 +118,10 @@ async def test_has_no_answer_before_an_offer() -> None:
 
 @pytest.mark.asyncio
 async def test_answers_once_a_stun_server_maps_it() -> None:
-    # the silent one keeps gathering from completing, whatever the interfaces
-    async with stun_server() as server, stun_server(silent=True) as silent:
-        connection = SmallWebRTCConnection([server.url, silent.url], ice_gathering_timeout_secs=seconds(10))
+    async with stun_server() as server, stun_server(silent=True) as keeps_gathering_going:
+        connection = SmallWebRTCConnection(
+            [server.url, keeps_gathering_going.url], ice_gathering_timeout_secs=seconds(10)
+        )
         client = BrowserClient()
         async with closing(connection, client):
             elapsed = await answer_offer(connection, client)
@@ -141,68 +144,8 @@ async def test_answers_after_the_cap_when_a_stun_server_is_silent() -> None:
             types = candidate_types(answer_sdp(connection))
             assert 'host' in types
             assert 'srflx' not in types
-            assert server.requests > 0
+            assert server.received_requests > 0
             assert elapsed >= SHORT_GATHERING
-
-
-#: candidate attributes, without the ``candidate:`` foundation
-PRIVATE_HOST = '1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0'
-PUBLIC_HOST = '2 1 udp 2122260223 8.8.8.8 50001 typ host generation 0'
-PUBLIC_IPV6_HOST = '3 1 udp 2122265343 2606:4700::1111 50002 typ host generation 0'
-PUBLIC_TCP_HOST = '4 1 tcp 1518280447 8.8.8.8 9 typ host tcptype passive generation 0'
-MDNS_HOST = '5 1 udp 2122260223 2d4bd8a3-84b4-4b9a-a1e8-2ac5c5a8a6e1.local 50003 typ host generation 0'
-SRFLX = '6 1 udp 1686052607 8.8.4.4 50000 typ srflx raddr 192.168.1.20 rport 50000 generation 0'
-#: the engine's TCP host candidates come after the UDP host ones of every interface
-TCP_HOST = '7 1 tcp 1518280447 192.168.1.20 9 typ host tcptype passive generation 0'
-IPV6_TCP_HOST = '8 1 tcp 1518285567 2606:4700::1111 9 typ host tcptype passive generation 0'
-
-
-def sdp_with(*candidates: str) -> str:
-    lines = ['v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0', *(f'a=candidate:{c}' for c in candidates)]
-    return '\r\n'.join(lines) + '\r\n'
-
-
-@pytest.mark.parametrize(
-    'candidates',
-    [[PRIVATE_HOST, TCP_HOST], [PUBLIC_TCP_HOST], [PUBLIC_IPV6_HOST, IPV6_TCP_HOST]],
-    ids=['UDP and TCP', 'TCP only', 'IPv6 only'],
-)
-def test_host_candidates_are_all_there_once_tcp_ones_come(candidates: list[str]) -> None:
-    assert _covers(sdp_with(*candidates), {'host'})
-
-
-@pytest.mark.parametrize(
-    'candidates', [[PRIVATE_HOST], [PRIVATE_HOST, PUBLIC_HOST], [PUBLIC_IPV6_HOST]], ids=['one', 'two', 'IPv6 only']
-)
-def test_udp_host_candidates_may_miss_an_interface(candidates: list[str]) -> None:
-    assert not _covers(sdp_with(*candidates), {'host'})
-
-
-@pytest.mark.parametrize(
-    'candidates',
-    [[PRIVATE_HOST, TCP_HOST, SRFLX], [PUBLIC_HOST, TCP_HOST]],
-    ids=['private host and srflx', 'public host'],
-)
-def test_a_public_ipv4_host_stands_for_a_stun_candidate(candidates: list[str]) -> None:
-    assert _covers(sdp_with(*candidates), {'host', 'srflx'})
-
-
-@pytest.mark.parametrize(
-    'candidates',
-    [
-        [PRIVATE_HOST, TCP_HOST],
-        [PRIVATE_HOST, PUBLIC_IPV6_HOST, IPV6_TCP_HOST],
-        [PUBLIC_TCP_HOST],
-        [MDNS_HOST, TCP_HOST],
-    ],
-    ids=['private host', 'public IPv6 host', 'public TCP host', 'mDNS host'],
-)
-def test_other_hosts_stand_for_no_stun_candidate(candidates: list[str]) -> None:
-    assert not _covers(sdp_with(*candidates), {'host', 'srflx'})
-
-
-def test_a_public_ipv4_host_stands_for_no_relay_candidate() -> None:
-    assert not _covers(sdp_with(PUBLIC_HOST, TCP_HOST), {'host', 'srflx', 'relay'})
 
 
 @pytest.mark.asyncio
@@ -379,11 +322,11 @@ async def test_messages_wait_for_the_channel_in_order() -> None:
 
         await client.accept(connection.get_answer())
         await add_candidates(connection, client)
-        await wait_until(lambda: len(client.messages) == 3, 'the early messages')
+        await wait_until(lambda: len(client.received_messages) == 3, 'the early messages')
         connection.send_app_message({'type': 'late'})
 
-        await wait_until(lambda: len(client.messages) == 4, 'the late message')
-        assert client.messages == [
+        await wait_until(lambda: len(client.received_messages) == 4, 'the late message')
+        assert client.received_messages == [
             {'type': 'early', 'index': 0},
             {'type': 'early', 'index': 1},
             {'type': 'early', 'index': 2},
@@ -402,10 +345,10 @@ async def test_messages_beyond_the_queue_are_dropped() -> None:
 
         await client.accept(connection.get_answer())
         await add_candidates(connection, client)
-        await wait_until(lambda: len(client.messages) == connection_module.MAX_MESSAGE_QUEUE_SIZE, 'the queue')
+        await wait_until(lambda: len(client.received_messages) == connection_module.MAX_MESSAGE_QUEUE_SIZE, 'the queue')
         await asyncio.sleep(QUIET_PERIOD)
 
-        assert client.messages == list(range(connection_module.MAX_MESSAGE_QUEUE_SIZE))
+        assert client.received_messages == list(range(connection_module.MAX_MESSAGE_QUEUE_SIZE))
 
 
 @pytest.mark.asyncio
@@ -425,8 +368,8 @@ async def test_messages_are_dropped_once_no_channel_opened(monkeypatch: pytest.M
         await asyncio.sleep(QUIET_PERIOD)
         connection.send_app_message('once open')
 
-        await wait_until(lambda: len(client.messages) >= 1, 'a message')
-        assert client.messages == ['once open']
+        await wait_until(lambda: len(client.received_messages) >= 1, 'a message')
+        assert client.received_messages == ['once open']
 
 
 @pytest.mark.asyncio
@@ -522,8 +465,8 @@ async def test_disconnect_tells_the_client() -> None:
 
         await connection.disconnect()
 
-        await wait_until(lambda: len(client.messages) == 1, 'the bot leaving')
-        assert client.messages == [{'type': 'signalling', 'message': {'type': 'peerLeft'}}]
+        await wait_until(lambda: len(client.received_messages) == 1, 'the bot leaving')
+        assert client.received_messages == [{'type': 'signalling', 'message': {'type': 'peerLeft'}}]
         await events.wait_for('closed')
         assert connection.pc.connection_state == 'closed'
         assert not connection.is_connected()
@@ -543,7 +486,6 @@ async def test_the_client_closing_closes_it() -> None:
 
         client.close()
 
-        # long before the connection state notices
         await events.wait_for('closed')
         assert events.count('disconnected') == 0
         assert connection.pc.connection_state == 'closed'
@@ -575,9 +517,9 @@ async def test_asks_for_one_renegotiation_at_a_time() -> None:
 
         connection.ask_to_renegotiate()
         connection.ask_to_renegotiate()
-        await wait_until(lambda: len(client.messages) >= 1, 'the request')
+        await wait_until(lambda: len(client.received_messages) >= 1, 'the request')
         await asyncio.sleep(QUIET_PERIOD)
-        assert client.messages == [renegotiate_message]
+        assert client.received_messages == [renegotiate_message]
 
         pc_id = connection.pc_id
         await renegotiate(connection, client)
@@ -585,10 +527,10 @@ async def test_asks_for_one_renegotiation_at_a_time() -> None:
 
         def asked_again() -> bool:
             connection.ask_to_renegotiate()
-            return len(client.messages) == 2
+            return len(client.received_messages) == 2
 
         await wait_until(asked_again, 'the renegotiation to end')
-        assert client.messages == [renegotiate_message, renegotiate_message]
+        assert client.received_messages == [renegotiate_message, renegotiate_message]
         assert connection.pc.connection_state == 'connected'
 
 
@@ -634,11 +576,11 @@ async def test_closes_after_connecting_too_long() -> None:
 
 @pytest.mark.asyncio
 async def test_closes_when_no_candidates_come() -> None:
+    """The client never learns the answer, so neither side gets a candidate."""
     connection = SmallWebRTCConnection(connection_timeout_secs=1)
     events = Events(connection)
     client = BrowserClient()
     async with closing(connection, client):
-        # the client never learns the answer, so neither side gets a candidate
         await answer_offer(connection, client)
 
         await events.wait_for('closed')
@@ -648,30 +590,17 @@ async def test_closes_when_no_candidates_come() -> None:
 
 @pytest.mark.asyncio
 async def test_a_stun_server_mapping_to_the_own_address_adds_nothing() -> None:
-    # the engine drops a server-reflexive candidate that's a host one; the silent server keeps gathering going
-    async with stun_server(mirror=True) as mirror, stun_server(silent=True) as silent:
-        connection = SmallWebRTCConnection([mirror.url, silent.url], ice_gathering_timeout_secs=SHORT_GATHERING)
+    async with stun_server(mirror=True) as mirror, stun_server(silent=True) as keeps_gathering_going:
+        connection = SmallWebRTCConnection(
+            [mirror.url, keeps_gathering_going.url], ice_gathering_timeout_secs=SHORT_GATHERING
+        )
         client = BrowserClient()
         async with closing(connection, client):
             elapsed = await answer_offer(connection, client)
 
             assert 'srflx' not in candidate_types(answer_sdp(connection))
-            assert mirror.requests > 0
+            assert mirror.received_requests > 0
             assert elapsed >= SHORT_GATHERING
-
-
-@pytest.mark.asyncio
-async def test_closing_ends_the_wait_for_candidates() -> None:
-    async with stun_server(silent=True) as silent:
-        connection = SmallWebRTCConnection([silent.url], ice_gathering_timeout_secs=seconds(30))
-        client = BrowserClient()
-        async with closing(connection, client):
-            answering = asyncio.ensure_future(answer_offer(connection, client))
-            await wait_until(lambda: connection.pc.local_description is not None, 'the answer to wait')
-
-            await connection.disconnect()
-
-            _ = await asyncio.wait_for(answering, connection.ice_gathering_timeout_secs / 2)
 
 
 @pytest.mark.asyncio
@@ -703,12 +632,13 @@ async def test_the_data_channel_takes_no_transceiver_index() -> None:
     async with closing(connection, client):
         await connect_client(connection, client)
 
-        # a camera added after the channel: its media section comes after the channel's
-        camera = client.pc.add_transceiver('video', SENDRECV)
+        section_after_the_channel = client.pc.add_transceiver('video', SENDRECV)
         await renegotiate(connection, client)
 
         [bot_camera] = [
-            transceiver for transceiver in connection.pc.get_transceivers() if transceiver.mid == camera.mid
+            transceiver
+            for transceiver in connection.pc.get_transceivers()
+            if transceiver.mid == section_after_the_channel.mid
         ]
         assert connection.video_input_track() is bot_camera.receiver.track
         assert bot_camera.current_direction == 'sendrecv'
@@ -724,8 +654,8 @@ async def test_no_state_fires_after_closed() -> None:
         await connection.connect()
         await events.wait_for('connected')
 
-        # a state change the engine reported just before the close, which runs after it
-        connection._on_connection_state(webrtc.Event('connectionstatechange'))
+        state_reported_just_before_the_close = webrtc.Event('connectionstatechange')
+        connection._on_connection_state(state_reported_just_before_the_close)
         await connection.disconnect()
         await asyncio.sleep(QUIET_PERIOD)
 
@@ -743,8 +673,8 @@ async def test_an_offer_waiting_while_the_connection_closes_is_refused() -> None
         await connect_client(connection, client)
         offer = await client.offer()
 
-        # an earlier offer holds the lock while the connection closes
-        async with connection._negotiation:
+        answering_an_earlier_offer = connection._negotiation
+        async with answering_an_earlier_offer:
             waiting = asyncio.ensure_future(
                 connection.renegotiate(sdp=offer['sdp'], type=offer['type'], restart_pc=True)
             )

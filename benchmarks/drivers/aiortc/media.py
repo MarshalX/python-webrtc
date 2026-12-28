@@ -25,13 +25,11 @@ from benchmarks.protocol import now
 AUDIO_RATE = 48_000
 AUDIO_FRAMES = 960
 VIDEO_CLOCK = 90_000
-#: the MIME type and the parameters of each codec name of the protocol that aiortc has
-CODECS: dict[str, tuple[str, dict[str, str]]] = {
+MIME_TYPES_AND_PARAMETERS: dict[str, tuple[str, dict[str, str]]] = {
     'VP8': ('video/VP8', {}),
     'H264': ('video/H264', {'profile-level-id': '42e01f', 'packetization-mode': '1'}),
 }
-#: the encoders and the decoders aiortc uses, through PyAV
-IMPLEMENTATIONS = {'VP8': ('libvpx', 'libvpx'), 'H264': ('libx264', 'FFmpeg h264')}
+ENCODERS_AND_DECODERS = {'VP8': ('libvpx', 'libvpx'), 'H264': ('libx264', 'FFmpeg h264')}
 
 
 class ToneTrack(aiortc.MediaStreamTrack):
@@ -87,7 +85,7 @@ class VideoTrack(aiortc.MediaStreamTrack):
         width, height = self._size
         data = self._raw[count % len(self._raw)]
         if self._numbered:
-            number = count % 2**frames.BITS
+            number = count % 2**frames.NUMBER_BITS
             data = frames.numbered(data, width, number)
             self.tally.numbers[number] = now()
 
@@ -112,7 +110,7 @@ def _i420(data: bytes, width: int, height: int) -> av.VideoFrame:
 
 def codecs(codec: str) -> list[aiortc.RTCRtpCodecCapability]:
     """The capabilities of a codec name of the protocol."""
-    mime, parameters = CODECS[codec]
+    mime, parameters = MIME_TYPES_AND_PARAMETERS[codec]
     capabilities = aiortc.RTCRtpSender.getCapabilities('video').codecs
     return [c for c in capabilities if c.mimeType == mime and parameters.items() <= c.parameters.items()]
 

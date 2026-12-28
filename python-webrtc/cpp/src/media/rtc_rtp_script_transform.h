@@ -9,7 +9,6 @@
 #define PYTHON_WEBRTC_MEDIA_RTC_RTP_SCRIPT_TRANSFORM_H_
 
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,11 +16,13 @@
 
 #include <api/frame_transformer_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
-#include "../utils/mailbox.h"
+#include "../utils/binding.h"
 #include "../utils/native_object.h"
+#include "../utils/waking_queue.h"
 #include "encoded_frame.h"
 #include "frame_transformer_bridge.h"
 
@@ -33,10 +34,6 @@ namespace python_webrtc {
   public:
     static constexpr const char *kName = "RTCRtpScriptTransform";
     static constexpr size_t kMaxQueuedFrames = 60;
-
-    enum class State : uint8_t { kNew, kAssociated, kDisassociated };
-
-    enum class KeyFrameResult : uint8_t { kRequested, kInvalidState, kNotFound };
 
     ~RTCRtpScriptTransform() override;
 
@@ -57,14 +54,15 @@ namespace python_webrtc {
 
     void AckWakeup();
 
-    State GetState();
+    bool IsAssociated();
+
+    bool IsDisassociated() const { return _queue.Ended(); }
 
     uint64_t GetSourceId();
 
-    // (sender, video)
-    std::optional<std::pair<bool, bool>> GetSourceKind();
+    bool IsOfVideoSender();
 
-    KeyFrameResult GenerateKeyFrame(const std::optional<std::string> &rid);
+    bool GenerateKeyFrame(const std::optional<std::string> &rid);
 
     bool SendKeyFrameRequest();
 
@@ -73,16 +71,11 @@ namespace python_webrtc {
 
     RTCRtpScriptTransform() = default;
 
-    webrtc::scoped_refptr<FrameTransformerBridge> Bridge();
-
-    bool ArmWakeLocked();
+    webrtc::scoped_refptr<FrameTransformerBridge> LastBridge();
 
     std::mutex _mutex;
-    State _state = State::kNew;
-    // kept once disassociated: key frames are still requested from it
-    webrtc::scoped_refptr<FrameTransformerBridge> _bridge;
-    std::deque<std::unique_ptr<webrtc::TransformableFrameInterface>> _queue;
-    bool _wakePending = false;
+    webrtc::scoped_refptr<FrameTransformerBridge> _lastBridge RTC_GUARDED_BY(_mutex);
+    WakingQueue<std::unique_ptr<webrtc::TransformableFrameInterface>> _queue{kMaxQueuedFrames};
   };
 
 } // namespace python_webrtc

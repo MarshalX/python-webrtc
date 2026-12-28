@@ -11,16 +11,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+Category = str
+Library = str
+
 
 @dataclass(frozen=True)
 class Detail:
     """A panel under a chart: each library's own value in each category, not relative to the baseline."""
 
-    #: the y axis, like ``kbps``
-    label: str
-    #: by category, then library
-    values: dict[str, dict[str, float]]
-    #: the values are fractions of a target, drawn as ``1x`` with a line at it
+    y_label: str
+    values: dict[Category, dict[Library, float]]
     of_target: bool = False
 
 
@@ -28,14 +28,9 @@ class Detail:
 class Figure:
     """A chart: each library's value in each category, drawn relative to the baseline's so that higher is better."""
 
-    #: the file name, without the extension
-    name: str
+    file_stem: str
     title: str
-    #: what a bar above 1x means, like ``Throughput`` or ``Speed``
-    measure: str
-    #: the values are costs or times, so the baseline's value over a library's is drawn
+    advantage: str
     lower_is_better: bool
-    #: by category, then library
-    values: dict[str, dict[str, float]]
-    #: panels of absolute values under the bars, like the frame rate each library sent
+    values: dict[Category, dict[Library, float]]
     details: tuple[Detail, ...] = ()

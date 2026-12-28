@@ -18,8 +18,7 @@ namespace python_webrtc {
 
   namespace {
 
-    // the line of an SDP parse error, counting from 1
-    std::optional<int> lineNumber(const std::string &sdp, const std::string &line) {
+    std::optional<int> lineNumberFromOne(const std::string &sdp, const std::string &line) {
       auto pos = line.empty() ? std::string::npos : sdp.find(line);
       if (pos == std::string::npos) {
         return std::nullopt;
@@ -28,8 +27,8 @@ namespace python_webrtc {
     }
 
     constexpr std::string_view kMidPrefix = "a=mid:";
+    constexpr std::string_view kRejectedPort = "0 ";
 
-    // browsers compare only the first one
     std::optional<std::string_view> firstFingerprint(std::string_view sdp) {
       constexpr std::string_view kFingerprint = "\na=fingerprint:";
       auto start = sdp.find(kFingerprint);
@@ -49,7 +48,7 @@ namespace python_webrtc {
         123,  135,  137,  139,  143,  161,  179,  389,  427,  465,  512,  513,  514,  515,  526,  530,  531,
         532,  540,  548,  554,  556,  563,  587,  601,  636,  989,  990,  993,  995,  1719, 1720, 1723, 2049,
         3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080};
-    // an active candidate is never connected to; its port is the discard port (RFC 6544 section 4.5)
+    // spec: an active candidate is never connected to; its port is the discard port (RFC 6544 section 4.5)
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay): libwebrtc's TCP types are char arrays
     return candidate.protocol() == "tcp" && candidate.tcptype() != webrtc::TCPTYPE_ACTIVE_STR &&
            badPorts.contains(candidate.address().port());
@@ -72,28 +71,38 @@ namespace python_webrtc {
     }
   }
 
-  std::unique_ptr<webrtc::SessionDescriptionInterface> parseDescription(const RTCSessionDescriptionInit &init,
-                                                                        std::optional<RTCCallbackException> &error) {
+  ParsedOrError<webrtc::SessionDescriptionInterface> parseDescription(const RTCSessionDescriptionInit &init) {
     webrtc::SdpParseError parseError;
     auto description = webrtc::CreateSessionDescription(init.type, init.sdp, &parseError);
     if (!description) {
-      webrtc::RTCError rtcError(webrtc::RTCErrorType::OPERATION_ERROR_WITH_DATA,
-                                "Failed to parse the session description: " + parseError.description +
-                                    (parseError.line.empty() ? "" : " (" + parseError.line + ")"));
-      rtcError.set_error_detail(webrtc::RTCErrorDetailType::SDP_SYNTAX_ERROR);
-      error.emplace(std::move(rtcError), lineNumber(init.sdp, parseError.line));
+      webrtc::RTCError error(webrtc::RTCErrorType::OPERATION_ERROR_WITH_DATA,
+                             "Failed to parse the session description: " + parseError.description +
+                                 (parseError.line.empty() ? "" : " (" + parseError.line + ")"));
+      error.set_error_detail(webrtc::RTCErrorDetailType::SDP_SYNTAX_ERROR);
+      return RTCCallbackException(std::move(error), lineNumberFromOne(init.sdp, parseError.line));
     }
     return description;
   }
 
+  ParsedOrError<webrtc::IceCandidate> parseCandidate(const std::string &candidate, const std::string &sdpMid,
+                                                     int sdpMLineIndex) {
+    webrtc::SdpParseError parseError;
+    auto parsed = webrtc::IceCandidate::Create(sdpMid, sdpMLineIndex, candidate, &parseError);
+    if (!parsed) {
+      return RTCCallbackException(webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
+                                  "Failed to parse the ICE candidate: " + parseError.description);
+    }
+    return parsed;
+  }
+
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the created SDP, then the one to set
   bool fingerprintChanged(std::string_view created, std::string_view sdp) {
-    // without one, libwebrtc rejects the SDP itself
+    // libwebrtc: it rejects an SDP without a fingerprint itself
     auto fingerprint = firstFingerprint(sdp);
     return fingerprint && fingerprint != firstFingerprint(created);
   }
 
-  std::vector<IceCandidateInit> endOfCandidates(const webrtc::SessionDescriptionInterface *description) {
+  std::vector<IceCandidateInit> endOfCandidatesPerTransport(const webrtc::SessionDescriptionInterface *description) {
     std::vector<IceCandidateInit> result;
     if (description == nullptr) {
       return result;
@@ -119,14 +128,14 @@ namespace python_webrtc {
     return result;
   }
 
-  std::string addEndOfCandidates(const std::string &sdp, const std::set<std::string> *mids) {
+  std::string addEndOfCandidates(const std::string &sdp, const std::set<std::string> *onlyMids) {
     std::string result;
     bool inMedia = false;
     bool rejected = false;
     bool ended = false;
     std::string mid;
     auto endSection = [&]() {
-      if (inMedia && !rejected && !ended && (!mids || mids->contains(mid))) {
+      if (inMedia && !rejected && !ended && (!onlyMids || onlyMids->contains(mid))) {
         result += "a=end-of-candidates\r\n";
       }
     };
@@ -138,9 +147,8 @@ namespace python_webrtc {
         endSection();
         inMedia = true;
         ended = false;
-        // a rejected media section has port 0
         auto space = line.find(' ');
-        rejected = space != std::string::npos && line.compare(space + 1, 2, "0 ") == 0;
+        rejected = space != std::string::npos && line.compare(space + 1, kRejectedPort.size(), kRejectedPort) == 0;
         mid.clear();
       } else if (line == "a=end-of-candidates") {
         ended = true;
@@ -157,43 +165,44 @@ namespace python_webrtc {
     return result;
   }
 
-  std::optional<RTCCallbackException> candidateSections(const webrtc::SessionDescriptionInterface *remote,
-                                                        const std::optional<std::string> &sdpMid,
-                                                        std::optional<int> sdpMLineIndex,
-                                                        const std::optional<std::string> &usernameFragment,
-                                                        std::set<std::string> &mids) {
+  webrtc::RTCError noRemoteDescriptionError() {
+    return {webrtc::RTCErrorType::INVALID_STATE, "A candidate can only be added once there is a remote description"};
+  }
+
+  webrtc::RTCErrorOr<std::set<std::string>> midsOfCandidate(const webrtc::SessionDescriptionInterface *remote,
+                                                            const CandidateSection &section) {
     if (remote == nullptr) {
-      return RTCCallbackException(webrtc::RTCErrorType::INVALID_STATE,
-                                  "A candidate can only be added once there is a remote description");
+      return noRemoteDescriptionError();
     }
+    std::set<std::string> mids;
     const auto *session = remote->description();
     const auto &contents = session->contents();
     for (size_t i = 0; i < contents.size(); ++i) {
       bool matches = true;
-      if (sdpMid) {
-        matches = contents[i].mid() == *sdpMid;
-      } else if (sdpMLineIndex) {
-        matches = std::cmp_equal(i, *sdpMLineIndex);
+      if (section.sdpMid) {
+        matches = contents[i].mid() == *section.sdpMid;
+      } else if (section.sdpMLineIndex) {
+        matches = std::cmp_equal(i, *section.sdpMLineIndex);
       }
       if (matches && !contents[i].rejected) {
         mids.insert(contents[i].mid());
       }
     }
-    if (mids.empty() && (sdpMid || sdpMLineIndex)) {
-      return RTCCallbackException(webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
-                                  "The media section of the candidate was not found");
+    if (mids.empty() && (section.sdpMid || section.sdpMLineIndex)) {
+      return webrtc::RTCError(webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
+                              "The media section of the candidate was not found");
     }
-    if (usernameFragment) {
+    if (section.usernameFragment) {
       const bool known = std::ranges::any_of(mids, [&](const std::string &mid) {
         const auto *transport = session->GetTransportInfoByName(mid);
-        return transport != nullptr && transport->description.ice_ufrag == *usernameFragment;
+        return transport != nullptr && transport->description.ice_ufrag == *section.usernameFragment;
       });
       if (!known) {
-        return RTCCallbackException(webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
-                                    "The usernameFragment doesn't match the remote description");
+        return webrtc::RTCError(webrtc::RTCErrorType::UNSUPPORTED_OPERATION,
+                                "The usernameFragment doesn't match the remote description");
       }
     }
-    return std::nullopt;
+    return mids;
   }
 
 } // namespace python_webrtc

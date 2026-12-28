@@ -54,8 +54,7 @@ LLVM_DIRS = {
     'libcxxabi': LlvmDir('src/third_party/libc++abi/src', 'LIBCXXABI_LLVM_COMMIT'),
     'libc': LlvmDir('src/third_party/llvm-libc/src', 'LLVM_LIBC_COMMIT'),
 }
-# llvm-project dirs the runtime sources include from: their own trees, and llvm-libc (-I libc)
-RUNTIME_TREES = ('libcxx/src', 'libcxxabi/src', 'libc')
+RUNTIME_INCLUDE_TREES = ('libcxx/src', 'libcxxabi/src', 'libc')
 INCLUDE = re.compile(rb'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 GITHUB_TIME = '%Y-%m-%dT%H:%M:%SZ'
 
@@ -200,7 +199,7 @@ def runtime_sources(tag: str) -> list[str]:
 def includes(path: str, data: bytes) -> set[str]:
     """The llvm-project paths a file may include: next to it, or from libcxx/src and llvm-libc."""
     found: set[str] = set()
-    include: bytes  # one group, so findall gives its bytes
+    include: bytes
     for include in INCLUDE.findall(data):
         name = include.decode()
         found.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), name)))
@@ -209,9 +208,9 @@ def includes(path: str, data: bytes) -> set[str]:
 
 
 def pin_runtime(commits: dict[str, str], tag: str) -> None:
-    """Pins the runtime sources and, transitively, every file they include from RUNTIME_TREES."""
+    """Pins the runtime sources and, transitively, every file they include from RUNTIME_INCLUDE_TREES."""
     tree: dict[str, str] = {}
-    for root in RUNTIME_TREES:
+    for root in RUNTIME_INCLUDE_TREES:
         llvm_dir = root.split('/')[0]
         tree.update({f'{root}/{e["path"]}': e['sha'] for e in subtree(commits[llvm_dir], root)})
 
@@ -227,10 +226,9 @@ def pin_runtime(commits: dict[str, str], tag: str) -> None:
                 found |= includes(path, pinned[path])
             queue = sorted(c for c in found if c in tree and c not in pinned)
 
-    # CMake compiles every pinned libcxx/libcxxabi .cpp, so only the sources may be among them
-    stray = [p for p in pinned if p.endswith('.cpp') and p not in sources and not p.startswith('libc/')]
-    if len(stray) > 0:
-        msg = f'sources include other .cpp files: {stray}'
+    compiled_by_mistake = [p for p in pinned if p.endswith('.cpp') and p not in sources and not p.startswith('libc/')]
+    if len(compiled_by_mistake) > 0:
+        msg = f'sources include other .cpp files: {compiled_by_mistake}'
         raise SystemExit(msg)
 
     lines = [f'{hashlib.sha256(data).hexdigest()}  {path}\n' for path, data in sorted(pinned.items())]

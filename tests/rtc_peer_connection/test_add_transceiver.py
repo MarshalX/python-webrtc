@@ -13,10 +13,10 @@ from __future__ import annotations
 import pytest
 
 import webrtc
-from tests.helpers import mistyped
+from tests.helpers.typed import mistyped
 
 
-def test_1(pc: webrtc.RTCPeerConnection) -> None:
+def test_an_invalid_kind_is_a_type_error(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver with string argument as invalid kind should throw TypeError."""
     assert hasattr(pc, 'add_transceiver')
 
@@ -54,17 +54,17 @@ def _create_and_test_transceiver(pc: webrtc.RTCPeerConnection, kind: webrtc.Medi
     )
 
 
-def test_2(pc: webrtc.RTCPeerConnection) -> None:
+def test_add_transceiver_of_audio(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver('audio') should return an audio transceiver."""
     _create_and_test_transceiver(pc, webrtc.MediaType.audio)
 
 
-def test_3(pc: webrtc.RTCPeerConnection) -> None:
+def test_add_transceiver_of_video(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver('video') should return a video transceiver."""
     _create_and_test_transceiver(pc, webrtc.MediaType.video)
 
 
-def test_4(pc: webrtc.RTCPeerConnection) -> None:
+def test_an_inactive_transceiver_is_inactive(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver with direction inactive should have result transceiver.direction be the same."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.inactive)
     transceiver = pc.add_transceiver(webrtc.MediaType.audio, init)
@@ -72,13 +72,15 @@ def test_4(pc: webrtc.RTCPeerConnection) -> None:
     assert transceiver.direction == webrtc.RTCRtpTransceiverDirection.inactive
 
 
-def test_5() -> None:
+def test_an_init_with_an_invalid_direction_can_not_be_created() -> None:
     """An init with an invalid direction can't be created, so add_transceiver can't get one."""
     with pytest.raises(ValueError, match='not a valid RTCRtpTransceiverDirection'):
         webrtc.RTCRtpTransceiverInit(direction=mistyped('invalid'))
 
 
-def test_6(pc: webrtc.RTCPeerConnection, audio_stream: webrtc.MediaStream) -> None:
+def test_add_transceiver_of_a_track_has_it_on_its_sender(
+    pc: webrtc.RTCPeerConnection, audio_stream: webrtc.MediaStream
+) -> None:
     """add_transceiver(track) should have result with sender.track be given track."""
     track, *_ = audio_stream.get_tracks()
 
@@ -108,7 +110,7 @@ def test_6(pc: webrtc.RTCPeerConnection, audio_stream: webrtc.MediaStream) -> No
     )
 
 
-def test_7(pc: webrtc.RTCPeerConnection, audio_stream: webrtc.MediaStream) -> None:
+def test_a_track_can_have_several_transceivers(pc: webrtc.RTCPeerConnection, audio_stream: webrtc.MediaStream) -> None:
     """add_transceiver(track) multiple times should create multiple transceivers."""
     track, *_ = audio_stream.get_tracks()
 
@@ -139,7 +141,7 @@ def _init_with_rids(*rids: str) -> webrtc.RTCRtpTransceiverInit:
 
 
 @pytest.mark.parametrize('kind', [webrtc.MediaType.video, webrtc.MediaType.audio])
-def test_8(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
+def test_a_rid_that_is_not_alphanumeric_is_a_type_error(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
     """add_transceiver with rid containing invalid non-alphanumeric characters should throw TypeError."""
     init = _init_with_rids('@Invalid!')
 
@@ -148,7 +150,7 @@ def test_8(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
 
 
 @pytest.mark.parametrize('kind', [webrtc.MediaType.video, webrtc.MediaType.audio])
-def test_9(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
+def test_a_rid_over_16_characters_is_a_type_error(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
     """add_transceiver with rid longer than 16 characters should throw TypeError."""
     init = _init_with_rids('a' * 17)
 
@@ -157,20 +159,19 @@ def test_9(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
 
 
 @pytest.mark.parametrize('kind', [webrtc.MediaType.video, webrtc.MediaType.audio])
-def test_10(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
+def test_a_valid_rid_is_accepted(pc: webrtc.RTCPeerConnection, kind: webrtc.MediaType) -> None:
     """add_transceiver with valid rid value should succeed."""
     pc.add_transceiver(kind, _init_with_rids('foo'))
 
 
-def test_11(pc: webrtc.RTCPeerConnection) -> None:
-    """add_transceiver with valid sendEncodings should succeed."""
-    # dtx and ptime from the original test aren't supported by RTCRtpEncodingParameters
+def test_valid_send_encodings_are_accepted(pc: webrtc.RTCPeerConnection) -> None:
+    """add_transceiver with valid sendEncodings should succeed (dtx and ptime of the original test aren't supported)."""
     encodings = [webrtc.RTCRtpEncodingParameters(active=False, max_bitrate=8, max_framerate=25, rid='foo')]
     init = webrtc.RTCRtpTransceiverInit(send_encodings=encodings)
     pc.add_transceiver(webrtc.MediaType.video, init)
 
 
-def test_12(pc: webrtc.RTCPeerConnection) -> None:
+def test_a_sendonly_transceiver_is_sendonly(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver with direction sendonly should have result transceiver.direction be the same."""
     init = webrtc.RTCRtpTransceiverInit(direction=webrtc.RTCRtpTransceiverDirection.sendonly)
     transceiver = pc.add_transceiver(webrtc.MediaType.audio, init)
@@ -178,7 +179,7 @@ def test_12(pc: webrtc.RTCPeerConnection) -> None:
     assert transceiver.direction == webrtc.RTCRtpTransceiverDirection.sendonly
 
 
-def test_13(pc: webrtc.RTCPeerConnection) -> None:
+def test_several_rids_are_accepted(pc: webrtc.RTCPeerConnection) -> None:
     """add_transceiver with multiple rid values should succeed."""
     pc.add_transceiver(webrtc.MediaType.video, _init_with_rids('a', 'b'))
 

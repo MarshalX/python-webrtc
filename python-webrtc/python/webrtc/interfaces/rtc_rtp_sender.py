@@ -11,28 +11,28 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from typing import TYPE_CHECKING, Union, cast
+from typing import TYPE_CHECKING, cast
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
-from webrtc.enums import MediaType, RTCRtpTransceiverDirection
-from webrtc.exceptions import InvalidStateError
-from webrtc.models.rtc_stats import RTCStatsReport
+from webrtc.enums import MediaType
+from webrtc.exceptions import InvalidModificationError, InvalidRangeError, InvalidStateError
+from webrtc.interfaces.media_stream_track import MediaStreamTrack
+from webrtc.interfaces.rtc_dtls_transport import RTCDtlsTransport
+from webrtc.interfaces.rtc_dtmf_sender import RTCDTMFSender
+from webrtc.interfaces.sframe_transform import RTCRtpSFrameEncryptor
+from webrtc.interfaces.transform_attachment import set_transform, wrapped_transform
+from webrtc.models.rtc_stats_report import RTCStatsReport
 from webrtc.models.rtp_parameters import RTCRtpCapabilities, RTCRtpSendParameters
-from webrtc.utils import lifetime
-from webrtc.utils.events import EventTarget, activity_changes
-from webrtc.utils.loops import LoopState, call_native, call_native_batched
-from webrtc.utils.operations import later
+from webrtc.runtime import lifetime
+from webrtc.runtime.loops import LoopState
+from webrtc.runtime.native_calls import call_native, call_native_batched
+from webrtc.runtime.native_object import WebRTCObject
+from webrtc.runtime.operations import later
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from typing_extensions import Never
-
-    _Transform = Union[webrtc.RTCRtpScriptTransform, webrtc.RTCRtpSFrameEncryptor, webrtc.RTCRtpSFrameDecryptor]
-
-_DEPENDENCY_DESCRIPTOR = 'https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension'
+    import webrtc
 
 
 class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
@@ -55,7 +55,7 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
 
         See :mdn:`RTCRtpSender/track`.
         """
-        return webrtc.MediaStreamTrack._wrap_optional(self._native_obj.track)
+        return MediaStreamTrack._wrap_optional(self._native_obj.track)
 
     @property
     def transport(self) -> webrtc.RTCDtlsTransport | None:
@@ -64,7 +64,7 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
         It's :obj:`None` until there's one.
         See :mdn:`RTCRtpSender/transport`.
         """
-        return webrtc.RTCDtlsTransport._wrap_optional(self._native_obj.transport, connection=self._connection)
+        return RTCDtlsTransport._wrap_optional(self._native_obj.transport, connection=self._connection)
 
     @property
     def dtmf(self) -> webrtc.RTCDTMFSender | None:
@@ -72,7 +72,7 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
 
         See :mdn:`RTCRtpSender/dtmf`.
         """
-        return webrtc.RTCDTMFSender._wrap_optional(self._native_obj.dtmf, connection=self._connection)
+        return RTCDTMFSender._wrap_optional(self._native_obj.dtmf, connection=self._connection)
 
     @property
     def transform(self) -> webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameEncryptor | None:
@@ -89,20 +89,14 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
             TypeError: If the value set isn't a transform of a sender.
             webrtc.InvalidStateError: If the transform set had a sender or receiver.
         """
-        native = self._native_obj.transform
-        if isinstance(native, wrtc.SFrameTransform):
-            return webrtc.RTCRtpSFrameEncryptor._wrap(native, connection=self._connection)
-        if isinstance(native, wrtc.RTCRtpScriptTransform):
-            return webrtc.RTCRtpScriptTransform._wrap(native, connection=self._connection)
-        return None
+        return wrapped_transform(self._native_obj, sframe=RTCRtpSFrameEncryptor, connection=self._connection)
 
     @transform.setter
     def transform(self, transform: webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameEncryptor | None) -> None:
-        _set_transform(self._native_obj, transform, sframe=webrtc.RTCRtpSFrameEncryptor, connection=self._connection)
+        set_transform(self._native_obj, transform, sframe=RTCRtpSFrameEncryptor, connection=self._connection)
 
     @property
     def _kind(self) -> webrtc.MediaType:
-        # the kind of the native object, which the receiver's track has too
         return self._native_obj.kind
 
     def get_parameters(self) -> webrtc.RTCRtpSendParameters:
@@ -120,14 +114,16 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
         parameters = RTCRtpSendParameters._from_native(self._native_obj.getParameters())
         if self._kind == MediaType.video:
             _default_scale_resolution_down_by(parameters.encodings)
-        # the next task gets new ones, never without a loop
+        self._expire_parameters_after_this_task(parameters.transaction_id)
+        return parameters
+
+    def _expire_parameters_after_this_task(self, transaction_id: str) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return parameters
-        expire = functools.partial(self._native_obj._expireParameters, parameters.transaction_id)
+            return
+        expire = functools.partial(self._native_obj._expireParameters, transaction_id)
         LoopState.of(loop).post(expire, after_ready=True)
-        return parameters
 
     async def set_parameters(
         self,
@@ -153,31 +149,31 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
             webrtc.InvalidRangeError: If a value is out of range, like ``scale_resolution_down_by`` below 1.
             TypeError: If ``max_bitrate`` isn't an unsigned 32-bit integer, or a video value isn't a finite number.
         """
-        if self._native_obj._transceiverStopped():
-            msg = 'The transceiver of the sender is stopped'
-            raise webrtc.InvalidStateError(msg)
-        last = self._native_obj._lastParameters()
-        if last is None:
-            msg = 'get_parameters() must be called before set_parameters()'
-            raise webrtc.InvalidStateError(msg)
-        options = set_parameter_options.encoding_options if set_parameter_options is not None else None
-        _check_unchanged(parameters, RTCRtpSendParameters._from_native(last), options)
-        if self._kind == MediaType.video:
+        kind = self._kind
+        last = self._last_parameters()
+        encoding_options = _encoding_options(set_parameter_options)
+
+        _check_unchanged(parameters, RTCRtpSendParameters._from_native(last))
+        _check_one_per_encoding(encoding_options, parameters.encodings)
+        if kind == MediaType.video:
             _check_video_ranges(parameters.encodings)
         _check_codec_mime_types(parameters.encodings)
 
-        kind = self._kind
-        # a copy (pybind returns one): changed, then set back
-        encodings = last.encodings
-        for native, encoding in zip(encodings, parameters.encodings):
-            _ = encoding._for_kind(kind)._apply(native)
-        if options is not None:
-            for native, option in zip(encodings, options):
-                native.requestKeyFrame = bool(option.key_frame)
-        last.encodings = encodings
-        last.degradationPreference = parameters.degradation_preference
+        _apply_parameters(parameters, last, kind)
+        _apply_encoding_options(encoding_options, last)
         await call_native(self._native_obj.setParameters, last)
         self._native_obj._clearParameters()
+
+    def _last_parameters(self) -> wrtc.RtpParameters:
+        if self._native_obj._transceiverStopped():
+            msg = 'The transceiver of the sender is stopped'
+            raise InvalidStateError(msg)
+
+        last = self._native_obj._lastParameters()
+        if last is None:
+            msg = 'get_parameters() must be called before set_parameters()'
+            raise InvalidStateError(msg)
+        return last
 
     async def replace_track(self, with_track: webrtc.MediaStreamTrack | None) -> None:
         """Replaces the track the sender sends, without renegotiating.
@@ -199,21 +195,27 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
             msg = f'a {with_track.kind} track can not replace the track of a {self._kind} sender'
             raise TypeError(msg)
 
-        def replace() -> None:
-            native_track = with_track._native_obj if with_track is not None else None
-            if self._native_obj._transceiverStopped() or not self._native_obj.replaceTrack(native_track):
-                msg = 'The track of a stopped sender can not be replaced'
-                raise InvalidStateError(msg)
-
-        connection = wrtc.RTCPeerConnection._connectionOf(self._native_obj)
+        connection = self._owning_connection()
         if connection is None:
-            replace()
+            self._replace_track_now(with_track)
             return
-        pc = webrtc.RTCPeerConnection._wrap(connection)
-        async with pc._operation():
-            pc._check_state('replace the track')
+
+        async with connection._operation():
+            connection._check_state('replace the track')
             await later()
-            replace()
+            self._replace_track_now(with_track)
+
+    def _owning_connection(self) -> webrtc.RTCPeerConnection | None:
+        native_connection = wrtc.RTCPeerConnection._connectionOf(self._native_obj)
+        if native_connection is None:
+            return None
+        return cast('webrtc.RTCPeerConnection', lifetime.wrapper_of(native_connection))
+
+    def _replace_track_now(self, track: webrtc.MediaStreamTrack | None) -> None:
+        native_track = track._native_obj if track is not None else None
+        if self._native_obj._transceiverStopped() or not self._native_obj.replaceTrack(native_track):
+            msg = 'The track of a stopped sender can not be replaced'
+            raise InvalidStateError(msg)
 
     def set_streams(self, *streams: webrtc.MediaStream) -> None:
         """Sets the streams the remote peer puts the track of the sender in, from the next negotiation.
@@ -277,137 +279,73 @@ class RTCRtpSender(WebRTCObject[wrtc.RTCRtpSender]):
     getCapabilities = get_capabilities
 
 
-def _native_transform(
-    transform: webrtc.RTCRtpScriptTransform | webrtc.RTCRtpSFrameEncryptor | webrtc.RTCRtpSFrameDecryptor | None,
-    sframe: type[webrtc.RTCRtpSFrameEncryptor | webrtc.RTCRtpSFrameDecryptor],
-) -> wrtc._RtpTransform | None:
-    """The native transform of the transform attribute of a sender or receiver, whose SFrame transform is given."""
-    if transform is None:
-        return None
-    if not isinstance(transform, (webrtc.RTCRtpScriptTransform, sframe)):
-        msg = (
-            f'transform must be an RTCRtpScriptTransform, an {sframe.__name__} or None, not {type(transform).__name__}'
-        )
-        raise TypeError(msg)
-    return transform._native_obj
+def _encoding_options(options: webrtc.RTCSetParameterOptions | None) -> Sequence[webrtc.RTCEncodingOptions]:
+    if options is None or options.encoding_options is None:
+        return ()
+    return options.encoding_options
 
 
-def _target_of(transform: object) -> EventTarget[Never] | None:
-    """The event target of a transform: a script transform's transformer, else itself."""
-    if isinstance(transform, webrtc.RTCRtpScriptTransform):
-        return transform._transformer
-    return transform if isinstance(transform, EventTarget) else None
-
-
-def _set_transform(
-    part: wrtc.RTCRtpSender | wrtc.RTCRtpReceiver,
-    transform: _Transform | None,
-    *,
-    sframe: type[webrtc.RTCRtpSFrameEncryptor | webrtc.RTCRtpSFrameDecryptor],
-    connection: webrtc.RTCPeerConnection | None,
-) -> None:
-    """Sets a sender or receiver transform, updating the roots of the old and new one."""
-    native = _native_transform(transform, sframe)
-    target = _target_of(transform)
-    with activity_changes():
-        # not the one read before: another thread may have set one meanwhile
-        previous = part._setTransform(native)
-        # once it's this one's: another connection may have tried to set it too
-        if transform is not None and transform._connection is None:
-            transform._connection = connection
-        replaced = None
-        if isinstance(previous, (wrtc.RTCRtpScriptTransform, wrtc.SFrameTransform)):
-            replaced = _target_of(lifetime.find(previous))
-        for changed in (replaced, target):
-            if changed is not None:
-                changed._update()
-    if isinstance(transform, sframe) and connection is not None:
-        _negotiate_dependency_descriptor(connection, part)
-
-
-def _negotiate_dependency_descriptor(
-    connection: webrtc.RTCPeerConnection, part: wrtc.RTCRtpSender | wrtc.RTCRtpReceiver
-) -> None:
-    """Offers the dependency descriptor: a receiver can't tell key frames by a payload SFrame encrypts."""
-    transceiver = _transceiver_of(connection, part)
-    if transceiver is None or transceiver.kind != MediaType.video:
-        return
-    extensions = transceiver.getHeaderExtensionsToNegotiate()
-    for extension in extensions:
-        if extension.uri == _DEPENDENCY_DESCRIPTOR and extension.direction == RTCRtpTransceiverDirection.stopped:
-            extension.direction = RTCRtpTransceiverDirection.sendrecv
-    transceiver.setHeaderExtensionsToNegotiate(extensions)
-
-
-def _transceiver_of(
-    connection: webrtc.RTCPeerConnection, part: wrtc.RTCRtpSender | wrtc.RTCRtpReceiver
-) -> wrtc.RTCRtpTransceiver | None:
-    for transceiver in connection._native_obj.getTransceivers():
-        if part in {transceiver.sender, transceiver.receiver}:
-            return transceiver
-    return None
-
-
-def _check_unchanged(
-    parameters: webrtc.RTCRtpSendParameters,
-    returned: webrtc.RTCRtpSendParameters,
-    encoding_options: Sequence[webrtc.RTCEncodingOptions] | None,
-) -> None:
-    """Checks what set_parameters() can't change against the parameters get_parameters() returned last.
-
-    Raises:
-        webrtc.InvalidModificationError: If something changed, or ``encoding_options`` isn't empty or one per encoding.
-    """
+def _check_unchanged(parameters: webrtc.RTCRtpSendParameters, returned: webrtc.RTCRtpSendParameters) -> None:
     if parameters.transaction_id != returned.transaction_id:
         msg = "The transaction_id doesn't match the one of the last get_parameters()"
-        raise webrtc.InvalidModificationError(msg)
+        raise InvalidModificationError(msg)
     for name in ('codecs', 'header_extensions', 'rtcp'):
         if getattr(parameters, name) != getattr(returned, name):
             msg = f'{name} of the parameters can not be changed'
-            raise webrtc.InvalidModificationError(msg)
+            raise InvalidModificationError(msg)
     if [e.rid for e in parameters.encodings] != [e.rid for e in returned.encodings]:
         msg = 'The number of encodings and their rid can not be changed'
-        raise webrtc.InvalidModificationError(msg)
-    if encoding_options is not None and len(encoding_options) not in {0, len(parameters.encodings)}:
+        raise InvalidModificationError(msg)
+
+
+def _check_one_per_encoding(
+    encoding_options: Sequence[webrtc.RTCEncodingOptions], encodings: list[webrtc.RTCRtpEncodingParameters]
+) -> None:
+    if len(encoding_options) not in {0, len(encodings)}:
         msg = 'encoding_options must have one value per encoding'
-        raise webrtc.InvalidModificationError(msg)
+        raise InvalidModificationError(msg)
 
 
 def _check_video_ranges(encodings: list[webrtc.RTCRtpEncodingParameters]) -> None:
-    """Checks the values of video encodings, before the native WebRTC engine gets them.
-
-    Raises:
-        webrtc.InvalidRangeError: If a value is out of range.
-    """
     for encoding in encodings:
         if encoding.scale_resolution_down_by is not None and encoding.scale_resolution_down_by < 1:
             msg = 'scale_resolution_down_by must be at least 1'
-            raise webrtc.InvalidRangeError(msg)
+            raise InvalidRangeError(msg)
         if encoding.max_framerate is not None and encoding.max_framerate < 0:
             msg = 'max_framerate must not be negative'
-            raise webrtc.InvalidRangeError(msg)
+            raise InvalidRangeError(msg)
 
 
 def _check_codec_mime_types(encodings: list[webrtc.RTCRtpEncodingParameters]) -> None:
-    """Checks the codecs of the encodings, since one without a valid MIME type matches no negotiated codec.
-
-    Raises:
-        webrtc.InvalidModificationError: If a MIME type has no subtype.
-    """
     for encoding in encodings:
         if encoding.codec is None:
             continue
         _, _, subtype = encoding.codec.mime_type.partition('/')
         if subtype == '':
             msg = f'{encoding.codec.mime_type!r} is not a valid MIME type of a codec'
-            raise webrtc.InvalidModificationError(msg)
+            raise InvalidModificationError(msg)
+
+
+def _apply_parameters(
+    parameters: webrtc.RTCRtpSendParameters, last: wrtc.RtpParameters, kind: webrtc.MediaType
+) -> None:
+    for native, encoding in zip(last.encodings, parameters.encodings):
+        _ = encoding._for_kind(kind)._apply(native)
+    last.degradationPreference = parameters.degradation_preference
+
+
+def _apply_encoding_options(encoding_options: Sequence[webrtc.RTCEncodingOptions], last: wrtc.RtpParameters) -> None:
+    for native, option in zip(last.encodings, encoding_options):
+        native.requestKeyFrame = bool(option.key_frame)
 
 
 def _default_scale_resolution_down_by(encodings: list[webrtc.RTCRtpEncodingParameters]) -> None:
-    """Video encodings without scale_resolution_down_by scale by 1, or by descending powers of 2 if none has one."""
-    if all(e.scale_resolution_down_by is None for e in encodings):
+    none_is_scaled = all(encoding.scale_resolution_down_by is None for encoding in encodings)
+    if none_is_scaled:
         for exponent, encoding in enumerate(reversed(encodings)):
             encoding.scale_resolution_down_by = float(2**exponent)
+        return
+
     for encoding in encodings:
         if encoding.scale_resolution_down_by is None:
             encoding.scale_resolution_down_by = 1.0

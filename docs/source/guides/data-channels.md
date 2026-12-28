@@ -81,5 +81,5 @@ for chunk in chunks:
 ## Closing
 
 {meth}`~webrtc.RTCDataChannel.close` closes the channel on both ends. Each end fires `close`, and the remote one
-fires `closing` before it. Closing the connection closes its channels. A channel with handlers or data to send stays
-alive until it closes (see [Events](events.md)).
+fires `closing` before it. Closing the connection closes its channels. A channel with handlers stays alive until
+it closes, and data queued in one without them is still sent (see [Events](events.md)).

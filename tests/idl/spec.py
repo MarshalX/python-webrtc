@@ -5,7 +5,10 @@
 #  that can be found in the LICENSE.md file in the root of the project.
 #
 
-"""The interfaces, dictionaries and enums of the specifications the library implements, merged from WPT IDL files."""
+"""The interfaces, dictionaries and enums of the specifications the library implements, merged from WPT IDL files.
+
+Partials, used dictionaries and enums follow the definitions taken from :data:`FILES`; typedefs always come.
+"""
 
 from __future__ import annotations
 
@@ -24,23 +27,24 @@ if TYPE_CHECKING:
 
 WPT_ROOT = Path(__file__).resolve().parents[2] / 'wpt'
 
-# needs the WPT checkout, PythonMonkey to parse and inspect.get_annotations
-AVAILABLE = sys.version_info >= (3, 10) and WPT_ROOT.is_dir() and find_spec('pythonmonkey') is not None
+_HAS_GET_ANNOTATIONS = sys.version_info >= (3, 10)
+_HAS_WPT = WPT_ROOT.is_dir()
+_HAS_PARSER = find_spec('pythonmonkey') is not None
+AVAILABLE = _HAS_GET_ANNOTATIONS and _HAS_WPT and _HAS_PARSER
 
-# IDL files under wpt/interfaces (or vendored here), with the definitions to take: None takes all. Partials, used
-# dictionaries and enums follow the taken definitions, typedefs always come.
+ALL_DEFINITIONS = None
 FILES: dict[str, set[str] | None] = {
-    'webrtc.idl': None,
-    'webrtc-ice.idl': None,
-    'webrtc-priority.idl': None,
-    'webrtc-svc.idl': None,
-    'webrtc-stats.idl': None,
-    'webrtc-encoded-transform.idl': None,
-    'webrtc-extensions.idl': None,
+    'webrtc.idl': ALL_DEFINITIONS,
+    'webrtc-ice.idl': ALL_DEFINITIONS,
+    'webrtc-priority.idl': ALL_DEFINITIONS,
+    'webrtc-svc.idl': ALL_DEFINITIONS,
+    'webrtc-stats.idl': ALL_DEFINITIONS,
+    'webrtc-encoded-transform.idl': ALL_DEFINITIONS,
+    'webrtc-extensions.idl': ALL_DEFINITIONS,
     'webrtc-identity.idl': {'RTCError', 'RTCErrorInit'},
-    'mediacapture-streams.idl': None,
-    'mediacapture-transform.idl': None,
-    'mst-content-hint.idl': None,
+    'mediacapture-streams.idl': ALL_DEFINITIONS,
+    'mediacapture-transform.idl': ALL_DEFINITIONS,
+    'mst-content-hint.idl': ALL_DEFINITIONS,
     'webcodecs.idl': {'VideoFrame', 'AudioData'},
     'streams.idl': {
         'ReadableStream',
@@ -58,7 +62,6 @@ FILES: dict[str, set[str] | None] = {
 }
 
 
-# the JSON AST of webidl2.js, as far as the comparison reads it
 class IdlType(TypedDict):
     type: str | None
     generic: str
@@ -168,7 +171,7 @@ Node = Union[Container, Enum, Typedef, Callback, Includes]
 @dataclass
 class Definition:
     name: str
-    kind: str  # interface, dictionary or enum
+    kind: Literal['interface', 'dictionary', 'enum']
     parent: str | None = None
     members: list[Member] = field(default_factory=list)
     values: list[str] = field(default_factory=list)
@@ -224,17 +227,15 @@ class Spec:
 
 def load() -> Spec:
     """The spec of :data:`FILES`."""
-    return parse({name: _path(name).read_text() for name in FILES}, FILES)
+    return parse({name: _vendored_or_wpt_path(name).read_text() for name in FILES}, FILES)
 
 
-def _path(name: str) -> Path:
-    """A vendored IDL file, else the WPT one."""
+def _vendored_or_wpt_path(name: str) -> Path:
     vendored = Path(__file__).with_name(name)
     return vendored if vendored.exists() else WPT_ROOT / 'interfaces' / name
 
 
-def _parse_nodes(texts: dict[str, str]) -> list[Node]:
-    """The definitions of IDL texts, parsed in a child process."""
+def _parse_in_a_child_process(texts: dict[str, str]) -> list[Node]:
     child = subprocess.run(
         [sys.executable, '-m', 'tests.idl.child'],
         input=json.dumps(texts),
@@ -248,19 +249,19 @@ def _parse_nodes(texts: dict[str, str]) -> list[Node]:
 
 def parse(texts: dict[str, str], files: dict[str, set[str] | None]) -> Spec:
     """Parses IDL texts by file name and keeps the definitions each file takes, as in :data:`FILES`."""
-    nodes = _parse_nodes(texts)
+    nodes = _parse_in_a_child_process(texts)
     typedefs = {node['name']: node['idlType'] for node in nodes if node['type'] == 'typedef'}
-    spec = Spec(_merge(nodes, files), typedefs)
+    spec = Spec(_definitions_with_partials_and_mixins(nodes, files), typedefs)
 
     taken: set[str] = set()
     for node in nodes:
         if node['type'] == 'includes' or node['name'] not in spec.definitions or _is_partial(node):
             continue
         wanted = files[node['file']]
-        if wanted is None or node['name'] in wanted:
+        if wanted is ALL_DEFINITIONS or node['name'] in wanted:
             taken.add(node['name'])
 
-    return Spec({name: spec.definitions[name] for name in sorted(_used(spec, taken))}, spec.typedefs)
+    return Spec({name: spec.definitions[name] for name in sorted(_taken_and_used_by_them(spec, taken))}, spec.typedefs)
 
 
 def _is_partial(node: Node) -> TypeGuard[Container]:
@@ -270,8 +271,7 @@ def _is_partial(node: Node) -> TypeGuard[Container]:
     )
 
 
-def _definitions(nodes: list[Node]) -> dict[str, Definition]:
-    """The interfaces, dictionaries and enums, without their partials."""
+def _definitions_without_partials(nodes: list[Node]) -> dict[str, Definition]:
     definitions: dict[str, Definition] = {}
     for node in nodes:
         if node['type'] in {'interface', 'dictionary'} and not node['partial']:
@@ -283,36 +283,34 @@ def _definitions(nodes: list[Node]) -> dict[str, Definition]:
     return definitions
 
 
-def _merge(nodes: list[Node], files: dict[str, set[str] | None]) -> dict[str, Definition]:
-    """The interfaces, dictionaries and enums, with the members of their partials and mixins."""
-    definitions = _definitions(nodes)
+def _definitions_with_partials_and_mixins(
+    nodes: list[Node], files: dict[str, set[str] | None]
+) -> dict[str, Definition]:
+    definitions = _definitions_without_partials(nodes)
     mixins: dict[str, list[Member]] = {}
     for node in nodes:
         if node['type'] == 'interface mixin':
             mixins.setdefault(node['name'], []).extend(node['members'])
 
-    # partials and mixins extend definitions of any file, but only those that exist
     for node in nodes:
         if node['type'] == 'includes':
             if node['target'] in definitions:
                 definitions[node['target']].members.extend(mixins.get(node['includes'], []))
         elif node['name'] in definitions and _is_partial(node):
             wanted = files[node['file']]
-            if wanted is None or node['name'] in wanted:
+            if wanted is ALL_DEFINITIONS or node['name'] in wanted:
                 definitions[node['name']].members.extend(node['members'])
     return definitions
 
 
-def _types(member: Member) -> list[IdlType | list[IdlType]]:
-    """The type of a member and of its arguments."""
+def _types_of_a_member_and_its_arguments(member: Member) -> list[IdlType | list[IdlType]]:
     types: list[IdlType | list[IdlType]] = [] if member['type'] == 'constructor' else [member['idlType']]
     if member['type'] not in {'attribute', 'const', 'field'}:
         types += [argument['idlType'] for argument in member['arguments']]
     return types
 
 
-def _used(spec: Spec, taken: set[str]) -> set[str]:
-    """The taken definitions, their ancestors and the dictionaries and enums they use."""
+def _taken_and_used_by_them(spec: Spec, taken: set[str]) -> set[str]:
     wanted = set(taken)
     queue = list(taken)
     while len(queue) > 0:
@@ -323,7 +321,7 @@ def _used(spec: Spec, taken: set[str]) -> set[str]:
         for member in definition.members:
             used |= {
                 name
-                for idl_type in _types(member)
+                for idl_type in _types_of_a_member_and_its_arguments(member)
                 for name in spec.named_types(idl_type)
                 if spec.definitions[name].kind != 'interface'
             }

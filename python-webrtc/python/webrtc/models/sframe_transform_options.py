@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from webrtc.enums import SFrameCipherSuite, SFrameType
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:

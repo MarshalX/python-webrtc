@@ -19,7 +19,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 
 import webrtc
-from tests.helpers import wait_until
+from tests.helpers.waiting import wait_until
 from tests.pipecat._client import BrowserClient, wire_candidate
 from webrtc.pipecat.request_handler import (
     ConnectionMode,
@@ -51,8 +51,8 @@ class Bot:
         self.connections.append(connection)
 
 
-# module functions: the framework caches what it learns of a route by the route, so a method would keep its bot
 async def post_offer_route(body: SmallWebRTCRequest, request: Request) -> dict[str, str] | None:
+    """A module function, since FastAPI caches by the function, and would keep the bot of a method."""
     bot: Bot = request.app.state.bot
     return await bot.handler.handle_web_request(body, bot.started)
 
@@ -309,8 +309,8 @@ async def test_close_tells_every_client() -> None:
         await handler.close()
 
         for client in clients:
-            await wait_until(lambda client=client: len(client.messages) == 1, 'the bot leaving')
-            assert client.messages == [{'type': 'signalling', 'message': {'type': 'peerLeft'}}]
+            await wait_until(lambda client=client: len(client.received_messages) == 1, 'the bot leaving')
+            assert client.received_messages == [{'type': 'signalling', 'message': {'type': 'peerLeft'}}]
         assert all(connection.pc.connection_state == 'closed' for connection in bot.connections)
 
 
@@ -360,12 +360,12 @@ async def test_one_connection_mode_admits_a_client_while_the_bot_of_a_closed_one
         second.close()
 
 
-async def _offer_of(pc: webrtc.RTCPeerConnection, pc_id: str | None = None) -> SmallWebRTCRequest:
-    """An offer of a client, a restart if it names a connection."""
+async def _offer_of(pc: webrtc.RTCPeerConnection, restarted_pc_id: str | None = None) -> SmallWebRTCRequest:
     _ = pc.create_data_channel('offer')
     await pc.set_local_description()
     assert pc.local_description is not None
-    return SmallWebRTCRequest(sdp=pc.local_description.sdp, type='offer', pc_id=pc_id, restart_pc=pc_id is not None)
+    is_restart = restarted_pc_id is not None
+    return SmallWebRTCRequest(sdp=pc.local_description.sdp, type='offer', pc_id=restarted_pc_id, restart_pc=is_restart)
 
 
 def _waiters(lock: asyncio.Lock) -> int:
@@ -387,7 +387,6 @@ async def test_late_restarts_of_a_closed_connection(*, by_the_handler: bool) -> 
 
         _ = await connection._negotiation.acquire()
         restarts = [asyncio.create_task(handler.handle_web_request(request, bot.started)) for request in requests]
-        # both wait for the lock
         await wait_until(lambda: _waiters(connection._negotiation) == len(restarts), 'the restarts to wait')
         await (handler.close() if by_the_handler else connection.disconnect())
         connection._negotiation.release()

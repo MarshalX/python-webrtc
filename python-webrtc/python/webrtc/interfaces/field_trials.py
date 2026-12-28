@@ -20,8 +20,7 @@ import wrtc
 if TYPE_CHECKING:
     from _typeshed import SupportsKeysAndGetItem
 
-# what the engine accepted, shared by every FieldTrials
-_trials: dict[str, str] = {}
+_accepted_trials: dict[str, str] = {}
 
 
 def _validate(name: object, group: object) -> None:
@@ -39,13 +38,12 @@ def _format(trials: dict[str, str]) -> str:
 
 
 def _parse(trials: str) -> dict[str, str]:
-    # 'Name/Group/' splits into its parts and a trailing empty string
-    *parts, rest = trials.split('/')
-    if rest != '' or len(parts) % 2 != 0:
+    *names_and_groups, after_last_slash = trials.split('/')
+    if after_last_slash != '' or len(names_and_groups) % 2 != 0:
         msg = f"{trials!r} isn't a list of 'Name/Group/'"
         raise ValueError(msg)
     trials_by_name: dict[str, str] = {}
-    for name, group in zip(parts[::2], parts[1::2]):
+    for name, group in zip(names_and_groups[::2], names_and_groups[1::2]):
         _validate(name, group)
         if trials_by_name.get(name, group) != group:
             msg = f'{name!r} has two groups in {trials!r}'
@@ -56,8 +54,8 @@ def _parse(trials: str) -> dict[str, str]:
 
 def _apply(trials: dict[str, str]) -> None:
     wrtc._set_field_trials(_format(trials))
-    _trials.clear()
-    _trials.update(trials)
+    _accepted_trials.clear()
+    _accepted_trials.update(trials)
 
 
 class FieldTrials(MutableMapping[str, str]):
@@ -73,7 +71,7 @@ class FieldTrials(MutableMapping[str, str]):
 
     @override
     def __getitem__(self, name: str) -> str:
-        return _trials[name]
+        return _accepted_trials[name]
 
     @override
     def __setitem__(self, name: str, group: str) -> None:
@@ -81,17 +79,17 @@ class FieldTrials(MutableMapping[str, str]):
 
     @override
     def __delitem__(self, name: str) -> None:
-        trials = dict(_trials)
+        trials = dict(_accepted_trials)
         del trials[name]
         _apply(trials)
 
     @override
     def __iter__(self) -> Iterator[str]:
-        return iter(_trials)
+        return iter(_accepted_trials)
 
     @override
     def __len__(self) -> int:
-        return len(_trials)
+        return len(_accepted_trials)
 
     @overload
     def update(self, other: SupportsKeysAndGetItem[str, str], /, **kwargs: str) -> None: ...
@@ -111,7 +109,7 @@ class FieldTrials(MutableMapping[str, str]):
         new.update(kwargs)
         for name, group in new.items():
             _validate(name, group)
-        _apply(_trials | new)
+        _apply(_accepted_trials | new)
 
     @override
     def clear(self) -> None:
@@ -120,11 +118,11 @@ class FieldTrials(MutableMapping[str, str]):
 
     @override
     def __str__(self) -> str:
-        return _format(_trials)
+        return _format(_accepted_trials)
 
     @override
     def __repr__(self) -> str:
-        return f'FieldTrials({_trials!r})'
+        return f'FieldTrials({_accepted_trials!r})'
 
 
 #: The field trials of the process. See :class:`webrtc.FieldTrials`.

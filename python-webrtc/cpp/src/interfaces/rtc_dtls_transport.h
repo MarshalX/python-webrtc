@@ -14,16 +14,17 @@
 #include <vector>
 
 #include <api/dtls_transport_interface.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
 #include "../enums/enums.h"
+#include "../utils/binding.h"
 #include "../utils/locked_function.h"
-#include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "../utils/surfaced.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 #include "rtc_ice_transport.h"
 
 namespace python_webrtc {
@@ -53,53 +54,46 @@ namespace python_webrtc {
 
     webrtc::scoped_refptr<webrtc::DtlsTransportInterface> transport() { return _transport; }
 
-    void OnStateChange(webrtc::DtlsTransportInformation info) override;
+    void OnStateChange(webrtc::DtlsTransportInformation info) override RTC_RUN_ON(_factory->workerThread());
 
-    void OnError(webrtc::RTCError error) override;
+    void OnError(webrtc::RTCError error) override RTC_RUN_ON(_factory->workerThread());
 
-    // a closed connection fires no events of its transports, which show their current state
     void OnPeerConnectionClosed();
 
     std::shared_ptr<RTCIceTransport> GetIceTransport();
 
     webrtc::DtlsTransportState GetState();
 
-    // the DER certificates of the remote peer
-    std::vector<webrtc::Buffer> GetRemoteCertificates();
+    std::vector<webrtc::Buffer> GetRemoteDerCertificates();
 
-    // see Surfaced
     void SurfaceState(webrtc::DtlsTransportState state);
 
-    // see RTCIceTransport::StateEmitter
     using StateEmitter = bool(webrtc::DtlsTransportState previous, webrtc::DtlsTransportState state);
 
     void SetStateEmitter(std::function<StateEmitter> emitter);
 
-    webrtc::DtlsTransportState GetCurrentState();
+    webrtc::DtlsTransportState GetLiveState();
 
     void StateChanged(bool bound, webrtc::DtlsTransportState previous);
 
     void EmitStateChange(webrtc::DtlsTransportState state);
 
   private:
-    // on the network thread
-    void Stop();
+    void Stop() RTC_RUN_ON(_factory->workerThread());
 
-    // unregisters, unless a newer wrapper took the observer slot (on the network thread)
-    void Unobserve();
+    void Unobserve() RTC_RUN_ON(_factory->workerThread());
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::DtlsTransportInterface> _transport;
-    // a dtls transport runs over the same ice transport for its whole life
+    // libwebrtc: a DTLS transport runs over the same ICE transport for its whole life
     std::shared_ptr<RTCIceTransport> _iceTransport;
 
-    // accessed on the network thread only
-    bool _observing = false;
+    bool _observing RTC_GUARDED_BY(_factory->workerThread()) = false;
 
     std::mutex _mutex;
-    webrtc::DtlsTransportState _state;
+    webrtc::DtlsTransportState _state RTC_GUARDED_BY(_mutex);
     Surfaced<webrtc::DtlsTransportState> _surfacedState;
-    std::vector<webrtc::Buffer> _certificates;
+    std::vector<webrtc::Buffer> _certificates RTC_GUARDED_BY(_mutex);
     LockedFunction<StateEmitter> _stateEmitter;
   };
 

@@ -10,6 +10,7 @@
 #include "../exceptions.h"
 #include "../media/playout_audio_device.h"
 #include "../utils/dispatcher.h"
+#include "../utils/fork.h"
 #include "../utils/gil.h"
 #include "../utils/libwebrtc_thread.h"
 #include "../utils/network_socket_server.h"
@@ -46,7 +47,6 @@ namespace python_webrtc {
   bool PeerConnectionFactory::_started{false};
 
   namespace {
-    // NDEBUG compiles asserts out
     std::unique_ptr<webrtc::Thread> Started(std::unique_ptr<webrtc::Thread> thread, const char *name) {
       if (!thread || !thread->SetName(name, nullptr) || !thread->Start()) {
         throw RTCException(webrtc::RTCErrorType::INTERNAL_ERROR, std::string("Failed to start ") + name);
@@ -54,7 +54,7 @@ namespace python_webrtc {
       return thread;
     }
 
-    // a leaked session keeps libsrtp up: its self-tests (~1 ms) run again after its last session, so once, on a thread
+    // libwebrtc: libsrtp repeats its self-tests (~1 ms) once its last session is gone, so one is leaked
     class LibsrtpKeeper {
     public:
       LibsrtpKeeper() = default;
@@ -75,7 +75,6 @@ namespace python_webrtc {
         }
       }
 
-      // before a fork, so the child doesn't inherit libsrtp's lock held
       void Join() {
         if (_thread.joinable()) {
           _thread.join();
@@ -87,14 +86,13 @@ namespace python_webrtc {
       std::thread _thread;
     };
 
-    // under PeerConnectionFactory's mutex
-    LibsrtpKeeper &Libsrtp() {
+    LibsrtpKeeper &LibsrtpLocked() {
       static LibsrtpKeeper keeper;
       return keeper;
     }
   } // namespace
 
-  // webrtc::CreatePeerConnectionFactory without the RTC event log (holds every packet) or audio processing (no capture)
+  // libwebrtc: its CreatePeerConnectionFactory adds an event log, which holds every packet, and audio processing
   webrtc::PeerConnectionFactoryDependencies PeerConnectionFactory::Dependencies() {
     webrtc::PeerConnectionFactoryDependencies dependencies;
     dependencies.network_thread = _workerThread.get();
@@ -114,9 +112,10 @@ namespace python_webrtc {
   std::unique_ptr<webrtc::PortAllocator>
   PeerConnectionFactory::CreatePortAllocator(const webrtc::PeerConnectionInterface::RTCConfiguration &configuration,
                                              bool tcpListen) {
-    auto allocator = python_webrtc::CreatePortAllocator(webrtc::CreateEnvironment(_fieldTrials.CreateCopy()),
-                                                        _networkManager, _packetSocketFactory, tcpListen);
-    // as libwebrtc's factory does
+    auto allocator =
+        python_webrtc::CreatePortAllocator(webrtc::CreateEnvironment(_fieldTrials.CreateCopy()), _networkManager,
+                                           _packetSocketFactory, workerThread(), tcpListen);
+    // libwebrtc: the setup its own factory gives an allocator
     allocator->SetPortRange(configuration.port_allocator_config.min_port, configuration.port_allocator_config.max_port);
     allocator->set_flags(configuration.port_allocator_config.flags);
     return allocator;
@@ -124,15 +123,13 @@ namespace python_webrtc {
 
   PeerConnectionFactory::PeerConnectionFactory()
       : _fieldTrials(_trials), _networkIgnoreMask(_loopbackAllowed ? 0 : webrtc::kDefaultNetworkIgnoreMask) {
-    // the user's WebRTC-SetSocketReceiveBuffer, even Disabled, replaces the floor
-    const int receiveBuffer =
-        _fieldTrials.Contains("WebRTC-SetSocketReceiveBuffer") ? 0 : NetworkSocketServer::kReceiveBuffer;
+    const bool userChoosesReceiveBuffer = _fieldTrials.Contains("WebRTC-SetSocketReceiveBuffer");
+    const int receiveBuffer = userChoosesReceiveBuffer ? 0 : NetworkSocketServer::kReceiveBuffer;
     const bool siblings = !_fieldTrials.IsDisabled(NetworkSocketServer::kSiblingsTrial);
     _workerThread =
         Started(std::make_unique<webrtc::Thread>(std::make_unique<NetworkSocketServer>(receiveBuffer, siblings)),
                 "wrtc-network");
     _signalingThread = Started(webrtc::Thread::Create(), "wrtc-signaling");
-    // sanitizer builds check that these threads never enter Python
     _workerThread->PostTask(&TagNativeThread);
     _signalingThread->PostTask(&TagNativeThread);
 
@@ -141,7 +138,7 @@ namespace python_webrtc {
     _networkManager =
         std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(_fieldTrials.CreateCopy()), sockets);
     _packetSocketFactory = std::make_shared<webrtc::BasicPacketSocketFactory>(sockets);
-    // kept updating, so a connection after an idle gap doesn't enumerate the interfaces again
+    // libwebrtc: it enumerates the interfaces again once nothing updates them, so this never stops
     _workerThread->PostTask([networks = _networkManager.get()]() { networks->StartUpdating(); });
 
     _factory = webrtc::CreateModularPeerConnectionFactory(Dependencies());
@@ -179,7 +176,7 @@ namespace python_webrtc {
 
   std::shared_ptr<PeerConnectionFactory> PeerConnectionFactory::CreateLocked() {
 #ifdef __APPLE__
-    // libwebrtc runs its task queues on libdispatch, which crashes in the child of a fork
+    // os: libwebrtc runs its task queues on libdispatch, which crashes in the child of a fork
     if (Forks().load() > 0) {
       throw std::runtime_error(
           "python-webrtc can't be used in the child of a fork on macOS (libdispatch doesn't support "
@@ -187,7 +184,7 @@ namespace python_webrtc {
     }
 #endif
     InitializeSSL();
-    Libsrtp().Start();
+    LibsrtpLocked().Start();
     _started = true;
     return NativeObject::Create();
   }
@@ -195,7 +192,7 @@ namespace python_webrtc {
   void PeerConnectionFactory::SetFieldTrials(const std::string &trials) {
     const std::scoped_lock lock(_mutex);
     ThrowIfStarted("Field trials");
-    const auto parsed = FieldTrials::Parse(trials);
+    const auto parsed = FieldTrials::TryParse(trials);
     if (!parsed) {
       throw std::invalid_argument("Invalid field trials: '" + trials + "'");
     }
@@ -252,18 +249,19 @@ namespace python_webrtc {
     }
 
 #ifndef _WIN32
-    // libwebrtc threads don't survive a fork: the child forgets the factories (also runs before exec, keep it minimal)
+    // os: threads don't survive a fork, so the child forgets the factories; this also runs before every exec
     pthread_atfork(
-        []() {
+        []() RTC_EXCLUSIVE_LOCK_FUNCTION(_mutex, Dispatcher::QueueMutex()) {
           _mutex.lock();
-          Libsrtp().Join();
+          // race: joined, or the child may inherit libsrtp's lock held
+          LibsrtpLocked().Join();
           Dispatcher::LockForFork();
         },
-        []() {
+        []() RTC_UNLOCK_FUNCTION(_mutex, Dispatcher::QueueMutex()) {
           Dispatcher::UnlockAfterFork();
           _mutex.unlock();
         },
-        []() {
+        []() RTC_UNLOCK_FUNCTION(_mutex, Dispatcher::QueueMutex()) {
           Forks()++;
           _default.reset();
           Dispatcher::UnlockInForkedChild();

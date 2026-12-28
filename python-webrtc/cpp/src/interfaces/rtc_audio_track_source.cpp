@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -23,7 +25,7 @@ namespace python_webrtc {
 
   namespace {
 
-    // beyond these libwebrtc drops the audio a sender gets
+    // libwebrtc: it drops the audio a sender gets beyond these
     constexpr int kMaxEncodableRate = 192000;
     constexpr int kResampledRate = ContinuousResampler::kOutputRate;
     constexpr int kChunksPerSecond = 100;
@@ -41,8 +43,8 @@ namespace python_webrtc {
       return std::ranges::find(layouts, channels) != layouts.end();
     }
 
-    // as the Web Audio API mixes a layout it has no speakers for
-    std::vector<int16_t> FirstChannels(const std::vector<int16_t> &samples, size_t channels, size_t kept) {
+    // spec: the Web Audio API mixes a layout it has no speakers for this way
+    std::vector<int16_t> KeepFirstChannels(const std::vector<int16_t> &samples, size_t channels, size_t kept) {
       std::vector<int16_t> mixed;
       mixed.reserve(samples.size() / channels * kept);
       for (size_t frame = 0; frame < samples.size(); frame += channels) {
@@ -75,7 +77,7 @@ namespace python_webrtc {
     std::erase(_sinks, sink);
   }
 
-  void RTCAudioTrackSource::End() {
+  void RTCAudioTrackSource::EndOnSignalingThread() {
     if (!_ended.exchange(true)) {
       FireOnChanged();
     }
@@ -85,41 +87,48 @@ namespace python_webrtc {
                                         size_t frames, int64_t captureTimeMs) {
     const std::scoped_lock lock(_sinkMutex);
     const bool encodable = IsEncodableRate(sampleRate) && IsEncodableLayout(channels);
-    std::vector<int16_t> encoded;
-    int encodedRate = sampleRate;
-    size_t encodedChannels = channels;
-    size_t encodedFrames = frames;
+    std::optional<EncodableSamples> converted;
     for (auto *sink : _sinks) {
       if (encodable || LocalAudioSink::Is(*sink)) {
         sink->OnData(samples, bitsPerSample, sampleRate, channels, frames, captureTimeMs);
         continue;
       }
-      if (encoded.empty()) {
-        encoded.assign(static_cast<const int16_t *>(samples),
-                       static_cast<const int16_t *>(samples) + (frames * channels));
-        if (!IsEncodableLayout(channels)) {
-          encodedChannels = 2;
-          encoded = FirstChannels(encoded, channels, encodedChannels);
-        }
-        if (!HasEvenTenMsFrames(sampleRate)) {
-          const ContinuousResampler::Input input{.rate = sampleRate, .channels = encodedChannels};
-          if (!_unevenRateResampler || !_unevenRateResampler->Takes(input)) {
-            _unevenRateResampler = std::make_unique<ContinuousResampler>(input);
-          }
-          encoded = _unevenRateResampler->ResampleTenMs(encoded);
-          encodedRate = ContinuousResampler::kOutputRate;
-          encodedFrames = encoded.size() / encodedChannels;
-        } else if (!IsEncodableRate(sampleRate)) {
-          encodedRate = kResampledRate;
-          encodedFrames = static_cast<size_t>(encodedRate / kChunksPerSecond);
-          std::vector<int16_t> resampled(encodedFrames * encodedChannels);
-          _resampler.Resample(webrtc::InterleavedView<const int16_t>(encoded.data(), frames, encodedChannels),
-                              webrtc::InterleavedView<int16_t>(resampled.data(), encodedFrames, encodedChannels));
-          encoded = std::move(resampled);
-        }
+      if (!converted) {
+        converted = ToEncodable(static_cast<const int16_t *>(samples), sampleRate, channels, frames);
       }
-      sink->OnData(encoded.data(), bitsPerSample, encodedRate, encodedChannels, encodedFrames, captureTimeMs);
+      sink->OnData(converted->samples.data(), bitsPerSample, converted->sampleRate, converted->channels,
+                   converted->frames, captureTimeMs);
     }
+  }
+
+  RTCAudioTrackSource::EncodableSamples RTCAudioTrackSource::ToEncodable(const int16_t *samples, int sampleRate,
+                                                                         size_t channels, size_t frames) {
+    EncodableSamples encodable{.samples = std::vector<int16_t>(samples, samples + (frames * channels)),
+                               .sampleRate = sampleRate,
+                               .channels = channels,
+                               .frames = frames};
+    if (!IsEncodableLayout(channels)) {
+      encodable.channels = 2;
+      encodable.samples = KeepFirstChannels(encodable.samples, channels, encodable.channels);
+    }
+
+    if (!HasEvenTenMsFrames(sampleRate)) {
+      const ContinuousResampler::Input input{.rate = sampleRate, .channels = encodable.channels};
+      if (!_unevenRateResampler || !_unevenRateResampler->Takes(input)) {
+        _unevenRateResampler = std::make_unique<ContinuousResampler>(input);
+      }
+      encodable.samples = _unevenRateResampler->ResampleTenMs(encodable.samples);
+      encodable.sampleRate = ContinuousResampler::kOutputRate;
+      encodable.frames = encodable.samples.size() / encodable.channels;
+    } else if (!IsEncodableRate(sampleRate)) {
+      encodable.sampleRate = kResampledRate;
+      encodable.frames = static_cast<size_t>(kResampledRate / kChunksPerSecond);
+      std::vector<int16_t> resampled(encodable.frames * encodable.channels);
+      _resampler.Resample(webrtc::InterleavedView<const int16_t>(encodable.samples.data(), frames, encodable.channels),
+                          webrtc::InterleavedView<int16_t>(resampled.data(), encodable.frames, encodable.channels));
+      encodable.samples = std::move(resampled);
+    }
+    return encodable;
   }
 
   void RTCAudioTrackSource::StartMicrophone() {
@@ -127,22 +136,21 @@ namespace python_webrtc {
     constexpr auto interval = std::chrono::milliseconds(10);
     constexpr size_t frames = sampleRate * interval.count() / 1000;
     constexpr int bitsPerSample = 16;
-    // quiet noise (within 256 of silence), from a linear congruential generator (Numerical Recipes constants)
-    constexpr uint32_t multiplier = 1664525;
-    constexpr uint32_t increment = 1013904223;
+    constexpr uint32_t numericalRecipesMultiplier = 1664525;
+    constexpr uint32_t numericalRecipesIncrement = 1013904223;
     constexpr int seedShift = 16;
-    constexpr int amplitude = 256;
-    // the thread never holds a reference to the source, so the source isn't destroyed on it
-    auto tick = [this, samples = std::vector<int16_t>(frames), seed = uint32_t{1}]() mutable {
+    constexpr int quietAmplitude = 256;
+    // race: the thread holds no reference to the source, so the source isn't destroyed on it
+    auto pushNoise = [this, samples = std::vector<int16_t>(frames), seed = uint32_t{1}]() mutable {
       for (auto &sample : samples) {
-        seed = (seed * multiplier) + increment;
-        sample = static_cast<int16_t>((static_cast<int32_t>(seed >> seedShift) % (2 * amplitude)) - amplitude);
+        seed = (seed * numericalRecipesMultiplier) + numericalRecipesIncrement;
+        sample =
+            static_cast<int16_t>((static_cast<int32_t>(seed >> seedShift) % (2 * quietAmplitude)) - quietAmplitude);
       }
       PushSamples(samples.data(), bitsPerSample, sampleRate, 1, frames, webrtc::TimeMillis());
     };
-    _control = std::make_shared<SourceControl>();
-    _control->microphone = true;
-    _microphone.Start(interval, std::move(tick));
+    _device = std::make_shared<TrackDevice>(TrackDevice::Kind::kMicrophone);
+    _microphone.Start(interval, std::move(pushNoise));
   }
 
 } // namespace python_webrtc

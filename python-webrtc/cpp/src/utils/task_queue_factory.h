@@ -14,7 +14,6 @@
 
 namespace python_webrtc {
 
-  // libwebrtc's default queues, deletable from their own tasks
   std::unique_ptr<webrtc::TaskQueueFactory> CreateTaskQueueFactory();
 
 } // namespace python_webrtc

@@ -15,21 +15,21 @@ namespace python_webrtc {
     const std::unique_ptr<webrtc::SessionDescriptionInterface> owned(description);
     auto peerConnection = _peerConnection.lock();
     if (peerConnection) {
-      peerConnection->PrepareCreatedDescription(*owned);
+      peerConnection->PacketizeSFrameVideoRaw(*owned);
     }
     auto created = RTCSessionDescription::Wrap(owned.get());
     if (peerConnection) {
       peerConnection->SaveCreatedDescription(created.init());
     }
-    if (_created) {
-      _created(created);
+    if (_onCreated) {
+      _onCreated(created);
     } else {
-      _completion->Succeed(created);
+      _completion.Succeed(created);
     }
   }
 
   void CreateSessionDescriptionObserver::OnFailure(webrtc::RTCError error) {
-    _completion->Fail(RTCCallbackException(std::move(error)));
+    _completion.Fail(RTCCallbackException(std::move(error)));
   }
 
 } // namespace python_webrtc

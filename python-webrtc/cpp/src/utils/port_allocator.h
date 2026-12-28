@@ -14,14 +14,14 @@
 #include <api/packet_socket_factory.h>
 #include <p2p/base/port_allocator.h>
 #include <rtc_base/network.h>
+#include <rtc_base/thread.h>
 
 namespace python_webrtc {
 
-  // A connection's allocator: gathers again only on real network changes; network thread
   std::unique_ptr<webrtc::PortAllocator> CreatePortAllocator(const webrtc::Environment &env,
                                                              std::shared_ptr<webrtc::NetworkManager> networks,
                                                              std::shared_ptr<webrtc::PacketSocketFactory> sockets,
-                                                             bool tcpListen);
+                                                             webrtc::Thread *networkThread, bool tcpListen);
 
 } // namespace python_webrtc
 

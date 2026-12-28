@@ -13,10 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include <rtc_base/thread_annotations.h>
+
 namespace python_webrtc {
 
-  // Events emitted while held are kept, and emitted in order on release: an event mustn't come before one that
-  // it follows, like the candidates a local description starts gathering before the description is set
   class HeldEvents {
   public:
     void Hold() {
@@ -26,7 +26,7 @@ namespace python_webrtc {
 
     void Release() {
       const std::scoped_lock lock(_mutex);
-      // emitted under the lock, so that events emitted meanwhile come after these
+      // race: emitted under the lock, so that events emitted meanwhile come after these
       for (auto &emit : _events) {
         emit();
       }
@@ -39,7 +39,6 @@ namespace python_webrtc {
       return _held;
     }
 
-    // emits an event now, or on release while held
     template <typename F>
     void Emit(F &&emit) {
       {
@@ -54,8 +53,8 @@ namespace python_webrtc {
 
   private:
     std::mutex _mutex;
-    bool _held = false;
-    std::vector<std::function<void()>> _events;
+    bool _held RTC_GUARDED_BY(_mutex) = false;
+    std::vector<std::function<void()>> _events RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

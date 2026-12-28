@@ -17,15 +17,16 @@
 
 #include <api/rtp_sender_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include "../enums/enums.h"
 #include "../exceptions.h"
 #include "../media/frame_transformer_bridge.h"
 #include "../utils/mailbox.h"
 #include "../utils/native_object.h"
-#include "../utils/registry.h"
 #include "media_stream_track.h"
 #include "peer_connection_factory.h"
+#include "registry.h"
 #include "rtc_dtls_transport.h"
 #include "rtc_dtmf_sender.h"
 
@@ -46,10 +47,8 @@ namespace python_webrtc {
 
     webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender() { return _sender; }
 
-    // the connection of the sender, which knows what was negotiated for it; set by the connection
     void SetConnection(std::weak_ptr<RTCPeerConnection> connection);
 
-    // while it lives (replaceTrack chains an operation on it)
     std::shared_ptr<RTCPeerConnection> GetConnection();
 
     std::optional<std::shared_ptr<MediaStreamTrack>> GetTrack();
@@ -60,31 +59,27 @@ namespace python_webrtc {
 
     webrtc::MediaType GetKind();
 
-    // null for a video sender
     std::shared_ptr<RTCDTMFSender> GetDtmf();
 
     webrtc::RtpParameters GetParameters();
 
     void SetParameters(std::shared_ptr<Mailbox> mailbox, uint64_t token, const webrtc::RtpParameters &parameters);
 
-    // settable until a setParameters succeeds
     std::optional<webrtc::RtpParameters> GetLastParameters();
 
-    // the next getParameters returns new ones, if the transaction id matches (or none is given)
-    void ExpireParameters(const std::optional<std::string> &transactionId);
+    void ExpireParameters(const std::optional<std::string> &onlyOfTransactionId);
 
-    // setParameters needs a new getParameters
     void ClearParameters();
 
-    // false if the track can't be used, like one of another kind
-    bool ReplaceTrack(std::optional<std::reference_wrapper<MediaStreamTrack>> track);
+    using TrackIsUsable = bool;
+
+    TrackIsUsable ReplaceTrack(std::optional<std::reference_wrapper<MediaStreamTrack>> track);
 
     void SetStreams(const std::vector<std::string> &streamIds);
 
     void GetStats(std::shared_ptr<Mailbox> mailbox, uint64_t token);
 
-    // whether its transceiver is stopping or stopped (or gone), where the sender can't be changed anymore
-    bool IsTransceiverStopped();
+    bool IsTransceiverStoppingOrGone();
 
     static std::optional<webrtc::RtpCapabilities> GetCapabilities(const std::string &kind);
 
@@ -97,18 +92,18 @@ namespace python_webrtc {
   private:
     FrameSource TransformSource();
 
-    std::function<TransceiverState()> TransceiverStateGetter();
+    std::function<TransceiverState()> TransceiverStateGetter() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
 
     std::shared_ptr<PeerConnectionFactory> _factory;
     webrtc::scoped_refptr<webrtc::RtpSenderInterface> _sender;
 
     std::mutex _mutex;
-    std::weak_ptr<RTCPeerConnection> _connection;
-    std::optional<std::shared_ptr<MediaStreamTrack>> _knownTrack;
-    std::shared_ptr<RTCDtlsTransport> _transport;
-    std::shared_ptr<RTCDTMFSender> _dtmf;
-    std::optional<webrtc::RtpParameters> _lastParameters;
-    bool _lastParametersExpired = false;
+    std::weak_ptr<RTCPeerConnection> _connection RTC_GUARDED_BY(_mutex);
+    std::optional<std::shared_ptr<MediaStreamTrack>> _knownTrack RTC_GUARDED_BY(_mutex);
+    std::shared_ptr<RTCDtlsTransport> _transport RTC_GUARDED_BY(_mutex);
+    std::shared_ptr<RTCDTMFSender> _dtmf RTC_GUARDED_BY(_mutex);
+    std::optional<webrtc::RtpParameters> _lastParameters RTC_GUARDED_BY(_mutex);
+    bool _lastParametersExpired RTC_GUARDED_BY(_mutex) = false;
     TransformSlot _transform;
   };
 

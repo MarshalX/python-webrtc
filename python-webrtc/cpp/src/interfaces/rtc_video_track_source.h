@@ -20,15 +20,14 @@
 #include <api/video/video_adapter.h>
 #include <api/video/video_broadcaster.h>
 #include <api/video/video_frame.h>
+#include <rtc_base/thread_annotations.h>
 
 #include "../media/frame_buffer_pool.h"
-#include "../media/source_control.h"
+#include "../media/track_device.h"
 #include "../utils/paced_thread.h"
 
 namespace python_webrtc {
 
-  // A video source fed with frames by the application (webrtc.VideoTrackGenerator), or by its own synthetic camera
-  // (the video of webrtc.get_user_media), which draws a moving pattern on a thread of its own.
   class RTCVideoTrackSource : public webrtc::Notifier<webrtc::VideoTrackSourceInterface> {
   public:
     RTCVideoTrackSource(bool isScreencast, std::optional<bool> needsDenoising);
@@ -38,21 +37,18 @@ namespace python_webrtc {
     RTCVideoTrackSource(const RTCVideoTrackSource &) = delete;
     RTCVideoTrackSource &operator=(const RTCVideoTrackSource &) = delete;
 
-    // Starts the synthetic camera, or restarts it with another size and frame rate
     void StartCamera(int width, int height, double frameRate);
 
-    // whether it's the synthetic camera, and its size and frame rate
     bool IsCamera(int *width, int *height, double *frameRate);
 
-    // what reaches the camera from its tracks, once started
-    std::shared_ptr<SourceControl> control() { return _control; }
+    std::shared_ptr<TrackDevice> device() { return _device; }
 
     void PushFrame(const webrtc::VideoFrame &frame);
 
     SourceState state() const override { return _ended ? kEnded : kLive; }
 
-    // ends the tracks of the source; must be called on the signaling thread, where they observe it
-    void End();
+    // libwebrtc: the tracks observe their source on the signaling thread
+    void EndOnSignalingThread();
 
     bool remote() const override { return false; }
 
@@ -76,10 +72,9 @@ namespace python_webrtc {
     void RemoveEncodedSink(webrtc::VideoSinkInterface<webrtc::RecordableEncodedFrame> *sink) override {}
 
   private:
-    void DrawFrame(int width, int height, uint32_t frame);
+    void PushMovingPattern(int width, int height, uint32_t frame);
 
-    // to the sinks of enabled tracks
-    void Broadcast(const webrtc::VideoFrame &frame);
+    void BroadcastToEnabledTracks(const webrtc::VideoFrame &frame);
 
     bool IsBlackFrameDue();
 
@@ -90,25 +85,24 @@ namespace python_webrtc {
     FrameBufferPool _drawPool;
     FrameBufferPool _scalePool;
     webrtc::VideoBroadcaster _unadapted;
-    // sinks of disabled or ended tracks: a few black frames at the pace of the source, then one a second
     webrtc::VideoBroadcaster _blackBroadcaster;
     webrtc::VideoBroadcaster _blackUnadapted;
     std::mutex _sinksMutex;
-    std::map<webrtc::VideoSinkInterface<webrtc::VideoFrame> *, webrtc::VideoBroadcaster *> _sinks;
+    std::map<webrtc::VideoSinkInterface<webrtc::VideoFrame> *, webrtc::VideoBroadcaster *>
+        _sinks RTC_GUARDED_BY(_sinksMutex);
     std::atomic<int64_t> _lastBlackMs{0};
     std::atomic<int> _promptBlackFrames{0};
     std::atomic<int> _width{0};
     std::atomic<int> _height{0};
     std::atomic<bool> _ended{false};
 
-    std::shared_ptr<SourceControl> _control;
-    // guards the camera thread and what it was started with
+    std::shared_ptr<TrackDevice> _device;
     std::mutex _cameraMutex;
-    int _cameraWidth = 0;
-    int _cameraHeight = 0;
-    double _cameraFrameRate = 0;
-    // last, to be stopped before the rest is destroyed
-    std::unique_ptr<PacedThread> _camera;
+    int _cameraWidth RTC_GUARDED_BY(_cameraMutex) = 0;
+    int _cameraHeight RTC_GUARDED_BY(_cameraMutex) = 0;
+    double _cameraFrameRate RTC_GUARDED_BY(_cameraMutex) = 0;
+    // race: declared last, so that its thread stops before the rest is destroyed
+    std::unique_ptr<PacedThread> _camera RTC_GUARDED_BY(_cameraMutex);
   };
 
 } // namespace python_webrtc

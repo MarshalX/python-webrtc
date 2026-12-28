@@ -14,9 +14,12 @@ import functools
 
 import pytest
 
-from tests.aiortc.test_media import CONFIGURATION, TIMEOUT, close, local_description, negotiate, new_pair
-from tests.helpers import mistyped
+import webrtc
+from tests.aiortc.test_media import CONFIGURATION_WITHOUT_STUN, TIMEOUT, close, local_description, negotiate, new_pair
+from tests.helpers.typed import mistyped
+from tests.helpers.waiting import called, wait_until
 from webrtc.aiortc import (
+    AudioStreamTrack,
     InvalidStateError,
     RTCDataChannel,
     RTCDtlsTransport,
@@ -42,10 +45,66 @@ def connected(pc: RTCPeerConnection) -> asyncio.Event:
     return event
 
 
+@pytest.mark.parametrize('of_channel', [False, True])
+def test_a_refused_handler_is_not_registered(*, of_channel: bool) -> None:
+    """One of another loop, for an event the native object isn't listened for yet."""
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
+
+    def create() -> tuple[RTCPeerConnection, RTCPeerConnection | RTCDataChannel, str]:
+        pc = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
+        channel = pc.createDataChannel('chat')
+        return (pc, channel, 'message') if of_channel else (pc, pc, 'iceconnectionstatechange')
+
+    pc, emitter, event = first.run_until_complete(called(create))
+
+    with pytest.raises(webrtc.InvalidStateError, match='belongs to the event loop that used it first'):
+        second.run_until_complete(called(lambda: emitter.on(event, print)))
+    assert emitter.listeners(event) == []
+
+    first.run_until_complete(called(lambda: emitter.on(event, print)))
+    assert emitter.listeners(event) == [print]
+
+    first.run_until_complete(pc.close())
+    first.close()
+    second.close()
+
+
+def test_a_refused_handler_of_a_channel_keeps_those_of_another() -> None:
+    """The other one's handler was registered without a running loop, so it isn't listened for yet."""
+    first, second = asyncio.new_event_loop(), asyncio.new_event_loop()
+
+    def create() -> tuple[RTCPeerConnection, RTCPeerConnection, RTCDataChannel, RTCDataChannel]:
+        caller, callee = new_pair()
+        return caller, callee, caller.createDataChannel('chat'), caller.createDataChannel('other')
+
+    caller, callee, chat, other = first.run_until_complete(called(create))
+    received: list[str] = []
+    chat.on('message', received.append)
+
+    with pytest.raises(webrtc.InvalidStateError, match='belongs to the event loop that used it first'):
+        second.run_until_complete(called(lambda: other.on('message', print)))
+
+    async def receive() -> None:
+        @callee.on('datachannel')
+        def greet(channel: RTCDataChannel) -> None:
+            channel.send(channel.label)
+
+        try:
+            await negotiate(caller, callee)
+            await wait_until(lambda: received, 'the message')
+        finally:
+            await close(caller, callee)
+
+    first.run_until_complete(receive())
+    first.close()
+    second.close()
+    assert received == ['chat']
+
+
 @pytest.mark.asyncio
 async def test_offer_has_every_candidate() -> None:
     """The offer is complete once setLocalDescription returns."""
-    pc = RTCPeerConnection(CONFIGURATION)
+    pc = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
     try:
         pc.createDataChannel('chat')
         await pc.setLocalDescription(await pc.createOffer())
@@ -55,6 +114,46 @@ async def test_offer_has_every_candidate() -> None:
         assert 'a=end-of-candidates' in local_description(pc).sdp
     finally:
         await pc.close()
+
+
+@pytest.mark.asyncio
+async def test_media_sections_end_with_their_dtls_role() -> None:
+    """Applications read the role from the last line of a section."""
+    caller, callee = new_pair()
+    try:
+        caller.addTransceiver('audio')
+        caller.createDataChannel('chat')
+        await negotiate(caller, callee)
+
+        for description in (local_description(caller), local_description(callee)):
+            _session, *sections = description.sdp.split('\r\nm=')
+            last_lines = [section.splitlines()[-1] for section in sections]
+            assert len(last_lines) == 2
+            assert all(line.startswith('a=setup:') for line in last_lines)
+    finally:
+        await close(caller, callee)
+
+
+@pytest.mark.asyncio
+async def test_a_browser_gets_every_track_in_one_stream() -> None:
+    caller = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
+    browser = webrtc.RTCPeerConnection(webrtc.RTCConfiguration(ice_servers=[]))
+    stream_ids: list[list[str]] = []
+    browser.on('track', lambda event: stream_ids.append([stream.id for stream in event.streams]))
+    try:
+        caller.addTrack(AudioStreamTrack())
+        caller.addTransceiver(VideoStreamTrack())
+        offer = await caller.createOffer()
+
+        await browser.set_remote_description(webrtc.RTCSessionDescriptionInit(webrtc.RTCSdpType.offer, offer.sdp))
+        await wait_until(lambda: len(stream_ids) == 2, 'both tracks', TIMEOUT)
+
+        [audio_streams, video_streams] = stream_ids
+        assert len(audio_streams) == 1
+        assert audio_streams == video_streams
+    finally:
+        browser.close()
+        await caller.close()
 
 
 @pytest.mark.asyncio
@@ -92,7 +191,7 @@ async def test_messages_round_trip() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handler_errors() -> None:
+async def test_an_exception_of_a_handler_is_emitted_as_error() -> None:
     """An exception of a message handler is emitted as 'error', and later handlers still run."""
     caller, callee = new_pair()
     errors: list[Exception] = []
@@ -158,7 +257,7 @@ async def test_state_events_and_transports() -> None:
 
 
 @pytest.mark.asyncio
-async def test_close() -> None:
+async def test_a_repeated_close_emits_the_closed_states_once() -> None:
     """close() can be repeated and emits the closed states once, and the remote peer closes too."""
     caller, callee = new_pair()
     events: list[str] = []
@@ -192,7 +291,7 @@ async def test_close() -> None:
 
 
 @pytest.mark.asyncio
-async def test_overlapping_closes() -> None:
+async def test_a_second_close_waits_for_the_first() -> None:
     """A second close() waits for the first, which ends signaling before stopping the tracks."""
     caller, callee = new_pair()
     try:
@@ -218,13 +317,13 @@ async def test_overlapping_closes() -> None:
 
 def test_created_outside_a_loop() -> None:
     """A connection and its channel can be created, and handled, before a loop runs."""
-    caller = RTCPeerConnection(CONFIGURATION)
+    caller = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
     channel = caller.createDataChannel('chat')
     opens: list[str] = []
     channel.on('open', functools.partial(opens.append, 'open'))
 
     async def run() -> None:
-        callee = RTCPeerConnection(CONFIGURATION)
+        callee = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
         try:
             opened = asyncio.Event()
             channel.on('open', opened.set)
@@ -238,7 +337,7 @@ def test_created_outside_a_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lenient_candidates() -> None:
+async def test_early_candidates_are_kept_and_unknown_sections_ignored() -> None:
     """Candidates added before the remote description are kept, and unknown media sections are ignored."""
     caller, callee = new_pair()
     try:
@@ -270,9 +369,9 @@ async def test_lenient_candidates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_errors() -> None:
+async def test_bad_options_and_calls_raise_the_errors_of_aiortc() -> None:
     """Bad options and calls raise aiortc's errors."""
-    pc = RTCPeerConnection(CONFIGURATION)
+    pc = RTCPeerConnection(CONFIGURATION_WITHOUT_STUN)
     try:
         with pytest.raises(ValueError, match='both'):
             pc.createDataChannel('chat', maxPacketLifeTime=1, maxRetransmits=1)

@@ -30,18 +30,18 @@ def _in_package(name: str, package: str) -> bool:
 class _Loader(importlib.abc.Loader):
     def __init__(self, target: str) -> None:
         self._target = target
-        self._spec: ModuleSpec | None = None
+        self._original_spec: ModuleSpec | None = None
 
     @override
     def create_module(self, spec: ModuleSpec) -> ModuleType:
         module = importlib.import_module(self._target)
-        self._spec = module.__spec__
+        self._original_spec = module.__spec__
         return module
 
     @override
     def exec_module(self, module: ModuleType) -> None:
-        # its relative imports read its own spec
-        module.__spec__ = self._spec
+        # cpython: the import system has set the alias's spec, which the module's relative imports would read
+        module.__spec__ = self._original_spec
 
 
 class ModuleAlias(importlib.abc.MetaPathFinder):

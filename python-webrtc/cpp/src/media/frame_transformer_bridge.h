@@ -20,6 +20,7 @@
 
 #include <api/frame_transformer_interface.h>
 #include <api/scoped_refptr.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 
@@ -40,7 +41,7 @@ namespace python_webrtc {
 
     bool TakeOwnership() { return !_owned.exchange(true); }
 
-    // on a libwebrtc thread: the frame goes back with bridge.Output(), or is dropped
+    // libwebrtc: called on its threads, a frame goes back with bridge.Output() or is dropped
     virtual void Transform(std::unique_ptr<webrtc::TransformableFrameInterface> frame) = 0;
 
     virtual void Associate(webrtc::scoped_refptr<FrameTransformerBridge> bridge) = 0;
@@ -53,17 +54,14 @@ namespace python_webrtc {
     std::atomic<bool> _owned{false};
   };
 
-  // the functions hold the sender or receiver weakly, and do nothing once it's gone
   struct FrameSource {
-    enum class KeyFrameResult : uint8_t { kRequested, kUnknownRid };
-
     bool sender = false;
     bool video = false;
-    std::function<KeyFrameResult(const std::vector<std::string> &)> generateKeyFrame;
+    std::function<bool(const std::vector<std::string> &)> generateKeyFrame;
     std::function<void()> sendKeyFrameRequest;
   };
 
-  // Owned by libwebrtc, which destroys it on its threads: counted like a NativeObject, but not one
+  // libwebrtc: it owns the bridge and destroys it on its threads, so this counts like a NativeObject but isn't one
   class FrameTransformerBridge : public webrtc::FrameTransformerInterface {
   public:
     static constexpr const char *kName = "FrameTransformerBridge";
@@ -77,7 +75,7 @@ namespace python_webrtc {
 
     [[nodiscard]] const FrameSource &Source() const { return _source; }
 
-    // identifies the bridge for the frames it gives, never reused (unlike its address)
+    // race: never reused, unlike an address, so a late frame doesn't match a newer bridge
     [[nodiscard]] uint64_t Id() const { return _id; }
 
     void SetTransform(std::shared_ptr<RtpTransform> transform);
@@ -101,10 +99,10 @@ namespace python_webrtc {
     const uint64_t _id;
 
     std::mutex _mutex;
-    std::shared_ptr<RtpTransform> _transform;
-    webrtc::scoped_refptr<webrtc::TransformedFrameCallback> _callback;
-    // video streams register one per SSRC (simulcast layers)
-    std::map<uint32_t, webrtc::scoped_refptr<webrtc::TransformedFrameCallback>> _sinkCallbacks;
+    std::shared_ptr<RtpTransform> _transform RTC_GUARDED_BY(_mutex);
+    webrtc::scoped_refptr<webrtc::TransformedFrameCallback> _callback RTC_GUARDED_BY(_mutex);
+    // libwebrtc: video streams register one per SSRC (simulcast layers)
+    std::map<uint32_t, webrtc::scoped_refptr<webrtc::TransformedFrameCallback>> _callbackBySsrc RTC_GUARDED_BY(_mutex);
   };
 
   class TransformSlot {
@@ -118,19 +116,20 @@ namespace python_webrtc {
 
     std::shared_ptr<RtpTransform> Get();
 
-    // Returns the transform it replaced, which a Get() before it may miss. Calls libwebrtc: without the GIL
-    std::shared_ptr<RtpTransform>
-    Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
-        const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install);
+    using ReplacedTransform = std::shared_ptr<RtpTransform>;
+
+    // race: returns the replaced transform, as a Get() before the call may miss it
+    ReplacedTransform Set(const std::shared_ptr<RtpTransform> &transform, const std::function<FrameSource()> &source,
+                          const std::function<void(const webrtc::scoped_refptr<FrameTransformerBridge> &)> &install);
 
     void Release();
 
   private:
-    // setters run one at a time, so transforms are associated in the order they're set
+    // race: setters run one at a time, so transforms are associated in the order they're set
     std::mutex _setMutex;
     std::mutex _mutex;
-    std::shared_ptr<RtpTransform> _transform;
-    webrtc::scoped_refptr<FrameTransformerBridge> _bridge;
+    std::shared_ptr<RtpTransform> _transform RTC_GUARDED_BY(_mutex);
+    webrtc::scoped_refptr<FrameTransformerBridge> _bridge RTC_GUARDED_BY(_mutex);
   };
 
 } // namespace python_webrtc

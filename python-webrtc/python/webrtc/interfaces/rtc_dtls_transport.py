@@ -9,17 +9,22 @@
 
 from __future__ import annotations
 
-from typing import Callable, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Callable, Literal, TypeVar, cast, overload
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import RTCDtlsTransportState
-from webrtc.exceptions import _event_error
-from webrtc.models.events import Event, RTCErrorEvent, RTCErrorEventInit
-from webrtc.utils.events import AnyHandler, EventTarget, HandlerDecorator
+from webrtc.interfaces.native_events import event_error
+from webrtc.interfaces.rtc_ice_transport import RTCIceTransport
+from webrtc.models.events import RTCErrorEvent, RTCErrorEventInit
+from webrtc.runtime.event_target import EventTarget, HandlerDecorator
+from webrtc.runtime.handlers import AnyHandler
+from webrtc.runtime.native_object import WebRTCObject
+
+if TYPE_CHECKING:
+    import webrtc
+    from webrtc.runtime.event import Event
 
 _DtlsTransportEvent = Literal['statechange', 'error']
 _R = TypeVar('_R')
@@ -41,6 +46,7 @@ class RTCDtlsTransport(WebRTCObject[wrtc.RTCDtlsTransport], EventTarget[_DtlsTra
     __slots__ = ()
 
     _class = wrtc.RTCDtlsTransport
+    _final_events = frozenset({'statechange'})
 
     @overload
     def on(self, name: Literal['statechange'], handler: None = None) -> HandlerDecorator[Event]: ...
@@ -75,8 +81,7 @@ class RTCDtlsTransport(WebRTCObject[wrtc.RTCDtlsTransport], EventTarget[_DtlsTra
         return self._add(name, handler, once=True)
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
-        # the state changes along with its event
+    def _apply_event(self, name: str, *args: object) -> None:
         if name == 'statechange':
             (state,) = cast('tuple[RTCDtlsTransportState]', args)
             self._native_obj._surfaceState(state)
@@ -85,16 +90,12 @@ class RTCDtlsTransport(WebRTCObject[wrtc.RTCDtlsTransport], EventTarget[_DtlsTra
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
         if name == 'error':
             (error,) = cast('tuple[wrtc.RTCCallbackException]', args)
-            return RTCErrorEvent(name, RTCErrorEventInit(_event_error(error)))
+            return RTCErrorEvent(name, RTCErrorEventInit(event_error(error)))
         return super()._create_event(name, *args)
 
     @override
-    def _activity(self) -> str | None:
-        state = self.state
-        closed = state in {RTCDtlsTransportState.closed, RTCDtlsTransportState.failed} or not self._open()
-        if closed or len(self.event_names()) == 0:
-            return None
-        return f'{state.value} with handlers'
+    def _over(self) -> bool:
+        return self.state in {RTCDtlsTransportState.closed, RTCDtlsTransportState.failed} or not self._open()
 
     @property
     def ice_transport(self) -> webrtc.RTCIceTransport:
@@ -102,7 +103,7 @@ class RTCDtlsTransport(WebRTCObject[wrtc.RTCDtlsTransport], EventTarget[_DtlsTra
 
         See :mdn:`RTCDtlsTransport/iceTransport`.
         """
-        return webrtc.RTCIceTransport._wrap(self._native_obj.iceTransport, connection=self._connection)
+        return RTCIceTransport._wrap(self._native_obj.iceTransport, connection=self._connection)
 
     @property
     def state(self) -> webrtc.RTCDtlsTransportState:

@@ -18,7 +18,7 @@ from typing_extensions import override
 
 from webrtc.enums import EncodedVideoChunkType
 from webrtc.exceptions import DataCloneError
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
@@ -139,7 +139,7 @@ class RTCEncodedVideoFrameOptions(Dictionary):
 
     metadata: RTCEncodedVideoFrameMetadata | None = None
 
-    _dictionaries: ClassVar = {'metadata': RTCEncodedVideoFrameMetadata}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'metadata': RTCEncodedVideoFrameMetadata}
 
 
 @dataclass
@@ -155,14 +155,14 @@ class RTCEncodedAudioFrameOptions(Dictionary):
 
     metadata: RTCEncodedAudioFrameMetadata | None = None
 
-    _dictionaries: ClassVar = {'metadata': RTCEncodedAudioFrameMetadata}
+    _nested_types: ClassVar[dict[str, type[Dictionary]]] = {'metadata': RTCEncodedAudioFrameMetadata}
 
 
+_T = TypeVar('_T')
 _MetadataT = TypeVar('_MetadataT', bound=RTCEncodedFrameMetadata)
 
 
 def _merged_metadata(original: _MetadataT, overrides: _MetadataT | None) -> _MetadataT:
-    """A deep copy of the metadata, with each member the overrides set replacing the original one."""
     merged = copy.deepcopy(original)
     if overrides is None:
         return merged
@@ -174,56 +174,86 @@ def _merged_metadata(original: _MetadataT, overrides: _MetadataT | None) -> _Met
     return merged
 
 
+def _set_once(owner: object, name: str, value: _T) -> _T:
+    # cpython: dict.setdefault() is atomic, so threads setting it at the same time all get the first value
+    first_value: _T = vars(owner).setdefault(name, value)
+    return first_value
+
+
+class _Payload:
+    loaded_data: bytearray | None = None
+
+    def __init__(self, native: wrtc.RTCEncodedFrame) -> None:
+        self._native = native
+
+    @classmethod
+    def of(cls, data: bytearray) -> Self:
+        payload = cls.__new__(cls)
+        payload.loaded_data = data
+        return payload
+
+    def load(self) -> bytearray:
+        loaded_data = self.loaded_data
+        if loaded_data is not None:
+            return loaded_data
+        return _set_once(self, 'loaded_data', self._native.getData())
+
+
 class _RTCEncodedFrame(Generic[_MetadataT]):
     _metadata_class: type[_MetadataT]
 
     _native: wrtc.RTCEncodedFrame | None
-    _payload: bytearray | None
+    _payload: _Payload | None = None
     _metadata: _MetadataT
-    # the sender or receiver the frame came from (see RTCRtpScriptTransformer), 0 for a constructed frame
-    _owner: int
-    _counter: int
-    # given up to libwebrtc by a write, like a transferred ArrayBuffer
+    _source_id: int | None
+    _read_order: int
     _detached: bool
 
     def _init_copy(self, original_frame: _RTCEncodedFrame[_MetadataT], metadata: _MetadataT | None) -> None:
         if not isinstance(original_frame, type(self)):
             msg = f'original_frame must be an {type(self).__name__}, not {type(original_frame).__name__}'
             raise TypeError(msg)
-        if original_frame._detached:
+
+        payload = bytearray(original_frame.data)
+        written_before_or_during_the_copy = original_frame._detached
+        if written_before_or_during_the_copy:
             msg = 'The data of the original frame was written to its sender or receiver'
             raise DataCloneError(msg)
 
         merged = _merged_metadata(original_frame._metadata, metadata)
         self._native = None
-        self._payload = bytearray(original_frame.data)
+        self._payload = _Payload.of(payload)
         self._metadata = merged
-        self._owner = 0
-        self._counter = 0
+        self._source_id = None
+        self._read_order = 0
         self._detached = False
 
     @classmethod
-    def _from_native(cls, native: wrtc.RTCEncodedFrame, owner: int, counter: int) -> Self:
+    def _from_native(cls, native: wrtc.RTCEncodedFrame, source_id: int | None = None, read_order: int = 0) -> Self:
         frame = cls.__new__(cls)
-        values = native.getMetadata()
+        native_metadata = native.getMetadata()
         frame._native = native
-        frame._payload = None
-        frame._metadata = cls._metadata_class.from_json(values)
-        frame._owner = owner
-        frame._counter = counter
+        frame._payload = _Payload(native)
+        frame._metadata = cls._metadata_class.from_json(native_metadata)
+        frame._source_id = source_id
+        frame._read_order = read_order
         frame._detached = False
-        frame._init_native(values)
+        frame._read_type_specific(native_metadata)
         return frame
 
-    def _init_native(self, values: dict[str, object]) -> None:
-        """Takes what the metadata dataclass doesn't have from the native metadata."""
+    def _read_type_specific(self, native_metadata: dict[str, object]) -> None:
+        pass
 
-    def _detach(self) -> tuple[wrtc.RTCEncodedFrame | None, bytearray | None]:
-        native, payload = self._native, self._payload
-        self._native = None
-        self._payload = None
+    def _write_to(self, transformer: wrtc.RTCRtpScriptTransform) -> None:
         self._detached = True
-        return native, payload
+        native = self._native
+        self._native = None
+        # cpython: dict.pop() is atomic, so a payload assigned at the same time is either taken or stays
+        payload: _Payload | None = vars(self).pop('_payload', None)
+        if native is None:
+            return
+        data_if_read = payload.loaded_data if payload is not None else None
+        _ = transformer.write(native, data_if_read)
 
     @property
     def data(self) -> bytearray:
@@ -237,14 +267,15 @@ class _RTCEncodedFrame(Generic[_MetadataT]):
         Raises:
             TypeError: If the value set isn't a contiguous buffer.
         """
-        if self._payload is None:
-            self._payload = self._native.getData() if self._native is not None else bytearray()
-        return self._payload
+        payload = self._payload
+        if payload is None:
+            payload = _set_once(self, '_payload', _Payload.of(bytearray()))
+        return payload.load()
 
     @data.setter
     def data(self, value: Buffer) -> None:
         if isinstance(value, bytearray):
-            self._payload = value
+            self._payload = _Payload.of(value)
             return
         try:
             view = memoryview(value)
@@ -256,7 +287,7 @@ class _RTCEncodedFrame(Generic[_MetadataT]):
             raise TypeError(msg)
 
         contents = view.cast('B') if view.ndim == 1 else view.tobytes()
-        self._payload = bytearray(contents)
+        self._payload = _Payload.of(bytearray(contents))
 
     def _copied_metadata(self) -> _MetadataT:
         return copy.deepcopy(self._metadata)
@@ -293,9 +324,10 @@ class RTCEncodedVideoFrame(_RTCEncodedFrame[RTCEncodedVideoFrameMetadata]):
         self._type = original_frame._type
 
     @override
-    def _init_native(self, values: dict[str, object]) -> None:
-        self._type = EncodedVideoChunkType.key if values.get('keyFrame') is True else EncodedVideoChunkType.delta
-        rid = values.get('rid')
+    def _read_type_specific(self, native_metadata: dict[str, object]) -> None:
+        is_key_frame = native_metadata.get('keyFrame') is True
+        self._type = EncodedVideoChunkType.key if is_key_frame else EncodedVideoChunkType.delta
+        rid = native_metadata.get('rid')
         self._rid = rid if isinstance(rid, str) else None
 
     @property

@@ -29,8 +29,7 @@ PIXEL_FORMATS = [
 ]  # fmt: skip
 SAMPLE_FORMATS = ['u8', 's16', 's32', 'f32', 'u8-planar', 's16-planar', 's32-planar', 'f32-planar', 'f64', '']
 MATRICES = ['', 'rgb', 'bt709', 'bt470bg', 'smpte170m', 'bt2020-ncl', 'unknown']
-# pybind11 raises TypeError for arguments it can't convert (negative or too large for size_t, overflowing int)
-EXPECTED = (TypeError, ValueError, RuntimeError, BufferError)
+ERRORS_OF_BAD_ARGUMENTS = (TypeError, ValueError, RuntimeError, BufferError)
 
 
 def frame(inp: Input) -> wrtc.VideoFrameBuffer:
@@ -109,7 +108,7 @@ def audio(inp: Input) -> None:
 
 def test_one_input(data: bytes) -> None:
     inp = Input(data)
-    with contextlib.suppress(*EXPECTED):
+    with contextlib.suppress(*ERRORS_OF_BAD_ARGUMENTS):
         if inp.flag():
             video(inp)
         else:

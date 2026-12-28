@@ -24,8 +24,7 @@ from tests.idl.spec import load
 logger = logging.getLogger(__name__)
 
 
-def _mark(item: str, changed: set[str]) -> str:
-    """+ for a new difference, - for a gone one."""
+def _plus_if_new_minus_if_gone(item: str, changed: set[str]) -> str:
     if f'+ {item}' in changed:
         return '+'
     if f'- {item}' in changed:
@@ -41,7 +40,7 @@ def report(differences: dict[str, list[str]]) -> None:
         changed = set(expectations.mismatches(wanted, found))
         logger.info(name)
         for item in sorted(set(found) | set(wanted)):
-            logger.info('  %s %s', _mark(item, changed), item)
+            logger.info('  %s %s', _plus_if_new_minus_if_gone(item, changed), item)
 
     total = sum(map(len, differences.values()))
     logger.info('%d differences in %d definitions', total, len(differences))

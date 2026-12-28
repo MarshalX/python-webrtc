@@ -294,7 +294,6 @@
     },
     "webrtc-encoded-transform/script-metadata-transform.https.html": {
       "audio frame: timestamp (renamed to metadata.rtpTimestamp": "FAIL",
-      "audio metadata: senderCaptureTimeOffset": "FAIL",
       "video frame: timestamp (renamed to metadata.rtpTimestamp": "FAIL"
     },
     "webrtc-encoded-transform/script-transform-generateKeyFrame.https.html": {

@@ -24,7 +24,7 @@ namespace python_webrtc {
         .def_property_readonly("_id", &RTCCertificate::Id)
         .def_static("generate", &RTCCertificate::Generate, nogil(), pybind11::arg("keyType"),
                     pybind11::arg("modulusLength"), pybind11::arg("publicExponent"), pybind11::arg("expires"))
-        .def_property_readonly("expires", &RTCCertificate::Expires)
+        .def_property_readonly("expires", &RTCCertificate::ExpiresMs)
         .def("fingerprints", &RTCCertificate::Fingerprints);
   }
 

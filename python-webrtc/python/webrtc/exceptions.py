@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import wrtc
 from webrtc.enums import RTCErrorDetailType
-from webrtc.models.dictionary import Dictionary
+from webrtc.utils.dictionary import Dictionary
 from webrtc.utils.names import Alias, alias
 
 if TYPE_CHECKING:
@@ -209,8 +209,7 @@ class RTCError(OperationError):
     httpRequestStatusCode: ClassVar[Alias[int | None]] = alias('http_request_status_code')
 
 
-# the W3C error names for libwebrtc's RTCErrorType values
-_BY_RTC_ERROR_TYPE = {
+_ERRORS_BY_RTC_ERROR_TYPE = {
     'UNSUPPORTED_OPERATION': OperationError,
     'UNSUPPORTED_PARAMETER': InvalidAccessError,
     'INVALID_PARAMETER': InvalidAccessError,
@@ -232,21 +231,11 @@ def _from_native(
     sctp_cause_code: int | None,
     sdp_line_number: int | None,
 ) -> RTCException:
-    """Creates the exception for a webrtc::RTCError, called from cpp/src/exceptions.cpp."""
     if error_type == 'OPERATION_ERROR_WITH_DATA' or detail is not None:
         if detail is None:
             detail = RTCErrorDetailType.data_channel_failure
         init = RTCErrorInit(detail, sctp_cause_code=sctp_cause_code, sdp_line_number=sdp_line_number)
         return RTCError(init, message)
 
-    error_class = _BY_RTC_ERROR_TYPE.get(error_type, OperationError)
+    error_class = _ERRORS_BY_RTC_ERROR_TYPE.get(error_type, OperationError)
     return error_class(message)
-
-
-def _event_error(native: wrtc.RTCCallbackException) -> RTCError:
-    """The error of an ``error`` event. Channels and transports fail with errors that carry a detail."""
-    error = native.toPython()
-    if not isinstance(error, RTCError):
-        msg = f'an error event carries an RTCError, not {type(error).__name__}'
-        raise TypeError(msg)
-    return error

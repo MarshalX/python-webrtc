@@ -8,7 +8,6 @@
 #include "rtc_peer_connection.h"
 
 #include <algorithm>
-#include <map>
 #include <set>
 #include <type_traits>
 
@@ -18,7 +17,6 @@
 
 #include "../../utils/libwebrtc_thread.h"
 #include "../peer_connection_factory.h"
-#include "stats_collector_callback.h"
 
 namespace python_webrtc {
 
@@ -40,27 +38,13 @@ namespace python_webrtc {
       return nullptr;
     }
 
-    // The media section a transceiver negotiated, in the current remote (for the sender) or local (for the receiver)
-    // description; null until it's negotiated, and when it's rejected. On the signaling thread.
     const webrtc::MediaContentDescription *
-    negotiatedContent(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc,
-                      const webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> &transceiver, bool remote) {
+    acceptedContent(const webrtc::SessionDescriptionInterface *description,
+                    const webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> &transceiver) {
       auto mid = transceiver ? transceiver->mid() : std::nullopt;
-      const auto *description = remote ? pc->current_remote_description() : pc->current_local_description();
       const auto *content =
           mid && (description != nullptr) ? description->description()->GetContentByName(*mid) : nullptr;
       return (content != nullptr) && !content->rejected ? content->media_description() : nullptr;
-    }
-
-    std::map<std::string, std::string>
-    remoteTrackIds(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface> &pc) {
-      std::map<std::string, std::string> ids;
-      for (const auto &transceiver : pc->GetTransceivers()) {
-        if (auto mid = transceiver->mid()) {
-          ids.emplace(std::move(*mid), transceiver->receiver()->track()->id());
-        }
-      }
-      return ids;
     }
 
     bool isSupported(const webrtc::Codec &codec, const webrtc::RtpCapabilities &capabilities, webrtc::MediaType kind) {
@@ -71,9 +55,8 @@ namespace python_webrtc {
       });
     }
 
-    // the codecs of a media section this side can use (the remote peer may list unknown ones)
-    std::vector<webrtc::RtpCodecParameters> supportedCodecs(const webrtc::MediaContentDescription &content,
-                                                            const webrtc::RtpCapabilities &capabilities) {
+    std::vector<webrtc::RtpCodecParameters> usableCodecs(const webrtc::MediaContentDescription &content,
+                                                         const webrtc::RtpCapabilities &capabilities) {
       std::set<int> kept;
       for (const auto &codec : content.codecs()) {
         if (codec.GetResiliencyType() != webrtc::Codec::ResiliencyType::kRtx &&
@@ -83,11 +66,11 @@ namespace python_webrtc {
       }
       std::vector<webrtc::RtpCodecParameters> codecs;
       for (const auto &codec : content.codecs()) {
-        // a retransmission codec goes with the codec it retransmits
-        int associated = 0;
+        int retransmitted = 0;
         const bool rtx = codec.GetResiliencyType() == webrtc::Codec::ResiliencyType::kRtx;
         const auto *associatedParam = static_cast<const char *>(webrtc::kCodecParamAssociatedPayloadType);
-        if (rtx ? codec.GetParam(associatedParam, &associated) && kept.contains(associated) : kept.contains(codec.id)) {
+        if (rtx ? codec.GetParam(associatedParam, &retransmitted) && kept.contains(retransmitted)
+                : kept.contains(codec.id)) {
           codecs.push_back(codec.ToCodecParameters());
         }
       }
@@ -99,17 +82,9 @@ namespace python_webrtc {
   TransceiverState
   RTCPeerConnection::ShownTransceiver(RTCRtpSender &sender,
                                       const webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> &transceiver) {
-    bool bound = false;
-    {
-      const std::scoped_lock lock(_descriptionsMutex);
-      bound = IsBound() && _shown;
-      if (bound) {
-        auto it = std::ranges::find_if(_shown->transceivers,
-                                       [&](const TransceiverView &view) { return view.sender.get() == &sender; });
-        if (it != _shown->transceivers.end()) {
-          return it->state;
-        }
-      }
+    const auto shown = IsBound() ? _descriptionViews.TransceiverOf(sender) : DescriptionViews::ShownTransceiver();
+    if (shown.state) {
+      return *shown.state;
     }
     auto pc = connection();
     auto current = BlockingCallOn(_factory->signalingThread(), [&]() {
@@ -119,47 +94,21 @@ namespace python_webrtc {
       }
       return found ? TransceiverState::Of(*found) : TransceiverState::Gone();
     });
-    if (bound && !current.stopped) {
-      // added since: only a description negotiates it, along with a snapshot
+    const bool addedAfterSnapshot = shown.showsSnapshot && !current.stopped;
+    if (addedAfterSnapshot) {
       return {.stopping = current.stopping};
     }
-    // or gone, stopped for good
     return current;
   }
 
   void RTCPeerConnection::ExpireParameters() {
-    std::vector<std::shared_ptr<RTCRtpSender>> senders;
-    {
-      const TrackedLock lock(_wrappersMutex);
-      for (const auto &entry : _senders) {
-        senders.push_back(entry.second);
-      }
-      for (const auto &entry : _transceivers) {
-        senders.push_back(entry.second->GetSender());
-      }
-    }
-    for (const auto &sender : senders) {
+    for (const auto &sender : _wrappers.Senders()) {
       sender->ExpireParameters(std::nullopt);
     }
   }
 
-  void RTCPeerConnection::ShowTransceivers(const std::function<void(TransceiverView &)> &change) {
-    auto changeAll = [&](DescriptionsSnapshot &snapshot) {
-      for (auto &view : snapshot.transceivers) {
-        change(view);
-      }
-    };
-    const std::scoped_lock lock(_descriptionsMutex);
-    if (_shown) {
-      changeAll(*_shown);
-    }
-    for (auto &entry : _snapshots) {
-      changeAll(entry.second);
-    }
-  }
-
   void RTCPeerConnection::ShowStopping(const RTCRtpSender &sender) {
-    ShowTransceivers([&](TransceiverView &view) {
+    _descriptionViews.ChangeTransceivers([&](DescriptionViews::TransceiverView &view) {
       if (view.sender.get() == &sender) {
         view.state.stopping = true;
       }
@@ -175,13 +124,15 @@ namespace python_webrtc {
       return {};
     }
     return BlockingCallOn(_factory->signalingThread(), [&]() {
-      const auto *content = negotiatedContent(pc, transceiverOf(pc, endpoint), sending);
+      const auto transceiver = transceiverOf(pc, endpoint);
+      const auto *content =
+          acceptedContent(sending ? pc->current_remote_description() : pc->current_local_description(), transceiver);
       if (content == nullptr) {
         return std::vector<webrtc::RtpCodecParameters>();
       }
       auto factory = _factory->factory();
-      return supportedCodecs(*content, sending ? factory->GetRtpSenderCapabilities(content->type())
-                                               : factory->GetRtpReceiverCapabilities(content->type()));
+      return usableCodecs(*content, sending ? factory->GetRtpSenderCapabilities(content->type())
+                                            : factory->GetRtpReceiverCapabilities(content->type()));
     });
   }
 
@@ -202,51 +153,9 @@ namespace python_webrtc {
       return {};
     }
     return BlockingCallOn(_factory->signalingThread(), [&]() {
-      const auto *content = negotiatedContent(pc, transceiverOf(pc, receiver), false);
+      const auto *content = acceptedContent(pc->current_local_description(), transceiverOf(pc, receiver));
       return content ? content->rtp_header_extensions() : std::vector<webrtc::RtpExtension>();
     });
-  }
-
-  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> RTCPeerConnection::StatsConnection(Completion &completion) {
-    auto pc = connection();
-    if (!pc) {
-      pc = closedConnection();
-    }
-    if (!pc) {
-      completion.Fail(RTCCallbackException(closedError("getStats")));
-    }
-    return pc;
-  }
-
-  void RTCPeerConnection::GetStats(std::shared_ptr<Mailbox> mailbox, uint64_t token) {
-    Completion completion(std::move(mailbox), token);
-    if (auto pc = StatsConnection(completion)) {
-      BlockingCallOn(_factory->signalingThread(), [&]() {
-        pc->ClearStatsCache();
-        pc->GetStats(webrtc::make_ref_counted<StatsCollectorCallback>(std::move(completion), remoteTrackIds(pc)).get());
-      });
-    }
-  }
-
-  void RTCPeerConnection::CollectStats(const webrtc::scoped_refptr<webrtc::RtpSenderInterface> &sender,
-                                       Completion completion) {
-    if (auto pc = StatsConnection(completion)) {
-      BlockingCallOn(_factory->signalingThread(), [&]() {
-        pc->ClearStatsCache();
-        pc->GetStats(sender, webrtc::make_ref_counted<StatsCollectorCallback>(std::move(completion)));
-      });
-    }
-  }
-
-  void RTCPeerConnection::CollectStats(const webrtc::scoped_refptr<webrtc::RtpReceiverInterface> &receiver,
-                                       Completion completion) {
-    if (auto pc = StatsConnection(completion)) {
-      BlockingCallOn(_factory->signalingThread(), [&]() {
-        pc->ClearStatsCache();
-        pc->GetStats(receiver,
-                     webrtc::make_ref_counted<StatsCollectorCallback>(std::move(completion), remoteTrackIds(pc)));
-      });
-    }
   }
 
 } // namespace python_webrtc

@@ -19,6 +19,7 @@
 #include <p2p/base/port_allocator.h>
 #include <rtc_base/network.h>
 #include <rtc_base/thread.h>
+#include <rtc_base/thread_annotations.h>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -28,7 +29,6 @@
 
 namespace python_webrtc {
 
-  // Owned by every wrapper created with it, it's destroyed together with the last of them.
   class PeerConnectionFactory : public NativeObject<PeerConnectionFactory> {
   public:
     static constexpr const char *kName = "PeerConnectionFactory";
@@ -40,7 +40,6 @@ namespace python_webrtc {
     PeerConnectionFactory(const PeerConnectionFactory &) = delete;
     PeerConnectionFactory &operator=(const PeerConnectionFactory &) = delete;
 
-    // The factory shared by everything created without an explicit one, alive while anything uses it.
     static std::shared_ptr<PeerConnectionFactory> GetOrCreateDefault();
 
     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory() { return _factory; }
@@ -55,7 +54,6 @@ namespace python_webrtc {
 
     [[nodiscard]] bool IsCurrent() const { return _signalingThread->IsCurrent() || _workerThread->IsCurrent(); }
 
-    // before the first factory only
     static void SetFieldTrials(const std::string &trials);
     static void AllowLoopback();
 
@@ -76,24 +74,22 @@ namespace python_webrtc {
 
     std::unique_ptr<webrtc::Thread> _signalingThread;
     std::unique_ptr<webrtc::Thread> _workerThread;
-    // shared by every connection's allocator; network thread
     std::shared_ptr<webrtc::BasicNetworkManager> _networkManager;
     std::shared_ptr<webrtc::BasicPacketSocketFactory> _packetSocketFactory;
 
     const FieldTrials _fieldTrials;
     const int _networkIgnoreMask;
 
-    // _mutex held
-    static std::shared_ptr<PeerConnectionFactory> CreateLocked();
-    static void InitializeSSL();
-    static void ThrowIfStarted(const std::string &what);
+    static std::shared_ptr<PeerConnectionFactory> CreateLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
+    static void InitializeSSL() RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
+    static void ThrowIfStarted(const std::string &what) RTC_EXCLUSIVE_LOCKS_REQUIRED(_mutex);
 
-    static std::weak_ptr<PeerConnectionFactory> _default;
+    static std::weak_ptr<PeerConnectionFactory> _default RTC_GUARDED_BY(_mutex);
     static std::mutex _mutex;
-    static bool _sslInitialized;
-    static FieldTrials _trials;
-    static bool _loopbackAllowed;
-    static bool _started;
+    static bool _sslInitialized RTC_GUARDED_BY(_mutex);
+    static FieldTrials _trials RTC_GUARDED_BY(_mutex);
+    static bool _loopbackAllowed RTC_GUARDED_BY(_mutex);
+    static bool _started RTC_GUARDED_BY(_mutex);
 
     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> _factory;
     webrtc::scoped_refptr<webrtc::AudioDeviceModule> _audioDeviceModule;

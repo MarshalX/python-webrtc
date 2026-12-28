@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, Literal, cast
 from typing_extensions import override
 
 import wrtc
-from webrtc.base import WebRTCObject
 from webrtc.enums import MediaType
 from webrtc.interfaces.media_stream_track import MediaStreamTrack
 from webrtc.models.events import MediaStreamTrackEvent, MediaStreamTrackEventInit
-from webrtc.utils.events import UniformEventTarget
+from webrtc.runtime.event_target import UniformEventTarget
+from webrtc.runtime.native_object import WebRTCObject
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -44,11 +44,10 @@ class MediaStream(
             or a stream whose tracks the new stream shares.
     """
 
-    __slots__ = ('_tracks',)
+    __slots__ = ('_tracks_kept_alive',)
 
     _class = wrtc.MediaStream
-    #: The native tracks, kept alive here because the native stream holds them weakly
-    _tracks: list[wrtc.MediaStreamTrack]
+    _tracks_kept_alive: list[wrtc.MediaStreamTrack]
 
     def __init__(self, tracks: list[webrtc.MediaStreamTrack] | webrtc.MediaStream | None = None) -> None:
         if isinstance(tracks, MediaStream):
@@ -67,18 +66,18 @@ class MediaStream(
         return stream
 
     def _keep_tracks(self) -> None:
-        self._tracks = self._native_obj.getTracks()
+        self._tracks_kept_alive = self._native_obj.getTracks()
 
     def _kept_tracks(self) -> list[wrtc.MediaStreamTrack]:
         self._keep_tracks()
-        return self._tracks
+        return self._tracks_kept_alive
 
     def _wrap_track(self, track: wrtc.MediaStreamTrack) -> webrtc.MediaStreamTrack:
-        # only remote tracks are children of the stream's connection
-        return MediaStreamTrack._wrap(track, connection=self._connection if track._remote else None)
+        connection = self._connection if track._remote else None
+        return MediaStreamTrack._wrap(track, connection=connection)
 
     @override
-    def _on_event(self, name: str, *_args: object) -> None:
+    def _apply_event(self, name: str, *_args: object) -> None:
         if name in {'addtrack', 'removetrack'}:
             self._keep_tracks()
 
@@ -86,13 +85,6 @@ class MediaStream(
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
         (track,) = cast('tuple[wrtc.MediaStreamTrack]', args)
         return MediaStreamTrackEvent(name, MediaStreamTrackEventInit(self._wrap_track(track)))
-
-    @override
-    def _activity(self) -> str | None:
-        connection = self._connection
-        if connection is None or connection._is_closed() or len(self.event_names()) == 0:
-            return None
-        return 'remote with handlers'
 
     @property
     def id(self) -> str:

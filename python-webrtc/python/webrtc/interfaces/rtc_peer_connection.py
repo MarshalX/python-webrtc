@@ -9,21 +9,28 @@
 
 from __future__ import annotations
 
-import asyncio
 import functools
-import re
-import threading
-from typing import TYPE_CHECKING, Callable, ClassVar, Literal, NamedTuple, TypeVar, Union, cast, overload
+import sys
+import warnings
+from typing import TYPE_CHECKING, Callable, ClassVar, Literal, TypeVar, cast, overload
 
 from typing_extensions import override
 
-import webrtc
 import wrtc
-from webrtc.base import WebRTCObject
-from webrtc.enums import MediaType, RTCIceGathererState, RTCRtpTransceiverDirection, RTCSdpType, RTCSignalingState
-from webrtc.interfaces.rtc_data_channel import RTCDataChannelInit, check_utf8_length
+from webrtc.enums import MediaType, RTCIceGathererState, RTCSdpType, RTCSignalingState
+from webrtc.exceptions import InvalidAccessError, InvalidStateError
+from webrtc.interfaces import native_events
+from webrtc.interfaces.legacy_offer_options import apply_legacy_offer_option
+from webrtc.interfaces.media_stream import MediaStream
+from webrtc.interfaces.media_stream_track import MediaStreamTrack
+from webrtc.interfaces.rtc_data_channel import RTCDataChannel, RTCDataChannelInit, check_utf8_length
+from webrtc.interfaces.rtc_dtls_transport import RTCDtlsTransport
+from webrtc.interfaces.rtc_ice_transport import RTCIceTransport
+from webrtc.interfaces.rtc_rtp_receiver import RTCRtpReceiver
+from webrtc.interfaces.rtc_rtp_sender import RTCRtpSender
+from webrtc.interfaces.rtc_rtp_transceiver import RTCRtpTransceiver
+from webrtc.interfaces.rtc_sctp_transport import RTCSctpTransport
 from webrtc.models.events import (
-    Event,
     RTCDataChannelEvent,
     RTCDataChannelEventInit,
     RTCPeerConnectionIceErrorEvent,
@@ -33,59 +40,45 @@ from webrtc.models.events import (
     RTCTrackEvent,
     RTCTrackEventInit,
 )
+from webrtc.models.native_descriptions import _Description, description_init, local_init
 from webrtc.models.rtc_certificate import RTCCertificate
 from webrtc.models.rtc_configuration import RTCConfiguration
 from webrtc.models.rtc_ice_candidate import RTCIceCandidate
 from webrtc.models.rtc_offer_answer_options import RTCAnswerOptions, RTCOfferOptions
-from webrtc.models.rtc_rtp_transceiver_init import RTCRtpTransceiverInit
 from webrtc.models.rtc_session_description import RTCSessionDescription
 from webrtc.models.rtc_session_description_init import RTCLocalSessionDescriptionInit, RTCSessionDescriptionInit
-from webrtc.models.rtc_stats import RTCStatsReport
-from webrtc.models.rtp_parameters import RTCRtpCodec
-from webrtc.utils import lifetime
-from webrtc.utils.events import AnyHandler, EventTarget, HandlerDecorator
-from webrtc.utils.loops import call_native, call_native_batched, update_children
-from webrtc.utils.operations import Operation, OperationsChain, later
+from webrtc.models.rtc_stats_report import RTCStatsReport
+from webrtc.runtime import lifetime
+from webrtc.runtime.event import Event
+from webrtc.runtime.event_target import EventTarget, HandlerDecorator
+from webrtc.runtime.handlers import AnyHandler
+from webrtc.runtime.kept import Kept
+from webrtc.runtime.loops import LoopState, running_loop
+from webrtc.runtime.native_calls import call_native, call_native_batched
+from webrtc.runtime.native_object import WebRTCObject
+from webrtc.runtime.operations import Operation, OperationsChain, later
 from webrtc.utils.strings import usv_string
 
 if TYPE_CHECKING:
     from typing_extensions import Self
 
-    from webrtc.enums import RTCDtlsTransportState, RTCIceConnectionState, RTCIceTransportState, RTCPeerConnectionState
+    import webrtc
     from webrtc.models.rtc_certificate import AlgorithmIdentifier
 
-# guards lazy creation of a connection's operations chain
-# guards the lazy chain and the deferred negotiationneeded of a connection
-# reentrant: a collection under it may run a finalizer that uses a connection
-_chains_lock = threading.RLock()
+_operations_lock = lifetime.fork_safe_lock()
 
-
-def _renew_chains_lock() -> None:
-    # a thread of the parent may have held it
-    global _chains_lock  # ruff: ignore[global-statement]
-    _chains_lock = threading.RLock()
-
-
-lifetime.in_forked_child(_renew_chains_lock)
-
-#: A description in the form the methods that set one accept
-_Description = Union[RTCSessionDescription, RTCSessionDescriptionInit]
-
-# the signaling states a local description of a type can be set in
-_LOCAL_DESCRIPTION_STATES = {
+_STATES_TO_SET_LOCAL_DESCRIPTION_IN = {
     RTCSdpType.offer: (RTCSignalingState.stable, RTCSignalingState.have_local_offer),
     RTCSdpType.answer: (RTCSignalingState.have_remote_offer, RTCSignalingState.have_local_pranswer),
     RTCSdpType.pranswer: (RTCSignalingState.have_remote_offer, RTCSignalingState.have_local_pranswer),
     RTCSdpType.rollback: (RTCSignalingState.have_local_offer,),
 }
-# the same for a remote description, but an offer, which can be set in any state (a local one is rolled back)
-_REMOTE_DESCRIPTION_STATES = {
+# spec: a remote offer can be set in any state, as a local one is rolled back
+_STATES_TO_SET_REMOTE_DESCRIPTION_IN = {
     RTCSdpType.answer: (RTCSignalingState.have_local_offer, RTCSignalingState.have_remote_pranswer),
     RTCSdpType.pranswer: (RTCSignalingState.have_local_offer, RTCSignalingState.have_remote_pranswer),
     RTCSdpType.rollback: (RTCSignalingState.have_remote_offer,),
 }
-
-_RID = re.compile(r'[A-Za-z0-9]{1,16}')
 
 
 _PeerConnectionStateEvent = Literal[
@@ -97,26 +90,6 @@ _PeerConnectionStateEvent = Literal[
 ]
 _PeerConnectionEvent = Literal[_PeerConnectionStateEvent, 'icecandidate', 'icecandidateerror', 'track', 'datachannel']
 _R = TypeVar('_R')
-
-
-class _TransportStateChange(NamedTuple):
-    """The arguments of the native ``_transportstatechange`` event."""
-
-    transport: wrtc.RTCIceTransport | wrtc.RTCDtlsTransport | None
-    state: RTCIceTransportState | RTCDtlsTransportState | None
-    dispatch: bool
-    ice_connection_state: RTCIceConnectionState | None
-    connection_state: RTCPeerConnectionState | None
-
-
-def _surface_transport_state(
-    transport: wrtc.RTCIceTransport | wrtc.RTCDtlsTransport | None,
-    state: RTCIceTransportState | RTCDtlsTransportState | None,
-) -> None:
-    if isinstance(transport, wrtc.RTCIceTransport):
-        transport._surfaceState(cast('RTCIceTransportState', state))
-    elif transport is not None:
-        transport._surfaceState(cast('RTCDtlsTransportState', state))
 
 
 class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerConnectionEvent]):
@@ -138,7 +111,9 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         track (:obj:`webrtc.RTCTrackEvent`): A remote track was negotiated.
         datachannel (:obj:`webrtc.RTCDataChannelEvent`): The remote peer created a data channel.
 
-    A connection with handlers or a pending operation stays alive until it or its event loop closes.
+    An open connection holds sockets and memory, also after it failed or when nothing references it. Always end it
+    with :meth:`close`, or use it with ``async with``. Its event loop keeps it until the loop closes, and then one
+    that is garbage collected while open emits a :obj:`ResourceWarning`.
 
     Args:
         configuration (:obj:`webrtc.RTCConfiguration`, optional): The configuration of the connection.
@@ -153,13 +128,11 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
 
     _class = wrtc.RTCPeerConnection
 
-    # the native method that surfaces the state of each state event
-    _STATE_EVENTS: ClassVar[dict[str, str]] = {
+    _METHODS_SURFACING_STATES: ClassVar[dict[str, str]] = {
         'signalingstatechange': '_surfaceSignalingState',
         'icegatheringstatechange': '_surfaceIceGatheringState',
     }
-    # the method that creates the event object of each event, from its native arguments
-    _EVENT_CREATORS: ClassVar[dict[str, str]] = {
+    _METHODS_CREATING_EVENTS: ClassVar[dict[str, str]] = {
         'negotiationneeded': '_negotiation_needed_event',
         'icecandidate': '_ice_candidate_event',
         'icecandidateerror': '_ice_candidate_error_event',
@@ -167,11 +140,10 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         'track': '_track_event',
     }
 
-    __slots__ = ('_chain', '_deferred_negotiation_id')
+    __slots__ = ('_chain', '_deferred_negotiation_id', '_kept')
 
-    #: created on first use
     _chain: OperationsChain | None
-    #: The id of a negotiationneeded event that waits for the operations chain to empty
+    _kept: Kept
     _deferred_negotiation_id: int | None
 
     @overload
@@ -228,6 +200,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         Raises:
             ValueError: If the connection has no such event.
             RuntimeError: If called outside of a running event loop.
+            webrtc.InvalidStateError: If the connection is used from another event loop, which is still open.
         """
         return self._add(name, handler, once=False)
 
@@ -285,6 +258,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         Raises:
             ValueError: If the connection has no such event.
             RuntimeError: If called outside of a running event loop.
+            webrtc.InvalidStateError: If the connection is used from another event loop, which is still open.
         """
         return self._add(name, handler, once=True)
 
@@ -297,26 +271,21 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
     def _init_native(self, native_obj: wrtc.RTCPeerConnection | None) -> None:
         super()._init_native(native_obj)
         self._chain = None
+        self._kept = Kept()
         self._deferred_negotiation_id = None
 
     def _operation(self) -> Operation:
-        """Chains an operation, like setting a description, after the running ones (see :obj:`OperationsChain`)."""
         if self._chain is None:
-            # ahead: a finalizer run by its allocation may create the chain too
-            created = OperationsChain(self._chain_emptied, self._is_closed, self._changing)
-            with _chains_lock:
+            # race: allocated before the check, as a finalizer that it runs may create the chain too
+            created = OperationsChain(self._dispatch_deferred_negotiation, self._is_closed)
+            with _operations_lock:
                 if self._chain is None:
                     self._chain = created
-        # bound before it's pending: only its loop roots it
-        _ = self._attach()
+        self._claim_for_running_loop()
         return self._chain.operation()
 
     def _is_closed(self) -> bool:
         return self.signaling_state == RTCSignalingState.closed
-
-    def _chain_emptied(self) -> None:
-        self._dispatch_deferred_negotiation()
-        self._update()
 
     def _dispatch_deferred_negotiation(self) -> None:
         state = self._state()
@@ -327,104 +296,81 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             return
 
         dispatch = functools.partial(self._dispatch, 'negotiationneeded', event_id)
-        try:
-            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if state.loop is running:
-            _ = state.loop.call_soon(dispatch)
-        else:
-            # the operation ended on another loop, or on none (collected)
+        ended_on_another_thread = state.loop is not running_loop()
+        if ended_on_another_thread:
             state.post(dispatch)
+        else:
+            _ = state.loop.call_soon(dispatch)
 
     def _take_deferred_negotiation(self) -> int | None:
-        # the operations end on any thread
-        with _chains_lock:
+        with _operations_lock:
             event_id, self._deferred_negotiation_id = self._deferred_negotiation_id, None
         return event_id
 
     @override
-    def _activity(self) -> str | None:
-        # active children keep the connection via their own roots
+    def _keep(self) -> None:
+        state = self._state()
+        if state is None:
+            return
+        state.kept.add(self)
         if self._is_closed():
-            return None
-        if len(self.event_names()) > 0:
-            return 'handlers'
-        if self._chain is not None and self._chain.busy:
-            return 'pending operation'
-        return None
+            state.kept.discard(self)
 
     def _check_state(self, operation: str, *allowed: RTCSignalingState) -> None:
-        """Checks the connection isn't closed, and is in one of the allowed states if they're given.
-
-        Raises:
-            webrtc.InvalidStateError: If it isn't.
-        """
         state = self.signaling_state
         if state == RTCSignalingState.closed:
             msg = f"Can not {operation}: the RTCPeerConnection's signalingState is 'closed'"
-            raise webrtc.InvalidStateError(msg)
+            raise InvalidStateError(msg)
         if len(allowed) > 0 and state not in allowed:
             msg = f'Can not {operation} in the {state} signaling state'
-            raise webrtc.InvalidStateError(msg)
+            raise InvalidStateError(msg)
 
     @override
-    def _on_event(self, name: str, *args: object) -> None:
-        if name == '_gatheringcomplete':
-            transports, state = cast('tuple[list[wrtc.RTCIceTransport], webrtc.RTCIceGatheringState]', args)
-            self._complete_gathering(transports, state)
+    def _apply_event(self, name: str, *args: object) -> None:
+        if name == native_events.GATHERING_COMPLETE:
+            self._complete_gathering(native_events.GatheringComplete._make(args))
             return
-        if name == '_transportstatechange':
-            self._change_transport_state(_TransportStateChange._make(args))
+        if name == native_events.TRANSPORT_STATE_CHANGE:
+            self._change_transport_state(native_events.TransportStateChange._make(args))
             return
 
-        # the state attributes change along with their events
-        surface = self._STATE_EVENTS.get(name)
+        surface = self._METHODS_SURFACING_STATES.get(name)
         if surface is not None:
-            state = args[0]
-            getattr(self._native_obj, surface)(state)
+            getattr(self._native_obj, surface)(args[0])
 
         if name == 'signalingstatechange':
-            _, descriptions = cast('tuple[RTCSignalingState, int]', args)
-            # the descriptions as the change left them
-            self._native_obj._applyDescriptions(descriptions)
-        elif name in {'icecandidate', 'icegatheringstatechange'}:
-            # the local description gains candidates (and loses pending ones) along with these events
-            self._native_obj._refreshDescriptions()
+            _, descriptions_left_by_change = cast('tuple[RTCSignalingState, int]', args)
+            self._native_obj._showDescriptionsOf(descriptions_left_by_change)
 
-    def _complete_gathering(self, transports: list[wrtc.RTCIceTransport], state: webrtc.RTCIceGatheringState) -> None:
-        """Completes gathering on the ICE transports and the connection, and ends the candidates, in one task.
+        candidates_of_local_description_change = name in {'icecandidate', 'icegatheringstatechange'}
+        if candidates_of_local_description_change:
+            self._native_obj._outdateDescriptions()
 
-        This way every handler sees all of them complete.
-        """
-        ice_transports = webrtc.RTCIceTransport._wrap_many(transports, connection=self)
+    def _complete_gathering(self, complete: native_events.GatheringComplete) -> None:
+        state = complete.state
+        ice_transports = RTCIceTransport._wrap_many(complete.transports, connection=self)
         for ice_transport in ice_transports:
             ice_transport._native_obj._surfaceGatheringState(RTCIceGathererState(state))
         self._native_obj._surfaceIceGatheringState(state)
-        self._native_obj._refreshDescriptions()
+        self._native_obj._outdateDescriptions()
         for ice_transport in ice_transports:
             ice_transport._dispatch('gatheringstatechange', state)
         self._dispatch('icegatheringstatechange', state)
-        # the end of candidates is an icecandidate event without a candidate
-        self._dispatch('icecandidate')
 
-    def _change_transport_state(self, change: _TransportStateChange) -> None:
-        """Changes a transport's state and the connection's in one task, so every handler sees all of them."""
+        end_of_candidates = None
+        self._dispatch('icecandidate', end_of_candidates)
+
+    def _change_transport_state(self, change: native_events.TransportStateChange) -> None:
         if self._native_obj.signalingState == RTCSignalingState.closed:
             return
 
-        _surface_transport_state(change.transport, change.state)
-        if change.ice_connection_state is not None:
-            self._native_obj._surfaceIceConnectionState(change.ice_connection_state)
-        if change.connection_state is not None:
-            self._native_obj._surfaceConnectionState(change.connection_state)
-
-        # see RTCPeerConnection::EmitTransportState
+        change.surface(self._native_obj)
         wrapper = lifetime.find(change.transport) if change.transport is not None else None
-        if isinstance(wrapper, (webrtc.RTCIceTransport, webrtc.RTCDtlsTransport)):
-            if change.dispatch:
+        if isinstance(wrapper, (RTCIceTransport, RTCDtlsTransport)):
+            if change.dispatches_statechange:
                 wrapper._dispatch('statechange', change.state)
-            wrapper._update()
+            else:
+                wrapper._keep()
         if change.ice_connection_state is not None:
             self._dispatch('iceconnectionstatechange', change.ice_connection_state)
         if change.connection_state is not None:
@@ -432,28 +378,33 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
 
     @override
     def _open(self) -> bool:
-        # events queued before close() aren't delivered after it
         return not self._is_closed()
 
     @override
     def _create_event(self, name: str, *args: object) -> webrtc.Event | None:
-        creator_name = self._EVENT_CREATORS.get(name)
+        creator_name = self._METHODS_CREATING_EVENTS.get(name)
         if creator_name is None:
             return super()._create_event(name, *args)
         creator: Callable[..., webrtc.Event | None] = getattr(self, creator_name)
         return creator(*args)
 
     def _negotiation_needed_event(self, event_id: int) -> webrtc.Event | None:
-        # not while operations are chained, but once they're done, if it's still needed
-        if self._chain is not None and self._chain.busy:
-            with _chains_lock:
-                self._deferred_negotiation_id = event_id
-            # they may have ended meanwhile, on another loop, without seeing it
-            if self._chain.busy or self._take_deferred_negotiation() is None:
-                return None
+        if self._defers_negotiation_until_operations_end(event_id):
+            return None
         if not self._native_obj._shouldFireNegotiationNeededEvent(event_id):
             return None
         return Event('negotiationneeded')
+
+    def _defers_negotiation_until_operations_end(self, event_id: int) -> bool:
+        chain = self._chain
+        if chain is None or not chain.busy:
+            return False
+
+        with _operations_lock:
+            self._deferred_negotiation_id = event_id
+        # race: they may have ended meanwhile, on another thread, without seeing it
+        ended_without_seeing_it = not chain.busy and self._take_deferred_negotiation() is not None
+        return not ended_without_seeing_it
 
     @staticmethod
     def _ice_candidate_event(candidate: wrtc.IceCandidateInit | None = None) -> webrtc.Event:
@@ -472,42 +423,21 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         return RTCPeerConnectionIceErrorEvent('icecandidateerror', init)
 
     def _data_channel_event(self, channel: wrtc.RTCDataChannel) -> webrtc.Event:
-        remote = webrtc.RTCDataChannel._wrap(channel, connection=self)
+        remote = RTCDataChannel._wrap(channel, connection=self)
         return RTCDataChannelEvent('datachannel', RTCDataChannelEventInit(remote))
 
     def _track_event(
         self, transceiver: wrtc.RTCRtpTransceiver, receiver: wrtc.RTCRtpReceiver, streams: list[wrtc.MediaStream]
     ) -> webrtc.Event:
-        wrapped_receiver = webrtc.RTCRtpReceiver._wrap(receiver, connection=self)
+        wrapped_receiver = RTCRtpReceiver._wrap(receiver, connection=self)
         track = wrapped_receiver.track
-        wrapped_transceiver = webrtc.RTCRtpTransceiver._wrap(transceiver, connection=self)
-        wrapped_streams = webrtc.MediaStream._wrap_many(streams, connection=self)
+        wrapped_transceiver = RTCRtpTransceiver._wrap(transceiver, connection=self)
+        wrapped_streams = MediaStream._wrap_many(streams, connection=self)
         init = RTCTrackEventInit(wrapped_receiver, track, wrapped_transceiver, wrapped_streams)
         return RTCTrackEvent('track', init)
 
-    def _apply_legacy_offer_option(self, kind: webrtc.MediaType, *, receive: bool | None) -> None:
-        """Applies ``offer_to_receive_audio`` or ``offer_to_receive_video`` of :meth:`create_offer`.
-
-        It follows the specification, which defines them in terms of transceivers.
-        """
-        if receive is None:
-            return
-
-        directions = RTCRtpTransceiverDirection
-        transceivers = [t for t in self.get_transceivers() if not t.stopped and t.receiver.track.kind == kind]
-        if not receive:
-            for transceiver in transceivers:
-                if transceiver.direction == directions.sendrecv:
-                    transceiver.direction = directions.sendonly
-                elif transceiver.direction == directions.recvonly:
-                    transceiver.direction = directions.inactive
-        elif not any(t.direction in {directions.sendrecv, directions.recvonly} for t in transceivers):
-            _ = self.add_transceiver(kind, RTCRtpTransceiverInit(direction=directions.recvonly))
-
-    def _completed_description(self) -> None:
-        """The success task of setting a description."""
-        # the descriptions as the operation left them, candidates gathered since come with their events
-        self._native_obj._applyDescriptions()
+    def _apply_descriptions_left_by_operation(self) -> None:
+        self._native_obj._showDescriptionsOf()
         self._native_obj._expireParameters()
 
     async def create_offer(self, options: webrtc.RTCOfferOptions | None = None) -> webrtc.RTCSessionDescriptionInit:
@@ -530,8 +460,8 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         async with self._operation():
             self._check_state('create an offer', RTCSignalingState.stable, RTCSignalingState.have_local_offer)
             options = options if options is not None else RTCOfferOptions()
-            self._apply_legacy_offer_option(MediaType.audio, receive=options.offer_to_receive_audio)
-            self._apply_legacy_offer_option(MediaType.video, receive=options.offer_to_receive_video)
+            apply_legacy_offer_option(self, MediaType.audio, receive=options.offer_to_receive_audio)
+            apply_legacy_offer_option(self, MediaType.video, receive=options.offer_to_receive_video)
             await later()
             offer = await call_native(self._native_obj.createOffer, options.ice_restart)
             return _init_of(cast('wrtc.RTCSessionDescription', offer))
@@ -552,7 +482,6 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             TypeError: If the options aren't an :obj:`webrtc.RTCAnswerOptions`.
             webrtc.InvalidStateError: If the connection is closed or has no remote offer.
         """
-        # the options have no members yet, only their type is checked
         if options is not None and not isinstance(options, RTCAnswerOptions):
             msg = f'options must be an RTCAnswerOptions, not {type(options).__name__}'
             raise TypeError(msg)
@@ -585,13 +514,13 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             webrtc.RTCError: If the SDP can't be parsed (``sdp_syntax_error``).
             TypeError: If the description has an SDP but no type, or is neither of the accepted types.
         """
-        init = _description_init(description, allow_implicit=True)
+        init = local_init(description)
         async with self._operation():
-            allowed = _LOCAL_DESCRIPTION_STATES[init.type] if init is not None else ()
+            allowed = _STATES_TO_SET_LOCAL_DESCRIPTION_IN[init.type] if init is not None else ()
             self._check_state('set the local description', *allowed)
             await later()
             await call_native(self._native_obj.setLocalDescription, init)
-            self._completed_description()
+            self._apply_descriptions_left_by_operation()
 
     async def set_remote_description(
         self, description: webrtc.RTCSessionDescriptionInit | webrtc.RTCSessionDescription
@@ -612,13 +541,13 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             webrtc.InvalidAccessError: If the description can't be applied.
             TypeError: If the description is neither of the accepted types.
         """
-        init = _description_init(description, allow_implicit=False)
+        init = description_init(description)
         async with self._operation():
-            allowed = _REMOTE_DESCRIPTION_STATES.get(init.type, ())
+            allowed = _STATES_TO_SET_REMOTE_DESCRIPTION_IN.get(init.type, ())
             self._check_state('set the remote description', *allowed)
             await later()
             await call_native(self._native_obj.setRemoteDescription, init)
-            self._completed_description()
+            self._apply_descriptions_left_by_operation()
 
     def add_track(self, track: webrtc.MediaStreamTrack, *streams: webrtc.MediaStream) -> webrtc.RTCRtpSender:
         """Starts sending a track to the remote peer, from the next negotiation.
@@ -639,7 +568,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         """
         native_streams = [stream._native_obj for stream in streams] if len(streams) > 0 else None
         sender = self._native_obj.addTrack(track._native_obj, native_streams)
-        return webrtc.RTCRtpSender._wrap(sender, connection=self)
+        return RTCRtpSender._wrap(sender, connection=self)
 
     def add_transceiver(
         self,
@@ -664,7 +593,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             webrtc.OperationError: If the codec of a send encoding can't be sent.
             webrtc.InvalidStateError: If the connection is closed.
         """
-        kind = track_or_kind.kind if isinstance(track_or_kind, webrtc.MediaStreamTrack) else track_or_kind
+        kind = track_or_kind.kind if isinstance(track_or_kind, MediaStreamTrack) else track_or_kind
         if kind not in {MediaType.audio, MediaType.video}:
             msg = f'{kind!r} is not a kind of track'
             raise TypeError(msg)
@@ -672,15 +601,15 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
 
         native_init = None
         if init is not None:
-            _check_send_encodings(init.send_encodings, kind)
+            init._check_send_encodings(kind)
             native_init = init._to_native([encoding._for_kind(kind) for encoding in init.send_encodings])
 
-        if isinstance(track_or_kind, webrtc.MediaStreamTrack):
+        if isinstance(track_or_kind, MediaStreamTrack):
             transceiver = self._native_obj.addTransceiver(track_or_kind._native_obj, native_init)
         else:
             transceiver = self._native_obj.addTransceiver(track_or_kind, native_init)
 
-        return webrtc.RTCRtpTransceiver._wrap(transceiver, connection=self)
+        return RTCRtpTransceiver._wrap(transceiver, connection=self)
 
     def get_transceivers(self) -> list[webrtc.RTCRtpTransceiver]:
         """Returns the transceivers of the connection, in the order they were added.
@@ -690,7 +619,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         Returns:
             :obj:`list` of :obj:`webrtc.RTCRtpTransceiver`: The transceivers.
         """
-        return webrtc.RTCRtpTransceiver._wrap_many(self._native_obj.getTransceivers(), connection=self)
+        return RTCRtpTransceiver._wrap_many(self._native_obj.getTransceivers(), connection=self)
 
     def get_senders(self) -> list[webrtc.RTCRtpSender]:
         """Returns the senders of the transceivers of the connection, one per transceiver.
@@ -700,7 +629,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         Returns:
             :obj:`list` of :obj:`webrtc.RTCRtpSender`: The senders, including the ones without a track.
         """
-        return webrtc.RTCRtpSender._wrap_many(self._native_obj.getSenders(), connection=self)
+        return RTCRtpSender._wrap_many(self._native_obj.getSenders(), connection=self)
 
     def get_receivers(self) -> list[webrtc.RTCRtpReceiver]:
         """Returns the receivers of the transceivers of the connection, one per transceiver.
@@ -710,7 +639,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         Returns:
             :obj:`list` of :obj:`webrtc.RTCRtpReceiver`: The receivers.
         """
-        return webrtc.RTCRtpReceiver._wrap_many(self._native_obj.getReceivers(), connection=self)
+        return RTCRtpReceiver._wrap_many(self._native_obj.getReceivers(), connection=self)
 
     def remove_track(self, sender: webrtc.RTCRtpSender) -> None:
         """Stops sending the track of a sender, from the next negotiation. The sender stays in :meth:`get_senders`.
@@ -755,7 +684,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             self._check_state('add an ICE candidate')
             if not self._native_obj._hasRemoteDescription:
                 msg = 'A candidate can only be added once there is a remote description'
-                raise webrtc.InvalidStateError(msg)
+                raise InvalidStateError(msg)
             await later()
             await call_native(self._native_obj.addIceCandidate, candidate_str, sdp_mid, sdp_m_line_index, ufrag)
 
@@ -797,7 +726,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             init.id if init.negotiated else None,
             init.priority,
         )
-        return webrtc.RTCDataChannel._wrap(native, connection=self)
+        return RTCDataChannel._wrap(native, connection=self)
 
     async def get_stats(self, selector: webrtc.MediaStreamTrack | None = None) -> webrtc.RTCStatsReport:
         """Collects the stats of the connection, or of the sender or the receiver of a track.
@@ -822,7 +751,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
             matches += [r for r in self.get_receivers() if r.track == selector]
             if len(matches) != 1:
                 msg = f'{len(matches)} senders and receivers have the track, not exactly one'
-                raise webrtc.InvalidAccessError(msg)
+                raise InvalidAccessError(msg)
             return await matches[0].get_stats()
 
         report = await call_native_batched(
@@ -901,9 +830,16 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
 
         No events follow except remote tracks' ``ended``. See :mdn:`RTCPeerConnection/close`.
         """
-        with self._changing():
-            self._unbound(self._native_obj.close())
-            update_children(self)
+        self._let_go(LoopState.find(self._native_obj.close()))
+        self._kept.end()
+
+    def __del__(self) -> None:
+        if sys.is_finalizing():
+            return
+
+        native = getattr(self, '_native_obj', None)
+        if isinstance(native, wrtc.RTCPeerConnection) and not self._is_closed():
+            warnings.warn(f'{self!r} was garbage collected without being closed', ResourceWarning, 2, source=self)
 
     async def __aenter__(self) -> Self:
         return self
@@ -918,7 +854,7 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
         It's :obj:`None` until the data channels are negotiated.
         See :mdn:`RTCPeerConnection/sctp`.
         """
-        return webrtc.RTCSctpTransport._wrap_optional(self._native_obj.sctp, connection=self)
+        return RTCSctpTransport._wrap_optional(self._native_obj.sctp, connection=self)
 
     @property
     def local_description(self) -> webrtc.RTCSessionDescription | None:
@@ -1068,65 +1004,5 @@ class RTCPeerConnection(WebRTCObject[wrtc.RTCPeerConnection], EventTarget[_PeerC
     setConfiguration = set_configuration
 
 
-@overload
-def _description_init(
-    description: _Description, *, allow_implicit: Literal[False]
-) -> wrtc.RTCSessionDescriptionInit: ...
-
-
-@overload
-def _description_init(
-    description: _Description | RTCLocalSessionDescriptionInit | None, *, allow_implicit: Literal[True]
-) -> wrtc.RTCSessionDescriptionInit | None: ...
-
-
-def _description_init(
-    description: _Description | RTCLocalSessionDescriptionInit | None, *, allow_implicit: bool
-) -> wrtc.RTCSessionDescriptionInit | None:
-    """The native RTCSessionDescriptionInit of a description, or :obj:`None` for an implicit one."""
-    if isinstance(description, RTCSessionDescription):
-        return wrtc.RTCSessionDescriptionInit(description.type, description.sdp)
-    if allow_implicit and isinstance(description, RTCLocalSessionDescriptionInit):
-        if description.type is None:
-            if description.sdp != '':
-                msg = 'the type of a description is required'
-                raise TypeError(msg)
-            return None
-        description = RTCSessionDescriptionInit(description.type, description.sdp)
-    if isinstance(description, RTCSessionDescriptionInit):
-        return description._to_native()
-    if allow_implicit and description is None:
-        return None
-    msg = f'expected an RTCSessionDescription, not {type(description).__name__}'
-    raise TypeError(msg)
-
-
 def _init_of(description: wrtc.RTCSessionDescription) -> webrtc.RTCSessionDescriptionInit:
     return RTCSessionDescriptionInit(description.type, description.sdp)
-
-
-def _check_send_encodings(encodings: list[webrtc.RTCRtpEncodingParameters], kind: webrtc.MediaType) -> None:
-    """Validates the send encodings of a new transceiver, as the specification requires.
-
-    Raises:
-        TypeError: If a ``rid`` is invalid, or missing or repeated with several encodings.
-        webrtc.OperationError: If the codec of an encoding can't be sent.
-    """
-    rids = [e.rid for e in encodings]
-    for rid in rids:
-        if rid is not None and _RID.fullmatch(rid) is None:
-            msg = f'{rid!r} is not a valid rid: 1 to 16 letters and digits'
-            raise TypeError(msg)
-    all_distinct = None not in rids and len(set(rids)) == len(rids)
-    if len(encodings) > 1 and not all_distinct:
-        msg = 'every encoding needs a distinct rid when there are several'
-        raise TypeError(msg)
-
-    codecs = [e.codec for e in encodings if e.codec is not None]
-    if len(codecs) > 0:
-        capabilities = webrtc.RTCRtpSender.get_capabilities(kind)
-        supported: list[RTCRtpCodec] = capabilities.codecs if capabilities is not None else []
-        for codec in codecs:
-            if not any(RTCRtpCodec._matches(c, codec) for c in supported):
-                msg = f'{codec.mime_type} can not be sent'
-                raise webrtc.OperationError(msg)

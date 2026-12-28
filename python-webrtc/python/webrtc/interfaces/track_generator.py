@@ -14,30 +14,28 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import wrtc
-from webrtc.base import leave_to_parent
 from webrtc.enums import AudioSampleFormat, MediaType
 from webrtc.exceptions import NotSupportedError
 from webrtc.interfaces.media_stream_track import MediaStreamTrack
 from webrtc.models.audio_data import AudioData, AudioDataCopyToOptions
-from webrtc.models.dictionary import Dictionary
 from webrtc.models.video_frame import VideoFrame
+from webrtc.runtime import lifetime
+from webrtc.runtime.native_object import leave_to_parent
 from webrtc.streams import WritableStream
-from webrtc.utils import lifetime
+from webrtc.utils.dictionary import Dictionary
 
 if TYPE_CHECKING:
     from webrtc.enums import MediaTypeValue
     from webrtc.streams import WritableStreamDefaultController
 
 _S16_BYTES_PER_SAMPLE = 2
-_MAX_INT32 = 2**31 - 1
+_LARGEST_NATIVE_INT = 2**31 - 1
 
-
-#: no wrapper holds their native objects
-_sinks: weakref.WeakSet[_TrackSink] = weakref.WeakSet()
+_live_sinks: weakref.WeakSet[_TrackSink] = weakref.WeakSet()
 
 
 def _disown_inherited() -> None:
-    for sink in _sinks:
+    for sink in _live_sinks:
         sink.native = leave_to_parent(sink.native)
 
 
@@ -45,11 +43,9 @@ lifetime.in_forked_child(_disown_inherited)
 
 
 class _TrackSink:
-    """The underlying sink of a generator's writable stream: sends each chunk on the track, closing it."""
-
     def __init__(self, native: wrtc.TrackGenerator) -> None:
         self.native = native
-        _sinks.add(self)
+        _live_sinks.add(self)
 
     def write(self, chunk: object, _controller: WritableStreamDefaultController) -> None:
         if self.native.kind == 'video':
@@ -64,10 +60,8 @@ class _TrackSink:
         if frame._resource is None:
             msg = 'The frame is closed'
             raise TypeError(msg)
-        # read before taking the resource closes the frame
-        timestamp = frame.timestamp
-        rotation = frame.rotation
-        self.native.writeVideo(frame._take_resource(), timestamp, rotation)
+
+        self.native.writeVideo(frame._take_resource(), frame.timestamp, frame.rotation)
 
     def _write_audio(self, data: object) -> None:
         if not isinstance(data, AudioData):
@@ -76,32 +70,33 @@ class _TrackSink:
         if data._data is None:
             msg = 'The data is closed'
             raise TypeError(msg)
+
         with data._take() as audio:
             self._send_audio(audio)
 
     def _send_audio(self, audio: AudioData) -> None:
-        data_bytes = audio._data
-        if audio.format == AudioSampleFormat.s16 and data_bytes is not None:
-            samples = bytes(data_bytes)
-        else:
-            # copy_to() raises if the data is closed
-            buffer = bytearray(audio.number_of_frames * audio.number_of_channels * _S16_BYTES_PER_SAMPLE)
-            audio.copy_to(buffer, AudioDataCopyToOptions(plane_index=0, format=AudioSampleFormat.s16))
-            samples = bytes(buffer)
-
-        # clamped, since the native check rejects rates this large as unsupported too
-        rate = min(int(audio.sample_rate), _MAX_INT32)
+        samples = _s16_samples(audio)
+        rate = min(int(audio.sample_rate), _LARGEST_NATIVE_INT)
         try:
             self.native.writeAudio(samples, rate, audio.number_of_channels, audio.number_of_frames)
         except ValueError as e:
             raise NotSupportedError(str(e)) from None
 
     def close(self) -> None:
-        # ends the tracks of the generator
         self.native.close()
 
     def abort(self, _reason: object) -> None:
         self.native.close()
+
+
+def _s16_samples(audio: AudioData) -> bytes:
+    data = audio._data
+    if audio.format == AudioSampleFormat.s16 and data is not None:
+        return bytes(data)
+
+    buffer = bytearray(audio.number_of_frames * audio.number_of_channels * _S16_BYTES_PER_SAMPLE)
+    audio.copy_to(buffer, AudioDataCopyToOptions(plane_index=0, format=AudioSampleFormat.s16))
+    return bytes(buffer)
 
 
 class VideoTrackGenerator:
